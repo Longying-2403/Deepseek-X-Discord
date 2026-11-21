@@ -2,6 +2,55 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.1] - 2026-11-22
+
+> 英文版这次没有更新，还是 2.0.0。
+> The English edition wasn't updated this time and stays at 2.0.0.
+
+### 中文
+
+**修复**
+
+- **有些歌下载失败、说“HTTP Error 567”**：B站给每首歌的音频随机分一台服务器，其中一台（`upos-sz-mirrorcosov.bilivideo.com`，前面是腾讯云 EdgeOne 的防火墙）从 2026-10 起会拦下不带 `Range` 请求头的下载，回 567；yt-dlp 平时下载不带这个头（[yt-dlp#17847](https://github.com/yt-dlp/yt-dlp/issues/17847)，还没修，更新 yt-dlp 也没用）。现在下载音频时一段一段地要（每段最多 32 MiB，一般的歌一段就下完），每段都带 `Range`，两台服务器都下得下来。
+- 下载还是被拦下来（567）时，重新拿一次音频地址（多半会换一台服务器）再试；还不行就说“B站的服务器这会儿把下载拦下来了（567），过一会儿再点一次试试”，不再把 yt-dlp 的英文报错原样说出来。两次失败的原因不一样时，照更能说明情况的那次说（比如先 567、后 403，也说是被拦下来了，不说成这个视频不能放）。
+- 服务器只回空的、一直不给数据时，不会一直要下去：连着 8 次没拿到数据，就换个地址再试一次，还不行就说“B站的服务器一直不给数据，过一会儿再点一次试试”。这时候切歌、停止、关机也马上生效。
+- 下载出错、重试之前先等一下（0.5、1、1.5 秒），不连着一口气打，免得这边的 IP 被防火墙盯上。
+- 点歌失败以后，它不会再说“我再搜一次试试”（那一步它其实没法再点）：提示词里写明了，想再试就请对方过一会儿再叫它。
+- 点的第一首下载失败时，日志里也记下完整的原因（以前只在点歌那一行留了前 80 个字）。
+
+**升级须知**
+
+- 这次只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.0.1 启动中`。不用更新 yt-dlp，也不用加 `--no-cache`。
+- system prompt 里点歌的规则多了一句，升级后第一轮对话的缓存会重新建立。
+- 英文版这次没有更新，还是 v2.0.0。
+
+**开发**
+
+- `music.py`：`BiliSource._download` 的下载选项加上 `http_chunk_size=CHUNK_BYTES` 和 `retry_sleep_functions`（只用在下载上，找歌、拿信息的请求不变）；下载用的 `YoutubeDL` 子类在每次请求之前检查切歌和下载时限，并数连着几次没拿到数据（`STALL_REQUESTS`）；`_Expired` 分 expired / stalled / blocked 三种（`_EXPIRED_KINDS`），567 也会重新拿一次信息；`explain()` 认得 567（`BLOCKED_TEXT`）。
+- 测试共 1618 个。`test_music.py` 新加的测试里，有几个用真的 yt-dlp 对着本机的假服务器下载（不连外网）：一个像 mirrorcosov 那样只收带 `Range` 的请求，一个只回空的。
+
+### English
+
+**Fixed**
+
+- **Some songs failed to download with "HTTP Error 567"**: Bilibili assigns each song's audio to one of two servers at random. One of them (`upos-sz-mirrorcosov.bilivideo.com`, behind Tencent Cloud EdgeOne's firewall) has been rejecting downloads without a `Range` header with 567 since October 2026, and yt-dlp normally sends none ([yt-dlp#17847](https://github.com/yt-dlp/yt-dlp/issues/17847), still unfixed, so updating yt-dlp doesn't help). Audio is now downloaded in pieces of at most 32 MiB (a typical song is one piece), each with a `Range` header, which both servers accept.
+- If a download is still blocked (567), the bot fetches the audio address once more (usually landing on the other server) and tries again. If that fails too, it says "B站的服务器这会儿把下载拦下来了（567），过一会儿再点一次试试" (Bilibili's server is blocking downloads right now, try again in a bit) instead of passing on yt-dlp's raw English error. When the two failures differ, the more telling one decides the message (for example 567 then 403 still says the download was blocked, not that this video can't be played).
+- A server that keeps sending empty replies no longer keeps the download going forever: after 8 requests in a row without data the bot tries a fresh address once, then says "B站的服务器一直不给数据，过一会儿再点一次试试". Skip, stop and shutdown take effect right away in that case too.
+- Retries after a download error now pause briefly (0.5, 1, 1.5 s) instead of firing back to back, so the IP doesn't get flagged by the firewall.
+- After a failed song request the bot no longer says "我再搜一次试试" (let me search again), since it can't request music again in that step: the prompt now tells it to ask the person to call it again later.
+- When the first song of a request fails to download, the full reason is logged too (before, only the first 80 characters in the 点歌 line).
+
+**Upgrading**
+
+- Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.0.1 启动中`. No yt-dlp update or `--no-cache` needed.
+- One sentence was added to the music rules in the system prompt, so the prompt cache is rebuilt on the first round after upgrading.
+- The English edition wasn't updated this time and stays at v2.0.0.
+
+**Development**
+
+- `music.py`: the download options in `BiliSource._download` add `http_chunk_size=CHUNK_BYTES` and `retry_sleep_functions` (download only; search and info requests are unchanged); the `YoutubeDL` subclass used for downloads checks skip and the download time limit before every request and counts requests in a row without data (`STALL_REQUESTS`); `_Expired` has three kinds, expired / stalled / blocked (`_EXPIRED_KINDS`), and a 567 also triggers one refresh; `explain()` recognizes 567 (`BLOCKED_TEXT`).
+- There are now 1618 tests. Some of the new tests in `test_music.py` run the real yt-dlp against a local fake server (no internet): one that, like mirrorcosov, only accepts requests with `Range`, and one that only sends empty replies.
+
 ## [3.0.0] - 2026-11-20
 
 > 英文版这次没有更新，还是 2.0.0。
