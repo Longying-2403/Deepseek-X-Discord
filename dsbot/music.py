@@ -49,6 +49,11 @@ PLAY_TRIES = 2  # 下载好的一首放不出来，最多试几次（偶尔一�
 QUEUE_SHOWN = 15  # 看队列时最多列几首
 QUEUE_CHOICES = 25  # /ds-music 删除 输入时最多列几首（Discord 最多 25 个）
 FORMAT = "bestaudio/best"  # 只要音频；没有单独音频的老视频才下整个视频
+# 下载音频时一段一段地要，每段都带 Range（bytes=开始-结束）：B站的音频有一台服务器（upos-sz-mirrorcosov，前面是腾讯云
+# EdgeOne 的防火墙）2026-10 起不带 Range 的请求一律回 567。一般的歌一段就下完；每段不能太大：有人报告 Akamai 那台一次要
+# 64 MiB 以上会被拒
+CHUNK_BYTES = 32 * 1024 * 1024
+STALL_REQUESTS = 8  # 下载时连着要了这么多次都没拿到数据：不要了（要比 yt-dlp 自己的重试多：retries 是 3，算上第一次 4 个）
 EXTRACTORS = ["bilibili", "bilibilisearch"]  # yt-dlp 只用这两个（b23.tv 短链接自己先展开，不交给 yt-dlp 乱跳）
 SHORT_HOSTS = ("b23.tv", "bili2233.cn")
 
@@ -94,7 +99,16 @@ class TryLater(MusicError):
 
 
 class _Expired(Exception):
-    """音频地址过期了（下载时 403 之类）：重新拿一次信息再下载。"""
+    """这次下载要重新拿一次信息再试（新地址多半换了一台服务器）。kind 见 _EXPIRED_KINDS：expired（音频地址过期了，
+    下载时 403 之类）、stalled（服务器一直不给数据）、blocked（下载被 B站的服务器拦下来了，567）。"""
+
+    def __init__(self, kind: str = "expired"):
+        super().__init__(kind)
+        self.kind = kind
+
+
+class _Stalled(Exception):
+    """下载时服务器连着好几次只回了个空。分段下载时 yt-dlp 会一直重新要同一段（不算重试，也不报进度），靠这个停下来。"""
 
 
 @dataclass(eq=False)  # 按对象比：同一首歌点两次是两首
@@ -349,6 +363,9 @@ def load_ytdlp() -> Any:
 
 _RISK = re.compile(r"\b412\b|precondition failed|rate limit|\(352\)|(?<![\d])-352(?![\d])")
 _GONE = re.compile(r"\b404\b|not found|不存在|已失效|keyerror\('bvid'\)")  # BV 号不对时 yt-dlp 报 KeyError('bvid')
+_BLOCKED = re.compile(r"http error 567\b")  # B站的音频服务器（腾讯云 EdgeOne 的防火墙）把下载拦下来了
+BLOCKED_TEXT = "B站的服务器这会儿把下载拦下来了（567），过一会儿再点一次试试"
+STALLED_TEXT = "B站的服务器一直不给数据，过一会儿再点一次试试"
 
 
 def explain(error: BaseException, *, searching: bool = False) -> MusicError:
@@ -358,6 +375,8 @@ def explain(error: BaseException, *, searching: bool = False) -> MusicError:
     if _RISK.search(low):
         tail = "，或者直接贴 B站链接" if searching else ""
         return MusicError(f"B站暂时把请求拦下来了（风控），过几分钟再试{tail}", retry=False)
+    if _BLOCKED.search(low):
+        return MusicError(BLOCKED_TEXT, retry=False)
     if "ffmpeg" in low or "ffprobe" in low:
         return MusicError("bot 这边的 ffmpeg 有问题，放不了（用新的 Dockerfile 重新构建镜像）", retry=False)
     if "unable to extract initial state" in low:
@@ -397,6 +416,12 @@ class _QuietLogger:
 
     def error(self, msg: str) -> None:
         log.debug("yt-dlp 错误: %s", msg)
+
+
+def _retry_pause(n: int) -> float:
+    """下载断了、服务器出错时，第 n 次重试之前等几秒（0.5、1、1.5 秒）：别一口气连着打，免得被 B站的防火墙记上。
+    也不能太久：点的第一首最多等 READY_WAIT 秒，两次下载加上中间重新拿一次信息，都要在这之内有结果。"""
+    return min(n + 1, 3) * 0.5
 
 
 def _options(**extra: Any) -> dict[str, Any]:
@@ -654,16 +679,22 @@ class BiliSource:
             track.state = "downloading"
             try:
                 return await asyncio.to_thread(self._download, track)
-            except _Expired:
-                log.info("%s 的音频地址过期了，重新拿一次信息", track.url)
+            except _Expired as exc:
+                first = exc.kind
+                log.info("%s：%s，重新拿一次信息", track.url, _EXPIRED_KINDS[first][0])
             await self._refresh(track)
             try:
                 return await asyncio.to_thread(self._download, track)
-            except _Expired:
-                raise MusicError("B站不让下载这个视频的声音") from None
+            except _Expired as exc:
+                log.info("%s：重新拿了信息还是不行（%s）", track.url, _EXPIRED_KINDS[exc.kind][0])
+                # 两次不一样时，照更能说明情况的那次说：比如有一次被拦下来了（567），多半是这边被防火墙盯上了，
+                # 过一会儿再点就好，不是这个视频不能放
+                kind = max(first, exc.kind, key=lambda k: _EXPIRED_KINDS[k][2])
+                raise MusicError(_EXPIRED_KINDS[kind][1], retry=kind == "expired") from None
 
     async def _refresh(self, track: Track) -> None:
-        """重新向 B站拿一次视频信息（音频地址过期了）。被拦下来了（风控、超时）就抛 TryLater：过几分钟再试，别直接跳过。"""
+        """重新向 B站拿一次视频信息（音频地址过期了、下载被拦下来了、服务器一直不给数据）。
+        拿信息的时候被拦下来了（风控、超时）就抛 TryLater：过几分钟再试，别直接跳过。"""
         try:
             fresh = await self.resolve(track.url)
         except MusicError as exc:
@@ -678,21 +709,44 @@ class BiliSource:
         yt_dlp = load_ytdlp()
         stem = f"{time.time_ns()}-{next(self._seq)}"
         started = time.monotonic()
+        idle = 0  # 上次拿到数据以后，又向服务器要了几次
+        seen: Any = None  # 上次报进度时一共下载了多少
 
-        def check(_status: dict[str, Any]) -> None:  # 下载过程中不停地被调用：切掉了、太久了就中断
+        def check() -> None:  # 切掉了、太久了就中断
             if track.cancel.is_set():
                 raise yt_dlp.utils.DownloadCancelled("cancelled")
             if time.monotonic() - started > DOWNLOAD_LIMIT:
                 raise yt_dlp.utils.DownloadCancelled("timed out")
 
+        def got_data(status: dict[str, Any]) -> None:  # 下载的进度（拿到一块数据就调一次）
+            nonlocal idle, seen
+            done = status.get("downloaded_bytes")
+            if done is None or done != seen:  # 真的又拿到了数据才算（只是又报了一次一样的进度不算）
+                idle, seen = 0, done
+            check()
+
+        def before_request() -> None:  # 每次向服务器要数据之前：服务器光回空的时候不会再报进度，这里也得看一眼
+            nonlocal idle
+            check()
+            idle += 1
+            if idle > STALL_REQUESTS:
+                raise _Stalled()
+
+        class Downloader(yt_dlp.YoutubeDL):  # type: ignore[misc,name-defined]
+            def urlopen(self, req: Any) -> Any:
+                before_request()
+                return super().urlopen(req)
+
         opts = _options(
             format=FORMAT,
             outtmpl=str(self.cache / f"{stem}.%(ext)s"),
-            progress_hooks=[check],
+            progress_hooks=[got_data],
             match_filter=yt_dlp.utils.match_filter_func("!is_live"),  # 直播：不下载
+            http_chunk_size=CHUNK_BYTES,  # 每段都带 Range（见 CHUNK_BYTES）。只用在下载上：找歌、拿信息的请求不带
+            retry_sleep_functions={"http": _retry_pause},
         )
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with Downloader(opts) as ydl:
                 # 用第一步拿到的信息直接下载（和 yt-dlp 的 --load-info-json 一样），不用再向 B站要一次
                 info = ydl.process_ie_result(yt_dlp.YoutubeDL.sanitize_info(track.info, True), download=True)
             path = _downloaded(info)
@@ -704,14 +758,20 @@ class BiliSource:
         except MusicError:
             self._sweep(stem)
             raise
+        except _Stalled:
+            self._sweep(stem)
+            raise _Expired("stalled") from None
         except Exception as exc:
             self._sweep(stem)
             if track.cancel.is_set():
                 raise MusicError("取消了") from None
             if time.monotonic() - started > DOWNLOAD_LIMIT:
                 raise MusicError("下载太久了（超过 15 分钟），没下完") from None
-            if _EXPIRED_ERROR.search(str(exc).casefold()):
+            low = str(exc).casefold()
+            if _EXPIRED_ERROR.search(low):
                 raise _Expired() from None
+            if _BLOCKED.search(low):
+                raise _Expired("blocked") from None
             raise explain(exc) from None
         finally:
             track.info = None  # 用不着了（很大）
@@ -742,8 +802,14 @@ def _expired(info: Any) -> bool:
     return False
 
 
-_AGAIN = re.compile(r"，过(?:几分钟|一会儿)再试.*$")  # 原因后面的“过几分钟再试”（暂停下载时换个说法）
+_AGAIN = re.compile(r"，过(?:几分钟|一会儿)再(?:点一次)?试.*$")  # 原因后面的“过几分钟再试”（暂停下载时换个说法）
 _EXPIRED_ERROR = re.compile(r"http error (?:403|404|410)\b")
+# _Expired 的几种情况：(日志里怎么说, 重新拿了信息还是这样时说给人听的, 两次不一样时按大的那次说)
+_EXPIRED_KINDS = {
+    "expired": ("音频地址过期了", "B站不让下载这个视频的声音", 0),
+    "stalled": ("B站的服务器一直不给数据", STALLED_TEXT, 1),
+    "blocked": ("下载被 B站的服务器拦下来了（567）", BLOCKED_TEXT, 2),
+}
 
 
 def _downloaded(info: Any) -> str:
@@ -1425,9 +1491,10 @@ class MusicPlayer:
             return
         if track.state != "ready":
             g.queue.remove(track)
-            if track.state == "failed" and not track.waiting and g.text_channel_id is not None:
-                log.info("服务器 %s：%s 下载失败：%s", guild_id, track.url, track.error)
-                self._say(g.text_channel_id, f"⚠️ {track.label()}下载失败（{track.error}），跳过")
+            if track.state == "failed":
+                log.info("服务器 %s：%s 下载失败：%s", guild_id, track.url, track.error)  # 点歌的人在等着的也记下（日志里的点歌结果只留了前面一段）
+                if not track.waiting and g.text_channel_id is not None:
+                    self._say(g.text_channel_id, f"⚠️ {track.label()}下载失败（{track.error}），跳过")
         if g.current is None:
             self._start_next(guild_id, g)
         else:

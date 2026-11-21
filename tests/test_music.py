@@ -10,7 +10,11 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from helpers import CHANNEL, GUILD, FakeClock, make_engine, msg
 
@@ -328,6 +332,15 @@ class Playing(PlayerCase):
         self.assertEqual(self.said, [(CHANNEL, "⚠️ 《稻香》（UP主：UP） [3:20]下载失败（这个视频要登录、开大会员或者付费才能看），跳过")])
         self.assertNotIn("稻香", self.player.queue_text(GUILD))
 
+    async def test_first_song_failure_is_logged(self):
+        a = self.source.add(LINK, "晴天")
+        self.source.fail[a] = MusicError(music.BLOCKED_TEXT, retry=False)
+        with self.assertLogs("dsbot.music", "INFO") as logs:
+            self.assertEqual(await self.play(a), music.BLOCKED_TEXT)
+            await settle()
+        self.assertTrue(any("下载失败" in line and music.BLOCKED_TEXT in line for line in logs.output), logs.output)
+        self.assertEqual(self.said, [])  # 点歌的人在等着：结果由 play() 说，频道里不另外说
+
     async def test_rejected_links_and_no_results(self):
         self.assertEqual(await self.play("https://live.bilibili.com/21452505"), "这是直播，直播不放")
         self.assertEqual(await self.play("放 https://youtu.be/dQw4w9WgXcQ"), "现在只能放 B站的，YouTube 的放不了")
@@ -498,6 +511,7 @@ class Helpers(unittest.TestCase):
             ("ERROR: [BiliBili] BV1: Unable to extract initial state", "解析不了", False),
             ("ERROR: Postprocessing: ffprobe and ffmpeg not found", "ffmpeg", False),
             ("ERROR: unable to download video data: <urlopen error timed out>", "超时", False),
+            (BLOCKED_ERR, music.BLOCKED_TEXT, False),  # B站的音频服务器（腾讯云 EdgeOne）拦下了下载
             ("ERROR: something odd", "出错了（something odd）", True),
         ]
         for text, want, retry in cases:
@@ -530,6 +544,8 @@ class Helpers(unittest.TestCase):
         self.assertEqual(said.split("\n"), ["小D 点了歌「周杰伦 晴天」", "小D 点了歌「稻香」", "小D 切了歌", "小D 点了歌「七里香」"])
         self.assertIn('{"type": "music", "op": "play", "query": "周杰伦 晴天"}', SYSTEM_RULES)
         self.assertIn("只能放 B站的视频（放的是声音），直播不放", SYSTEM_RULES)
+        # 点歌的结果回来那一步用不了动作：别答应“我再搜一次”（正式环境里出过一次）
+        self.assertIn("结果回来以后这一轮没法再点：别说“我再试试”“我再搜一次”", SYSTEM_RULES)
         on = build_system_prompt(guild="g", channel="c", name="小D", persona="", summary=None, music=True)
         off = build_system_prompt(guild="g", channel="c", name="小D", persona="", summary=None)
         self.assertIn("- 点歌：能用（只能放 B站的视频，不放直播）", on)
@@ -593,6 +609,10 @@ class FakeYDL:
 
 class DownloadCancelled(Exception):
     pass
+
+
+# yt-dlp 下载时被 B站的音频服务器（upos-sz-mirrorcosov，腾讯云 EdgeOne）拦下来的报错，和正式环境日志里的一样
+BLOCKED_ERR = "ERROR: \r[download] Got error: HTTP Error 567: Unknown Status. Giving up after 3 retries"
 
 
 class FakeTavily:
@@ -1327,6 +1347,243 @@ class SecondReviewSource(BilibiliCase):
             await self.source.download(track)
         self.assertEqual(list(self.source.cache.iterdir()), [])
 
+    async def test_download_asks_in_ranged_chunks(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        await self.source.download(track)
+        download = [o for o in FakeYDL.opened if "progress_hooks" in o]
+        self.assertEqual(len(download), 1)
+        self.assertEqual(download[0]["http_chunk_size"], music.CHUNK_BYTES)  # 一段一段地要，每段都带 Range
+        self.assertLess(music.CHUNK_BYTES, 60 * 1024 * 1024)  # 有人报告 Akamai 不给一次要 64 MiB 以上的
+        # 也不能太小：十来分钟的歌（192 kbps 约 14 MB）要一段下完，同一个地址连着要好几次，mirrorcosov 会回 403
+        self.assertGreaterEqual(music.CHUNK_BYTES, 16 * 1024 * 1024)
+        self.assertEqual([download[0]["retry_sleep_functions"]["http"](n=i) for i in range(4)], [0.5, 1.0, 1.5, 1.5])
+        for opts in FakeYDL.opened:
+            if "progress_hooks" not in opts:
+                self.assertNotIn("http_chunk_size", opts)  # 找歌、拿信息的请求不分段
+        self.assertNotIn("http_headers", music._options())  # 也没有给所有请求都加上 Range
+
+    async def test_567_then_refresh(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        FakeYDL.download_errors = [Exception(BLOCKED_ERR)]
+        path = await self.source.download(track)
+        self.assertTrue(Path(path).is_file())
+        self.assertEqual(sum(1 for o in FakeYDL.opened if "progress_hooks" not in o), 2)  # 被拦下来：重新拿一次信息再下载
+
+    async def test_567_twice_gives_a_friendly_message(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        FakeYDL.download_errors = [Exception(BLOCKED_ERR), Exception(BLOCKED_ERR)]
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(track)
+        self.assertEqual(str(caught.exception), music.BLOCKED_TEXT)  # 不是 “出错了（[download] Got error: …）”
+        self.assertFalse(caught.exception.retry)
+        self.assertNotIsInstance(caught.exception, music.TryLater)  # 不会一直留在队列里每 3 分钟再试
+        self.assertEqual(list(self.source.cache.iterdir()), [])
+
+    async def test_567_then_403_still_says_blocked(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        FakeYDL.download_errors = [Exception(BLOCKED_ERR), Exception("ERROR: unable to download video data: HTTP Error 403: Forbidden")]
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(track)
+        self.assertEqual(str(caught.exception), music.BLOCKED_TEXT)  # 有一次被拦下来了：照这个说，不说成这个视频不能放
+
+    async def test_stall_then_403_says_stalled(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        FakeYDL.download_errors = [music._Stalled(), Exception("ERROR: unable to download video data: HTTP Error 403: Forbidden")]
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(track)
+        self.assertEqual(str(caught.exception), music.STALLED_TEXT)  # 服务器出了问题，不是这个视频不能放
+        self.assertFalse(caught.exception.retry)
+
+    async def test_567_then_stall_says_blocked(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        FakeYDL.download_errors = [Exception(BLOCKED_ERR), music._Stalled()]
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(track)
+        self.assertEqual(str(caught.exception), music.BLOCKED_TEXT)
+
+    async def test_403_twice(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        FakeYDL.download_errors = [Exception(forbidden), Exception(forbidden)]
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(track)
+        self.assertEqual(str(caught.exception), "B站不让下载这个视频的声音")
+        self.assertTrue(caught.exception.retry)
+
+    async def test_567_then_blocked_refresh_means_try_later(self):
+        FakeYDL.infos[LINK] = {"id": BV, "title": "晴天"}
+        track = await self.source.resolve(LINK)
+        FakeYDL.download_errors = [Exception(BLOCKED_ERR)]
+        FakeYDL.errors[LINK] = Exception("ERROR: [BiliBili] BV1: HTTP Error 412: Precondition Failed")
+        with self.assertRaises(music.TryLater):
+            await self.source.download(track)
+        self.assertEqual(music._AGAIN.sub("", music.BLOCKED_TEXT), "B站的服务器这会儿把下载拦下来了（567）")  # 暂停下载时换个说法
+
+
+class _CdnHandler(BaseHTTPRequestHandler):
+    """本机的假 B站音频服务器。/waf/…：像 mirrorcosov 那台，不带 Range 回 567、带了回 206；/always567/…：怎么都回 567；
+    /stall/…：前 CUT 个字节给了，后面的只回一个空的 206（yt-dlp 分段下载时会一直重新要）。空的回了 EMPTY_MAX 次以后改回 410：
+    防卡住的那段代码坏了的话，测试马上失败，不会一直卡在那里。"""
+
+    protocol_version = "HTTP/1.1"
+    body = bytes(range(256)) * 800  # 200 KiB
+    CUT = 50_000
+    EMPTY_MAX = 60
+    hits: list = []  # (路径的第一段, Range)
+    on_empty = None  # 回空的之前调一下（测试用它在这个时候切掉）
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        mode = self.path.split("/")[1]
+        wanted = self.headers.get("Range")
+        _CdnHandler.hits.append((mode, wanted))
+        if mode == "always567" or not wanted:
+            self.send_response(567, "Unknown Status")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        first, _, last = wanted.removeprefix("bytes=").partition("-")
+        start, end = int(first), min(int(last) if last else len(self.body) - 1, len(self.body) - 1)
+        if mode == "stall":
+            end = self.CUT - 1 if start < self.CUT else start - 1  # 后面的一个字节都不给
+            if start >= self.CUT and len(_CdnHandler.hits) > self.EMPTY_MAX:
+                self.send_response(410)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if start >= self.CUT and _CdnHandler.on_empty is not None:
+                _CdnHandler.on_empty()
+        data = self.body[start : end + 1]
+        self.send_response(206)
+        last_byte = end if end >= start else len(self.body) - 1  # 空的那种照样说是这一段（和出过问题的 CDN 一样）
+        self.send_header("Content-Range", f"bytes {start}-{last_byte}/{len(self.body)}")
+        self.send_header("Content-Type", "audio/mp4")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@unittest.skipUnless(importlib.util.find_spec("yt_dlp"), "没装 yt-dlp")
+class RangedDownloadRealYtdlp(unittest.IsolatedAsyncioTestCase):
+    """真的 yt-dlp 对着本机的假服务器下载（不连外网）：每个请求都带封顶的 Range，B站拦下不带 Range 请求的那台也下得下来。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        _CdnHandler.hits, _CdnHandler.on_empty = [], None
+        self.addCleanup(setattr, _CdnHandler, "on_empty", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.source = BiliSource(Path(self.tmp.name) / "music")
+        self.source.reset_cache()
+        self._saved = music.CHUNK_BYTES, music._retry_pause, music.STALL_REQUESTS
+        music._retry_pause = lambda n: 0  # 测试里重试不用等
+        # 设了 http_proxy 之类的环境变量时，发给本机的请求也会走代理：本机的不走
+        local = mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost"})
+        local.start()
+        self.addCleanup(local.stop)
+
+    def tearDown(self):
+        music.CHUNK_BYTES, music._retry_pause, music.STALL_REQUESTS = self._saved
+        self.tmp.cleanup()
+
+    def url(self, mode, fid="30280"):
+        return f"http://127.0.0.1:{self.server.server_address[1]}/{mode}/{fid}.m4s"
+
+    def resolved(self, mode):
+        """用和 BiliSource._resolve 一样的选项处理一份解析结果（不下载），当成 track.info。"""
+        import yt_dlp
+
+        formats = [
+            {"format_id": fid, "url": self.url(mode, fid), "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "tbr": tbr}
+            for fid, tbr in (("30216", 67), ("30280", 192))
+        ]
+        raw = {
+            "id": BV, "title": "晴天", "extractor": "BiliBili", "extractor_key": "BiliBili", "duration": 10,
+            "webpage_url": LINK, "original_url": LINK, "webpage_url_basename": BV, "webpage_url_domain": "bilibili.com",
+            "http_headers": {"Referer": LINK}, "formats": formats,
+        }  # fmt: skip
+        with yt_dlp.YoutubeDL(music._options(format=music.FORMAT, extract_flat="in_playlist")) as ydl:
+            return ydl.process_ie_result(raw, download=False)
+
+    def test_blocked_host_downloads_with_range(self):
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with self.assertRaises(urllib.error.HTTPError) as plain:
+            direct.open(self.url("waf"), timeout=10)  # 不带 Range：567（和 mirrorcosov 一样）
+        self.assertEqual(plain.exception.code, 567)
+        _CdnHandler.hits = []
+        path = self.source._download(Track(url=LINK, title="晴天", info=self.resolved("waf")))
+        self.assertEqual(Path(path).read_bytes(), _CdnHandler.body)
+        self.assertEqual(len(_CdnHandler.hits), 1)  # 一段就下完了
+        self.assertRegex(_CdnHandler.hits[0][1], r"^bytes=0-\d+$")  # 带着封顶的 Range
+
+    def test_long_audio_in_several_ranges(self):
+        music.CHUNK_BYTES = 16 * 1024  # 假装每段只有 16 KiB：200 KiB 的文件要分十几段
+        path = self.source._download(Track(url=LINK, title="晴天", info=self.resolved("waf")))
+        self.assertEqual(Path(path).read_bytes(), _CdnHandler.body)
+        # 比 STALL_REQUESTS 多：每段都拿到了数据，要了几次都不算卡住
+        self.assertGreater(len(_CdnHandler.hits), music.STALL_REQUESTS)
+        for _, wanted in _CdnHandler.hits:
+            self.assertRegex(wanted, r"^bytes=\d+-\d+$")
+
+    async def test_still_blocked_after_refresh(self):
+        refreshed = []
+
+        async def resolve(url):
+            refreshed.append(url)
+            return Track(url=url, title="晴天", info=self.resolved("always567"))
+
+        self.source.resolve = resolve
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(Track(url=LINK, title="晴天", info=self.resolved("always567")))
+        self.assertEqual(str(caught.exception), music.BLOCKED_TEXT)
+        self.assertEqual(refreshed, [LINK])  # 被拦下来以后重新拿了一次信息
+        self.assertGreaterEqual(len(_CdnHandler.hits), 2)  # 下载了两次（每次 yt-dlp 自己还会重试几下）
+        self.assertTrue(all(wanted for _, wanted in _CdnHandler.hits))  # 每个请求都带着 Range
+        self.assertEqual(list(self.source.cache.iterdir()), [])
+
+    async def test_server_that_only_sends_empty_replies(self):
+        refreshed = []
+
+        async def resolve(url):
+            refreshed.append(url)
+            return Track(url=url, title="晴天", info=self.resolved("stall"))
+
+        self.source.resolve = resolve
+        with self.assertRaises(MusicError) as caught:
+            await self.source.download(Track(url=LINK, title="晴天", info=self.resolved("stall")))
+        self.assertEqual(str(caught.exception), music.STALLED_TEXT)
+        self.assertEqual(refreshed, [LINK])  # 换了个地址又试了一次
+        # 没有一直要下去：每次下载最多 1 次拿到数据 + STALL_REQUESTS 次空的（不加这个，yt-dlp 会一直重新要同一段）
+        self.assertLessEqual(len(_CdnHandler.hits), 2 * (music.STALL_REQUESTS + 1))
+        self.assertEqual(list(self.source.cache.iterdir()), [])
+
+    def test_cancel_while_the_server_sends_empty_replies(self):
+        music.STALL_REQUESTS = 10_000  # 只有切掉才停得下来
+        track = Track(url=LINK, title="晴天", info=self.resolved("stall"))
+        _CdnHandler.on_empty = track.cancel.set  # 服务器开始回空的时候切掉
+        with self.assertRaises(MusicError) as caught:
+            self.source._download(track)
+        self.assertEqual(str(caught.exception), "取消了")
+        self.assertLessEqual(len(_CdnHandler.hits), 3)  # 光回空的时候 yt-dlp 不报进度，下一次要数据之前也得停
+        self.assertEqual(list(self.source.cache.iterdir()), [])
+
 
 class SecondReviewHelpers(unittest.TestCase):
     def test_pick_link_only_fixes_near_copies(self):
@@ -1337,6 +1594,16 @@ class SecondReviewHelpers(unittest.TestCase):
 
     def test_more_messages(self):
         self.assertIn("番剧", str(explain(Exception("ERROR: No suitable extractor (BiliBiliBangumi) found for URL https://x"))))
+
+    def test_567_path_fits_in_ready_wait(self):
+        retries = music._options()["retries"]
+        pauses = sum(music._retry_pause(n=i) for i in range(retries))
+        # 最坏的情况：两次下载都被拦下来（每次 1 次加重试 retries 次，一次请求约 0.3 秒），中间重新拿一次信息（最多先等
+        # API_GAP，再花 2 秒左右）。点的第一首要在 READY_WAIT 之内有结果，才能直接告诉点歌的人，不先说“下好了马上放”
+        self.assertLess(2 * (pauses + (retries + 1) * 0.3) + music.API_GAP + 2.0, music.READY_WAIT)
+        # 服务器卡住的那条路也一样：每次下载 1 次拿到数据 + STALL_REQUESTS 次空的（中间不等）
+        self.assertLess(2 * (music.STALL_REQUESTS + 1) * 0.3 + music.API_GAP + 2.0, music.READY_WAIT)
+        self.assertGreater(music.STALL_REQUESTS, retries + 1)  # yt-dlp 自己的重试不能被当成服务器卡住了
 
     def test_last_music_line(self):
         from dsbot.render import last_music_line
