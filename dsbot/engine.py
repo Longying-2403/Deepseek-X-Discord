@@ -6406,7 +6406,9 @@ class Engine:
                 people, channels = await self._directory(st, text, kind, directory)
                 for j, chunk in enumerate(split_for_discord(text)):
                     first = i == 0 and j == 0
-                    chunk, pings = self._link_mentions(st, chunk, people, channels, kind, directory)
+                    pings = []
+                    if people or channels:
+                        chunk, pings = self._link_mentions(st, chunk, people, channels, kind, directory)
                     try:
                         sent = await self.transport.send(
                             st.channel_id, chunk, reply_to=reply_mid if first else None, ping=ping and first, mentions=pings
@@ -6424,7 +6426,9 @@ class Engine:
     ) -> tuple[dict[str, frozenset[int]], dict[str, frozenset[int]]]:
         """它在话里能 @ 的人和能链接的频道。人按名字找：最近在这个频道说过话、被 @ 过的人，其次是有人设卡的人；
         有人叫它的时候，还对不上的名字再按名字开头到服务器成员里找一次。"""
-        if "people" not in cache:
+        has_people = "@" in text or "＠" in text
+        has_channels = "#" in text or "＃" in text
+        if has_people and "people" not in cache:
             recent: dict[str, set[int]] = {}
             for uid, name in st.people.items():
                 for form in name_forms(name):
@@ -6439,9 +6443,10 @@ class Engine:
                         cards.setdefault(form, set()).add(uid)
             cache["tiers"] = [recent, cards]
             cache["people"] = merge_tiers(cache["tiers"])
-            cache["channels"] = {name: frozenset(ids) for name, ids in self.transport.channel_names(st.guild_id).items()}
             cache["searched"] = set()
-        if kind == "mention" and ("@" in text or "＠" in text) and not self._sync_foreign(st):
+        if has_channels and "channels" not in cache:
+            cache["channels"] = {name: frozenset(ids) for name, ids in self.transport.channel_names(st.guild_id).items()}
+        if has_people and kind == "mention" and not self._sync_foreign(st):
             # 和别的服务器的频道连通时不按名字到这里的成员里找：写的多半是那边的人，这里同名的人会被 @ 到
             _, _, unknown = link(text, cache["people"], {})
             starts = [u for u in unknown if u[:2] not in cache["searched"]][:3]
@@ -6455,7 +6460,7 @@ class Engine:
                 if found:
                     cache["tiers"].append(found)
                     cache["people"] = merge_tiers(cache["tiers"])
-        return cache["people"], cache["channels"]
+        return cache["people"] if has_people else {}, cache["channels"] if has_channels else {}
 
     def _link_mentions(
         self,

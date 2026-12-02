@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
 from helpers import CHANNEL, GUILD, make_engine, msg
 
@@ -59,6 +60,33 @@ async def chat(engine, clock, mid, text, author=11, name="阿明", **kw):
 
 
 class InChat(unittest.IsolatedAsyncioTestCase):
+    async def test_builds_only_the_name_directories_used_in_a_reply(self):
+        cases = [
+            (["明天见"], ["明天见"], 0, 0),
+            (["@老王 早", "＠老王 再见"], ["<@15> 早", "<@15> 再见"], 1, 0),
+            (["去 #游戏", "回 ＃游戏"], ["去 <#300>", "回 <#300>"], 0, 1),
+            (["稍等", "去 ＃游戏", "@老王 看 #游戏"], ["稍等", "去 <#300>", "<@15> 看 <#300>"], 1, 1),
+        ]
+        for texts, expected, people_reads, channel_reads in cases:
+            with self.subTest(texts=texts):
+                cards = CardStore(":memory:")
+                self.addCleanup(cards.close)
+                cards.put(GUILD, 15, "老王", "喜欢钓鱼", via="command")
+                reply = ACTIONS(REPLY(1, *texts))
+                engine, _, transport, clock = make_engine(lambda call: reply, cards=cards)
+                self.addCleanup(engine.store.close)
+                transport.channel_map = {"游戏": {300}}
+                with (
+                    patch.object(cards, "owners", wraps=cards.owners) as owners,
+                    patch.object(transport, "channel_names", wraps=transport.channel_names) as channels,
+                ):
+                    await chat(engine, clock, 501, "在吗", mentions_bot=True)
+                self.assertEqual([sent[1] for sent in transport.sent], expected)
+                self.assertEqual(transport.sent[0][2:], (501, True))
+                self.assertEqual(owners.call_count, people_reads)
+                self.assertEqual(channels.call_count, channel_reads)
+                self.assertEqual(transport.member_searches, [])
+
     async def test_people_who_spoke_get_pinged_when_it_was_called(self):
         outputs = iter([ACTIONS(), ACTIONS(REPLY(2, "@小雨 副本要开了，快上线")), ACTIONS(REPLY(3, "@小雨 再叫一次"))])
         engine, llm, transport, clock = make_engine(lambda call: next(outputs))
