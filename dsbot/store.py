@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS reminders (
     say TEXT,                     -- 到点时说的那句话（设的时候就写好了）
     due_at REAL NOT NULL,
     created_at REAL NOT NULL,
-    status TEXT NOT NULL          -- pending（等本人点确认）/ set / done / missed / failed / cancelled
+    status TEXT NOT NULL          -- pending / set / sending / done / uncertain（投递待核对）/ missed / failed / cancelled
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (status, due_at);
 CREATE TABLE IF NOT EXISTS announce_channels (
@@ -239,6 +239,7 @@ _MIGRATIONS = (
     ("chat_syncs", "joined_next", "INTEGER NOT NULL DEFAULT 0"),
     # 连通组的记录几个频道分开整理，不是按先后连着整理完的：这一条整理过了（断开时拿回去的也照这个算，免得整理两遍）
     ("turns", "reviewed", "INTEGER NOT NULL DEFAULT 0"),
+    ("reminders", "uncertain_at", "REAL"),  # 何时发现投递结果不明，长时间停机后从恢复时开始展示
 )
 
 
@@ -304,6 +305,8 @@ class Store:
         self._migrate()
         # 上次运行到一半就停了（断电、强制关闭）的调用：不会再有结果了
         self.db.execute("UPDATE usage SET outcome = 'error' WHERE outcome = 'pending'")
+        # Discord 可能已经收到上次进程发出的消息。保留为待核对，避免重启后重复提醒。
+        self.db.execute("UPDATE reminders SET status = 'uncertain', uncertain_at = ? WHERE status = 'sending'", (time.time(),))
         self.db.commit()
         # 服务器 -> 组（每一轮都要查好几次：放在内存里，按加入的先后排）
         self._groups: dict[int, int] = {
@@ -988,13 +991,18 @@ class Store:
         return cur.rowcount == 1
 
     def reminders_of(self, owner_id: int, *, missed_since: float | None = None) -> list[Reminder]:
-        """他设好的提醒，按时间排；missed_since：这之后错过了的也列出来（排在前面）。"""
+        """他设好的提醒，按时间排。传 missed_since 时也列出近期错过、投递结果待核对的提醒。"""
         rows = self.db.execute(
-            "SELECT * FROM reminders WHERE owner_id = ? AND (status = 'set' OR (status = 'missed' AND due_at >= ?)) "
+            "SELECT * FROM reminders WHERE owner_id = ? AND (status = 'set' OR "
+            "(status IN ('missed', 'uncertain') AND COALESCE(uncertain_at, due_at) >= ?)) "
             "ORDER BY due_at, id",
             (owner_id, missed_since if missed_since is not None else float("inf")),
         )
         return [self._reminder(r) for r in rows]
+
+    def mark_delivery_uncertain(self, rid: int, now: float) -> None:
+        with self.db:
+            self.db.execute("UPDATE reminders SET status = 'uncertain', uncertain_at = ? WHERE id = ? AND status = 'sending'", (now, rid))
 
     def guild_reminders(self, guild_id: int) -> list[Reminder]:
         """这个服务器里设好的、到点在频道里说的提醒（私信里设的、发私信的不算），按时间排。"""
@@ -1079,7 +1087,8 @@ class Store:
         """没人点确认的作废；办完了、取消了很久的删掉。"""
         with self.db:
             self.db.execute("UPDATE reminders SET status = 'cancelled' WHERE status = 'pending' AND created_at < ?", (pending_before,))
-            self.db.execute("DELETE FROM reminders WHERE status NOT IN ('set', 'pending') AND due_at < ?", (gone_before,))
+            self.db.execute("DELETE FROM reminders WHERE status NOT IN ('set', 'pending', 'sending') "
+                            "AND COALESCE(uncertain_at, due_at) < ?", (gone_before,))
 
     def drop_reminders(self, *, owner_id: int | None = None, guild_id: int | None = None) -> int:
         """删掉一个人的全部提醒，或者一个服务器里的全部提醒（bot 被踢出去、主人删掉某个人的数据）。"""

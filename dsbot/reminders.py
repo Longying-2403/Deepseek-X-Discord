@@ -16,7 +16,7 @@ MAX_SAY_CHARS = 300  # 到点时说的那句话最多多少字
 MIN_AHEAD = 30.0  # 至少是这么多秒以后的事
 MAX_AHEAD = 366 * 86400.0  # 最远设到一年以后
 PENDING_SECONDS = 600.0  # 确认消息多久没人点就作废
-KEEP_SECONDS = 3 * 86400.0  # 错过了的在列表里留几天
+KEEP_SECONDS = 3 * 86400.0  # 错过或投递结果待核对的提醒在个人列表里留几天
 BUTTON = "dsr"  # 确认按钮的 custom_id：dsr:ok:编号 / dsr:no:编号
 
 _FULL = re.compile(r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?[ T]*(\d{1,2})[:：点时](\d{1,2})?分?(?::\d{1,2})?$")
@@ -39,7 +39,7 @@ class Reminder:
     say: str | None = None  # 到点时说的那句话（模型设的时候写的；没写就用“提醒：内容”）
     due_at: float = 0.0
     created_at: float = 0.0
-    status: str = "pending"  # pending（等确认）/ set / done / missed / failed / cancelled
+    status: str = "pending"  # pending（等确认）/ set / sending / done / uncertain / missed / failed / cancelled
 
 
 def _number(value: Any) -> float | None:

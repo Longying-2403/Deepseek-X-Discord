@@ -575,6 +575,26 @@ class Commands(BotCase):
 
         return NS(user=NS(id=user, display_name="阿明"), guild_id=None, channel_id=DM, response=FakeResponse(self.sent), followup=NS(send=followup))
 
+    async def test_uncertain_delivery_is_only_in_the_owners_history(self):
+        from dsbot.commands import guild_reminders_text, reminder_choices
+
+        engine, _, _, clock = setup([])
+        bot, view, _ = self.commands(engine)
+        rid = engine.store.add_reminder(
+            Reminder(0, 11, "阿明", GUILD, CHANNEL, False, False, [(11, "阿明")], "开会", due_at=T0, status="sending")
+        )
+        engine.store.mark_delivery_uncertain(rid, clock())
+        await view(self.interaction())
+        listing, private = self.sent[0]
+        self.assertTrue(private)
+        self.assertIn("0 / 15 条", listing)
+        self.assertIn("开会〔投递待核对", listing)
+        mine = engine.store.reminders_of(11, missed_since=clock() - rm.KEEP_SECONDS)
+        self.assertEqual(reminder_choices(bot, mine, ""), [])
+        self.assertNotIn("开会", guild_reminders_text(bot, GUILD))
+        await view(self.interaction(user=22))
+        self.assertNotIn("开会〔投递待核对", self.sent[0][0])
+
     async def test_view_and_cancel(self):
         from dsbot.commands import guild_reminders_text, reminder_choices
 

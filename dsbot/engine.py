@@ -301,7 +301,8 @@ class Transport(Protocol):
     def channel_info(self, channel_id: int) -> ChannelInfo: ...
 
     async def send(
-        self, channel_id: int, text: str, *, reply_to: int | None, ping: bool, mentions: Sequence[int] = ()
+        self, channel_id: int, text: str, *, reply_to: int | None, ping: bool, mentions: Sequence[int] = (),
+        before_send: Callable[[], bool] | None = None,
     ) -> int | None: ...  # mentions：这条消息里真的要提醒（ping）的人
 
     async def react(self, channel_id: int, message_id: int, emoji: str) -> bool: ...
@@ -898,6 +899,7 @@ class Engine:
         self._last_housekeep = 0.0
         self._reach: dict[int, tuple[int, str, int | None, int | None]] | None = None  # 开了主动私信的人（每次 tick 重读）
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._scheduled_reminders: set[int] = set()  # 正在找目标或投递的提醒，下一次 tick 无需再调度
         self.searcher = searcher
         self.interactions: dict[tuple[int, int], deque[Interaction]] = {}  # (服务器, 人) -> 最近跟它的几次对话
         self.pinged: dict[tuple[int, int], float] = {}  # (服务器, 人) -> 上次在话里 @ 提醒他的时间
@@ -2199,39 +2201,65 @@ class Engine:
         if self.closing:
             return
         for r in self.store.reminders_due(now):
+            if r.id in self._scheduled_reminders:
+                continue
             if now - r.due_at > self.ec.remind_late_hours * 3600.0:
                 if self.store.move_reminder(r.id, "set", "missed"):
                     log.info("频道 %s：有一条提醒晚了 %s，不发了", r.channel_id, rm.span_text(now - r.due_at))
                     self._remind_note(r.channel_id, REMIND_NOTE_MISSED.format(name=r.owner_name, text=r.text))
                 continue
-            if not self.store.move_reminder(r.id, "set", "done"):
-                continue  # 先记成办完了再发：发到一半重启了也不会发两遍
             task = asyncio.get_running_loop().create_task(self._remind_fire(r, now))
+            self._scheduled_reminders.add(r.id)
+            task.add_done_callback(lambda _, rid=r.id: self._scheduled_reminders.discard(rid))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
     async def _remind_fire(self, r: Reminder, now: float) -> None:
         sent: int | None = None
         said_here: str | None = None  # 在说的那个频道（私信）里发出去的那句
+        sending = False
+
+        def begin() -> bool:
+            # 找频道、开私信时仍能恢复或取消。真正发消息前才记成投递中。
+            nonlocal sending
+            sending = self.store.move_reminder(r.id, "set", "sending")
+            return sending
+
         try:
             if r.private:
                 said_here = rm.fire_text(r, now, by_dm=True)
-                sent = await self.transport.send(r.channel_id, said_here, reply_to=None, ping=False)
+                sent = await self.transport.send(r.channel_id, said_here, reply_to=None, ping=False, before_send=begin)
             else:
                 ids = [uid for uid, _ in r.targets]
                 send_dm = getattr(self.transport, "send_dm", None) if r.dm else None
                 if send_dm is not None:
-                    sent = await send_dm(ids[0], rm.fire_text(r, now, by_dm=True, guild_name=self._guild_name(r.guild_id)))
+                    sent = await send_dm(
+                        ids[0], rm.fire_text(r, now, by_dm=True, guild_name=self._guild_name(r.guild_id)), before_send=begin
+                    )
                 if sent is None:
-                    # 私信发不出去（他关了私信、屏蔽了它）：回到说的那个频道里 @ 他
+                    # 私信明确没发成才回频道。回退也有自己的投递边界。
+                    if sending:
+                        if not self.store.move_reminder(r.id, "sending", "set"):
+                            return
+                        sending = False
                     said_here = rm.fire_text(r, now, by_dm=False, fallback=r.dm)
-                    sent = await self.transport.send(r.channel_id, said_here, reply_to=None, ping=False, mentions=ids)
+                    sent = await self.transport.send(
+                        r.channel_id, said_here, reply_to=None, ping=False, mentions=ids, before_send=begin
+                    )
+        except asyncio.CancelledError:
+            if sending:
+                self.store.mark_delivery_uncertain(r.id, self.clock())
+            raise
         except Exception:
             log.exception("频道 %s：发提醒出错", r.channel_id)
-            sent = None
+            if sending:
+                self.store.mark_delivery_uncertain(r.id, self.clock())
+                return
         if sent is None:
-            self.store.move_reminder(r.id, "done", "failed")
-            log.warning("频道 %s：有一条提醒发不出去（缺权限？频道没了？）", r.channel_id)
+            if self.store.move_reminder(r.id, "sending" if sending else "set", "failed"):
+                log.warning("频道 %s：有一条提醒发不出去（缺权限？频道没了？）", r.channel_id)
+            return
+        if not self.store.move_reminder(r.id, "sending", "done"):
             return
         log.info("频道 %s：提醒发出去了（%s）", r.channel_id, "私信" if r.private or said_here is None else "频道")
         if said_here is not None:

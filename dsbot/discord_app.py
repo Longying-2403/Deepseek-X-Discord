@@ -259,7 +259,8 @@ class DiscordTransport:
         return sent.id
 
     async def send(
-        self, channel_id: int, text: str, *, reply_to: int | None, ping: bool, mentions: Sequence[int] = ()
+        self, channel_id: int, text: str, *, reply_to: int | None, ping: bool, mentions: Sequence[int] = (),
+        before_send: Callable[[], bool] | None = None,
     ) -> int | None:
         channel = await self._resolve(channel_id)
         if channel is None:
@@ -269,10 +270,21 @@ class DiscordTransport:
             text = converted
         kwargs = self._base_kwargs(channel_id, reply_to, ping, mentions)
         kwargs["suppress_embeds"] = True  # 回答里带的来源链接不展开预览，免得刷屏
+        return await self._send_text(channel, text, before_send, **kwargs)
+
+    async def _send_text(
+        self, channel: Any, text: str, before_send: Callable[[], bool] | None, **kwargs: Any,
+    ) -> int | None:
+        if before_send is not None and not before_send():
+            return None
         try:
             sent = await channel.send(text, **kwargs)
-        except Exception as exc:  # HTTPException，以及网络断开时的 OSError / aiohttp 错误
-            log.warning("发消息失败（频道 %s）：%r", channel_id, exc)
+        except Exception as exc:
+            # 提醒只有在明确被拒时才能回退到另一个频道。网络中断或 5xx 可能发生在 Discord 收到消息之后。
+            rejected = isinstance(exc, discord.HTTPException) and exc.status in (400, 401, 403, 404, 413, 429)
+            if before_send is not None and not rejected:
+                raise
+            log.warning("发消息失败（频道 %s）：%r", channel.id, exc)
             return None
         self.remember_sent(sent.id)
         return sent.id
@@ -300,18 +312,17 @@ class DiscordTransport:
         self.remember_sent(sent.id)
         return sent.id
 
-    async def send_dm(self, user_id: int, text: str) -> int | None:
+    async def send_dm(self, user_id: int, text: str, *, before_send: Callable[[], bool] | None = None) -> int | None:
         """私信一个人（到点的提醒）。他没私信过它也能发；关了私信、屏蔽了它就发不出去（返回 None）。"""
         try:
             user = self.client.get_user(user_id) or await self.client.fetch_user(user_id)
-            sent = await user.send(
-                text[:DISCORD_LIMIT], allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True
-            )
+            channel = await user.create_dm()
         except Exception as exc:
             log.warning("私信发不出去：%r", exc)
             return None
-        self.remember_sent(sent.id)
-        return sent.id
+        return await self._send_text(
+            channel, text[:DISCORD_LIMIT], before_send, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True
+        )
 
     async def react(self, channel_id: int, message_id: int, emoji: str) -> bool:
         channel = await self._resolve(channel_id)

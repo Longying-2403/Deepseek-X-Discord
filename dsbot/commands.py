@@ -998,10 +998,10 @@ def reminder_line(bot: "DSBot", r: Reminder, *, you: int | None = None, owner: b
     now = bot.engine.clock()
     where = "私信" if r.dm or r.private else f"<#{r.channel_id}>"
     by = f"{discord_safe(r.owner_name)} 设的 · " if owner else ""
-    missed = "〔错过了：到点时它不在线〕" if r.status == "missed" else ""
+    note = {"missed": "〔错过了：到点时它不在线〕", "uncertain": "〔投递待核对，请查看目标频道或私信〕"}.get(r.status, "")
     return (
         f"{when_text(r.due_at, now, bot.engine.tz)} · {where} · {by}提醒{discord_safe(whom_text(r, you=you))}："
-        f"{discord_safe(r.text)}{missed}"
+        f"{discord_safe(r.text)}{note}"
     )
 
 
@@ -1025,6 +1025,8 @@ def reminder_choices(bot: "DSBot", items: list[Reminder], current: str, *, you: 
     typed = current.strip().lower()
     out: list[Choice[int]] = []
     for i, r in enumerate(items, 1):
+        if r.status == "uncertain":
+            continue
         label = f"{i}. {when_text(r.due_at, now, bot.engine.tz)} 提醒{whom_text(r, you=you)}：{r.text}"
         if typed and typed not in label.lower():
             continue

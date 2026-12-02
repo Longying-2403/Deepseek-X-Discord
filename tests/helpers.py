@@ -115,7 +115,9 @@ class FakeTransport:
             return self.places[channel_id]
         return ChannelPlace(guild_id=GUILD, name=self.names.get(channel_id, f"频道{channel_id}"), public=True)
 
-    async def send(self, channel_id, text, *, reply_to, ping, mentions=()):
+    async def send(self, channel_id, text, *, reply_to, ping, mentions=(), before_send=None):
+        if before_send is not None and not before_send():
+            return None
         if not self.can_send:
             return None
         self._next_id += 1
@@ -131,8 +133,10 @@ class FakeTransport:
         self.__dict__.setdefault("cards", []).append((channel_id, text, confirm))
         return self._next_id
 
-    async def send_dm(self, user_id, text):
+    async def send_dm(self, user_id, text, *, before_send=None):
         """私信一个人（到点的提醒）：记在 dms 里 (人, 话)；blocked 里的人发不出去。"""
+        if before_send is not None and not before_send():
+            return None
         if not self.can_send or user_id in self.__dict__.get("blocked", ()):
             return None
         self._next_id += 1
