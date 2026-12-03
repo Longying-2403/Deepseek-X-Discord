@@ -1137,13 +1137,25 @@ class MemoryStore:
         ).fetchone()
         return self._dm(r) if r is not None else None
 
-    def dm_shared(self) -> list[tuple[int, DmMemory]]:
-        """所有人标成可共享的私信记忆：[(人, 那一条)]，最近改过的在前。"""
-        rows = self.db.execute(
+    def dm_shared(self, user_ids: Collection[int] | None = None) -> list[tuple[int, DmMemory]]:
+        """这些人标成可共享的非敏感私信记忆，最近改过的在前。不指定人时列出所有人的。"""
+        sql = (
             "SELECT user_id, no, text, sensitive, updated_at, via, shared_as FROM dm_memories "
-            "WHERE shared_as IS NOT NULL AND sensitive = 0 ORDER BY updated_at DESC, user_id, no"
+            "WHERE shared_as IS NOT NULL AND sensitive = 0"
         )
-        return [(int(r["user_id"]), self._dm(r)) for r in rows]
+        if user_ids is None:
+            rows = self.db.execute(sql + " ORDER BY updated_at DESC, user_id, no")
+            return [(r["user_id"], self._dm(r)) for r in rows]
+
+        ids = list(set(user_ids))
+        shared = []
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            marks = ",".join("?" for _ in batch)
+            rows = self.db.execute(sql + f" AND user_id IN ({marks})", batch)
+            shared.extend((r["user_id"], self._dm(r)) for r in rows)
+        shared.sort(key=lambda item: (-item[1].updated_at, item[0], item[1].no))
+        return shared
 
     def dm_share(self, user_id: int, no: int, name: str | None) -> bool:
         """本人把一条标成可共享（name：他现在的名字）或者取消（None）。敏感的标不了。不算改了内容（updated_at 不动）。"""

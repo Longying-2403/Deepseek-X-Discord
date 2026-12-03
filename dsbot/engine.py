@@ -5633,17 +5633,11 @@ class Engine:
         if st.private or not self._dm_memory_on(view) or self._sync_foreign(st):
             return []
         assert self.memory is not None
-        here = set(self._group_guilds(st.guild_id))
-        homes: dict[int, bool] = {}
+        users = self.store.dm_users_for_guild(st.guild_id)
         out: list[tuple[str, str]] = []
         used = 0
         limit = self.ec.dm_memory_entry_chars + 20
-        for user_id, e in self.memory.dm_shared():
-            if user_id not in homes:
-                home = self.store.dm_home(user_id)
-                homes[user_id] = home is not None and home[0] in here
-            if not homes[user_id]:
-                continue
+        for _, e in self.memory.dm_shared(users):
             if out and used + len(e.text) > max(0, self.ec.dm_shared_prompt_chars):
                 break
             used += len(e.text)

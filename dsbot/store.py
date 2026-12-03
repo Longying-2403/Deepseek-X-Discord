@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS dm_homes (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_dm_homes_channel ON dm_homes (channel_id);
+CREATE INDEX IF NOT EXISTS idx_dm_homes_guild ON dm_homes (guild_id);
 CREATE TABLE IF NOT EXISTS dm_reach (
     user_id INTEGER PRIMARY KEY,  -- 让它主动私信自己的人（/ds-dm 主动；每个人只管自己的）
     level TEXT NOT NULL,          -- low / mid / high（关掉就删掉这一行）
@@ -151,6 +152,7 @@ CREATE TABLE IF NOT EXISTS server_groups (
     group_id INTEGER NOT NULL,     -- 哪个组：负数，组里共用的人设卡、长期记忆按它存（和服务器 ID 撞不上）
     joined_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_server_groups_group ON server_groups (group_id);
 CREATE TABLE IF NOT EXISTS server_group_seq (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     next_no INTEGER NOT NULL       -- 下一个新组的编号（组的 ID 是它的负数；散掉的组的编号不再用）
@@ -910,6 +912,18 @@ class Store:
         """私信频道 -> (人, 服务器)。"""
         rows = self.db.execute("SELECT user_id, guild_id, channel_id FROM dm_homes WHERE channel_id IS NOT NULL")
         return {int(r["channel_id"]): (int(r["user_id"]), int(r["guild_id"])) for r in rows}
+
+    def dm_users_for_guild(self, guild_id: int) -> list[int]:
+        """私信挂在这个服务器或同组服务器的人，包括还没记下私信频道的人。"""
+        group = self.group_of(guild_id)
+        if group is None:
+            rows = self.db.execute("SELECT user_id FROM dm_homes WHERE guild_id = ?", (guild_id,))
+        else:
+            rows = self.db.execute(
+                "SELECT user_id FROM dm_homes WHERE guild_id IN (SELECT guild_id FROM server_groups WHERE group_id = ?)",
+                (group,),
+            )
+        return [r["user_id"] for r in rows]
 
     def set_dm_home(self, user_id: int, guild_id: int, channel_id: int | None) -> None:
         with self.db:

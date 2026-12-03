@@ -23,6 +23,21 @@ HEAD = "## 群友愿意让这里知道的事"
 
 
 class Store(unittest.TestCase):
+    def test_shared_entries_keep_global_order_across_batches(self):
+        memory = MemoryStore(":memory:")
+        self.addCleanup(memory.close)
+        users = range(1, 1002)
+        for user in users:
+            no = memory.dm_add(user, "共享记忆", sensitive=False, via="chat", now=10 if user % 2 else 20)
+            memory.dm_share(user, no, "群友")
+        no = memory.dm_add(1000, "另一条", sensitive=False, via="chat", now=20)
+        memory.dm_share(1000, no, "群友")
+
+        entries = [(user, entry.no) for user, entry in memory.dm_shared(users)]
+        newest = [(user, 1) for user in users if user % 2 == 0] + [(1000, 2)]
+        older = [(user, 1) for user in users if user % 2 == 1]
+        self.assertEqual(entries, newest + older)
+
     def test_share_and_unshare(self):
         memory = MemoryStore(":memory:")
         a = memory.dm_add(11, "最近在学吉他", sensitive=False, via="chat", now=100.0)
@@ -78,6 +93,39 @@ class InServers(unittest.IsolatedAsyncioTestCase):
 
     def notes(self, system):
         return system.split(HEAD)[1].split("\n## ")[0] if HEAD in system else ""
+
+    async def test_unrelated_users_do_not_add_queries_to_a_reply(self):
+        counts = []
+        for foreign_users in (0, 100):
+            engine, llm, _, _, memory = setup(chat([ACTIONS(REPLY(1, "在"))]))
+            self.addCleanup(engine.store.close)
+            self.addCleanup(memory.close)
+            self.addCleanup(engine.cards.close)
+            for user in range(1000, 1000 + foreign_users):
+                engine.store.set_dm_home(user, OTHER, DM + user)
+                no = memory.dm_add(user, "在学吉他", sensitive=False, via="chat")
+                memory.dm_share(user, no, "外服群友")
+
+            queries = []
+            engine.store.db.set_trace_callback(queries.append)
+            memory.db.set_trace_callback(queries.append)
+            self.assertNotIn(HEAD, await self.ask(engine, llm))
+            counts.append(sum(query.lstrip().upper().startswith(("SELECT", "WITH")) for query in queries))
+        self.assertEqual(counts[0], counts[1])
+
+    async def test_group_memory_disappears_when_marked_sensitive(self):
+        engine, llm, _, clock, memory = setup(chat([ACTIONS(REPLY(1, "在"))]))
+        group = engine.store.new_group_id()
+        engine.store.join_group(GUILD, group)
+        engine.store.join_group(OTHER, group)
+        engine.store.set_dm_home(13, OTHER, None)
+        no = memory.dm_add(13, "周末学吉他", sensitive=False, via="chat")
+        memory.dm_share(13, no, "阿凯")
+        self.assertIn("- 阿凯：周末学吉他", self.notes(await self.ask(engine, llm)))
+
+        memory.dm_edit(13, no, None, sensitive=True, via="command")
+        clock.advance(60)
+        self.assertNotIn(HEAD, await self.ask(engine, llm, 2))
 
     async def test_listed_in_the_home_server_for_everyone(self):
         engine, llm, transport, clock, memory = setup(chat([ACTIONS(REPLY(1, "在"))] * 6))
