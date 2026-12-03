@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .images import to_data_uri
-from .dstools import DeepSeekTools, ToolError
+from .dstools import DeepSeekTools, ToolError, keep_tool_charge
 from .models import FileText, LinkResult
 from .net import FetchError, HttpClient, check_url, host_of
 from .tavily import Tavily, TavilyError
@@ -321,6 +321,9 @@ class LinkReader:
             return check_url(url) is None
         return self._pages() and openable(url)
 
+    def paid_fetch(self, url: str) -> bool:
+        return self.tools is not None and tweet_id(url) is None
+
     async def read(self, url: str, *, max_chars: int, image_side: int | None = None, pay: bool = True) -> LinkResult:
         """pay=False：今天的预算用完了，不用要花钱的 DeepSeek Fetch（推文、Tavily 不花钱，照常）。"""
         tid = tweet_id(url)
@@ -392,7 +395,8 @@ class LinkReader:
                 empty = got  # 再让 Tavily 试试
         if self.tavily is not None:
             try:
-                raw = await self.tavily.extract(url)
+                with keep_tool_charge(paid):
+                    raw = await self.tavily.extract(url)
             except TavilyError as exc:
                 ours = exc.status in (401, 403, 432, 433)  # key 不对、额度用完：要你处理
                 reasons.append(self._why(exc.transient, ours))
@@ -417,7 +421,8 @@ class LinkReader:
 
     async def _tidy(self, url: str, raw: str, max_chars: int, title: str, *, paid: int = 0) -> LinkResult:
         # 网页可能很长：放到线程里整理，别卡住别的频道
-        text, cut = await asyncio.to_thread(tidy_markdown, raw, max_chars)  # cut：原文太长，后面的没整理
+        with keep_tool_charge(paid):
+            text, cut = await asyncio.to_thread(tidy_markdown, raw, max_chars)  # cut：原文太长，后面的没整理
         text = clean_text(text)
         if not text:
             # 只看了开头、开头又全是标记的：这一轮额度小才会这样，之后还能再试

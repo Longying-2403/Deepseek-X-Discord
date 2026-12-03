@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .dstools import DeepSeekTools, Hit, ToolError, good_url
+from .dstools import DeepSeekTools, Hit, ToolError, good_url, keep_tool_charge
 from .models import SearchResult
 from .tavily import Tavily, TavilyError
 from .textutil import clean_text, one_line
@@ -94,10 +94,18 @@ class WebSearch:
         self.tavily = tavily
         self.tz = tz
 
-    async def search(self, query: str, *, max_chars: int) -> SearchResult:
+    @property
+    def paid_search(self) -> bool:
+        return self.tools is not None
+
+    @property
+    def free_search(self) -> bool:
+        return self.tavily is not None
+
+    async def search(self, query: str, *, max_chars: int, pay: bool = True) -> SearchResult:
         errors: list[str] = []
         paid = 0  # DeepSeek 算了钱的次数：后面改用 Tavily 了也要记账
-        if self.tools is not None:
+        if pay and self.tools is not None:
             try:
                 hits, billed = await self.tools.search(query, count=SEARCH_COUNT)
             except ToolError as exc:
@@ -115,7 +123,8 @@ class WebSearch:
                 errors.append("DeepSeek：什么都没搜到")
         if self.tavily is not None:
             try:
-                result = parse_tavily_response(await self.tavily.search(query, max_results=MAX_SOURCES))
+                with keep_tool_charge(paid):
+                    result = parse_tavily_response(await self.tavily.search(query, max_results=MAX_SOURCES))
             except (TavilyError, SearchError) as exc:
                 errors.append(f"Tavily：{exc}")
                 log.warning("Tavily 搜索失败：%s", exc)

@@ -164,9 +164,9 @@ class ProactivePath(unittest.IsolatedAsyncioTestCase):
 class Budget(unittest.IsolatedAsyncioTestCase):
     async def test_over_budget_only_answers_mentions_then_stops(self):
         engine, llm, transport, clock = make_engine(
-            lambda call: REPLY(None, "嗯"), defaults={"proactive": True, "daily_budget_usd": 0.001}
+            lambda call: REPLY(None, "嗯"), defaults={"proactive": True, "daily_budget_usd": 0.01}
         )
-        engine.ledger.add(GUILD, 0.0015, clock())
+        engine.ledger.add(GUILD, 0.015, clock())
         await engine.handle_message(msg(501, "聊点啥"))
         clock.advance(60)
         await engine.tick()
@@ -182,6 +182,16 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         await engine.handle_message(msg(503, "@小D 还在吗", mentions_bot=True))
         await engine.drain()
         self.assertEqual(len(llm.calls), 1)  # 超过 2 倍：彻底停
+
+    async def test_mention_is_declined_when_one_estimate_exceeds_remaining_hard_budget(self):
+        engine, llm, transport, clock = make_engine(defaults={"daily_budget_usd": 1.0})
+        self.addCleanup(engine.store.close)
+        engine.ledger.add(GUILD, 1.999999, clock())
+        await engine.handle_message(msg(501, "在吗", mentions_bot=True))
+        await engine.drain()
+        self.assertEqual(llm.calls, [])
+        self.assertIn((CHANNEL, 501, "⚠️"), transport.reactions)
+        self.assertEqual(engine.ledger.guild_spent(GUILD, clock()), 1.999999)
 
     async def test_cost_is_recorded(self):
         engine, llm, transport, clock = make_engine(lambda call: REPLY(1, "嗯"))

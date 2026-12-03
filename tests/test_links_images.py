@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
 
 from helpers import CHANNEL, GUILD, T0, make_engine, msg
 
@@ -1102,6 +1103,20 @@ class EngineLinks(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(row["cost"], engine.pricing.fetch_cost(1))
         day = engine.ledger.day(clock())
         self.assertAlmostEqual(engine.ledger.guild_spent(GUILD, clock()), engine.store.spend_by_guild(day)[GUILD])
+
+    async def test_cancellation_after_billed_fetch_keeps_the_charge(self):
+        fetch = "https://api.deepseek.com/v1/tools/fetch"
+        http = FakeHttp({fetch: (200, {"title": "相册", "content": "![a](https://x.example/a.png)"})})
+        tavily = NS(extract=AsyncMock(side_effect=asyncio.CancelledError))
+        reader = LinkReader(http, tavily, tools=DeepSeekTools(http, "sk"))
+        engine, _, _, clock = make_engine(link_reader=reader)
+        self.addCleanup(engine.store.close)
+        await engine.handle_message(link_msg(501, "@小D 看看", [PAGE], mentions_bot=True))
+        await engine.drain()
+        tavily.extract.assert_awaited_once()
+        rows = engine.store.db.execute("SELECT outcome, cost FROM usage WHERE kind = 'link'")
+        self.assertEqual([tuple(r) for r in rows], [("error", engine.pricing.fetch_cost(1))])
+        self.assertAlmostEqual(engine.ledger.guild_spent(GUILD, clock()), engine.pricing.fetch_cost(1))
 
     async def test_over_budget_opens_without_paying(self):
         reader = FakeReader()

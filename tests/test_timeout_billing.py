@@ -343,6 +343,68 @@ class Client(unittest.IsolatedAsyncioTestCase):
 
 
 class EngineBilling(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_mentions_share_guild_and_global_budgets(self):
+        # 每次调用预估、实付都是 1 美元。硬上限 1.5 美元只能放行一次，10 美元则允许五次并发。
+        cases = [
+            ([GUILD] * 5, 0.75, 10, 1),
+            ([1, 2, 3, 4, 5], 10, 0.75, 1),
+            ([GUILD] * 5, 10, 10, 5),
+        ]
+        for guilds, guild_budget, global_budget, expected in cases:
+            with self.subTest(guild_budget=guild_budget, global_budget=global_budget):
+                engine, llm, _, clock = make_engine(
+                    lambda call: ACTIONS(REPLY(1, "在")),
+                    defaults={"daily_budget_usd": guild_budget, "global_daily_budget_usd": global_budget},
+                )
+                self.addCleanup(engine.store.close)
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def hold(call):
+                    started.set()
+                    await release.wait()
+
+                llm.hook = hold
+                with mock.patch.object(type(engine.pricing), "cost", return_value=1.0):
+                    try:
+                        for i, guild in enumerate(guilds):
+                            await engine.handle_message(
+                                msg(501 + i, "在吗", author=20 + i, guild_id=guild, channel_id=CHANNEL + i, mentions_bot=True)
+                            )
+                        await asyncio.wait_for(started.wait(), 2)
+                        await asyncio.sleep(0)
+                        self.assertEqual(len(llm.calls), expected)
+                        self.assertEqual(rows(engine), [])  # 请求还没结算，账本只列实际用量
+                    finally:
+                        release.set()
+                        await engine.drain()
+                self.assertEqual([r["outcome"] for r in rows(engine)], ["reply"] * expected)
+                self.assertEqual(engine.ledger.total_spent(clock()), expected)
+
+    async def test_failed_or_cancelled_call_releases_budget_for_another_channel(self):
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled):
+                engine, llm, _, clock = make_engine(
+                    lambda call: ACTIONS(REPLY(1, "在")), defaults={"daily_budget_usd": 0.75}
+                )
+                self.addCleanup(engine.store.close)
+
+                async def fail(call):
+                    if cancelled:
+                        raise asyncio.CancelledError()
+                    raise LLMError("连接失败")
+
+                with mock.patch.object(type(engine.pricing), "cost", side_effect=lambda usage, ts: float(usage.output > 0)):
+                    llm.hook = fail
+                    await engine.handle_message(msg(501, "在吗", mentions_bot=True))
+                    await engine.drain()
+                    self.assertEqual(engine.ledger.total_spent(clock()), 0)
+                    llm.hook = None
+                    await engine.handle_message(msg(502, "在吗", channel_id=CHANNEL + 1, mentions_bot=True))
+                    await engine.drain()
+                self.assertEqual(len(llm.calls), 2)
+                self.assertEqual(engine.ledger.total_spent(clock()), 1)
+                self.assertEqual([r["outcome"] for r in rows(engine) if r["cost"]], ["reply"])
+
     async def test_timeout_is_billed_by_estimate(self):
         guess = Usage(prompt_tokens=30000, hit=28000, miss=2000, output=1000)
         engine, llm, transport, clock = make_engine(lambda call: billed(usage=guess))
@@ -456,6 +518,22 @@ class EngineBilling(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(got[0]["cost"], cost)  # 按那时的价格（高峰）
         self.assertAlmostEqual(engine.ledger.guild_spent(GUILD, now), cost)  # 跨天重读账本时没算两遍
         self.assertAlmostEqual(Ledger(engine.store, engine.tz).guild_spent(GUILD, now), cost)
+
+    def test_inflight_reservation_survives_midnight_until_the_request_finishes(self):
+        engine, _, _, clock = make_engine()
+        self.addCleanup(engine.store.close)
+        ledger = engine.ledger
+        limits = {"guild_limit": 1.5, "total_limit": 1.5}
+        with ledger.reserve(GUILD, 1.0, clock(), **limits) as started:
+            self.assertTrue(started)
+            previous_day = ledger.day(clock())
+            clock.advance(86400)
+            self.assertNotEqual(ledger.day(clock()), previous_day)
+            self.assertEqual(ledger.total_spent(clock()), 0)
+            with ledger.reserve(GUILD + 1, 1.0, clock(), **limits) as next_call:
+                self.assertFalse(next_call)
+        with ledger.reserve(GUILD + 1, 1.0, clock(), **limits) as next_call:
+            self.assertTrue(next_call)
 
     async def test_real_client_estimate_reaches_the_row(self):
         from dsbot.llm import DeepSeekClient

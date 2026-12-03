@@ -27,11 +27,12 @@ from typing import Any, AsyncContextManager, Awaitable, Callable, Iterable, Prot
 
 from .actions import dump_actions, mentions_kinds, parse_actions
 from .config import AppConfig
+from .dstools import BilledCancellation
 from .files import classify, max_bytes_for, read_file
 from .images import MAX_RAW_BYTES, filename_for, to_data_uri, upload_ready
 from .ledger import Ledger
 from .links import site_name
-from .llm import LLMError
+from .llm import LLMError, estimate_usage
 from .memory import SHARED, CardStore, MemoryStore, clean_card, clean_memory, parse_review, reveals
 from .models import (
     Action,
@@ -326,7 +327,7 @@ class Transport(Protocol):
 
 
 class Searcher(Protocol):
-    async def search(self, query: str, *, max_chars: int) -> SearchResult: ...  # 没搜成抛异常（可以带 paid：已经算了钱的次数）
+    async def search(self, query: str, *, max_chars: int, pay: bool = True) -> SearchResult: ...  # 没搜成可以带上已经计费的次数 paid
 
 
 class LinkOpener(Protocol):
@@ -364,6 +365,8 @@ class Jukebox(Protocol):
         query: str,
         *,
         can_search: Callable[[], str | None] | None = None,
+        paid: Callable[[], None] | None = None,
+        pay: bool | contextlib.AbstractContextManager[bool] = True,
         state: Any = None,
     ) -> str: ...
 
@@ -397,6 +400,7 @@ class LLM(Protocol):
         json_mode: bool = False,
         max_tokens: int | None = None,
         user_id: str | None = None,
+        timeout_scale: float = 1.0,
     ) -> Completion: ...
 
 
@@ -513,6 +517,10 @@ def _same_name(given: str, author: str, number: int | None = None) -> bool:
     if wanted == real or wanted == norm(one_line(author, 32)):
         return True
     return wanted.endswith("…") and len(wanted) > 1 and real.startswith(wanted[:-1])
+
+
+class _BudgetLimit(Exception):
+    """本地剩余额度不足，此次请求没有发出。"""
 
 
 @dataclass
@@ -1456,6 +1464,9 @@ class Engine:
     async def tick(self) -> None:
         """由外部每隔几秒调用一次，检查哪些频道该跑一轮。"""
         now = self.clock()
+        for cs in [*self.convs.values(), *self._orphans]:
+            if cs.review_jobs and not cs.reviewing and now - cs.last_review_at >= self.ec.review_idle_seconds:
+                self._start_jobs(cs)  # 上次预估额度不够，压缩前挑出的原话仍在队列里
         for channel_id, on in self.settings.scoped("channel", "bubble").items():
             if on and on != "off" and channel_id not in self.states:
                 place = self.transport.locate(channel_id)  # 重启以后还没人说过话的频道：先建好状态，冒泡的钟才开始走
@@ -1587,6 +1598,23 @@ class Engine:
         mult = self.ec.hard_stop_multiplier
         hard = guild >= g_budget * mult or total >= t_budget * mult
         return over, hard
+
+    def _reserve_cost(
+        self,
+        guild_id: int,
+        view: View,
+        cost: float,
+        *,
+        hard: bool = False,
+        dm_channel_id: int | None = None,
+        limit_dm: bool = False,
+    ) -> contextlib.AbstractContextManager[bool]:
+        mult = self.ec.hard_stop_multiplier if hard else 1.0
+        return self.ledger.reserve(
+            guild_id, cost, self.clock(), guild_limit=view.daily_budget_usd * mult,
+            total_limit=self.settings.get("global_daily_budget_usd") * mult,
+            channel_id=dm_channel_id, channel_limit=view.dm_daily_budget_usd if limit_dm else None,
+        )
 
     def _dm_over(self, st: ChannelState, view: View, triggers: list[IncomingMessage], over: bool, now: float) -> bool:
         """私信超了预算：那个服务器今天的预算用完了（先留给群里点名），或者这个人今天私信花的到了上限。
@@ -1830,18 +1858,12 @@ class Engine:
             {"role": "user", "content": f"【更早的摘要】\n{conv.summary or '（无）'}\n\n【聊天记录】\n{chat or '（无）'}"},
         ]
         try:
-            completion = await self.llm.complete(prompt, thinking="off", json_mode=True, max_tokens=300, user_id=f"guild-{st.guild_id}")
+            completion, _, _ = await self._call(st, "bubble", prompt, "off", 300, outcome="topics")
+        except _BudgetLimit:
+            return []
         except LLMError as exc:
             log.warning("频道 %s：冒泡前看大家的兴趣失败：%s", st.channel_id, exc)
-            if exc.usage is not None:
-                self._record_error(st.guild_id, st.channel_id, "bubble", exc)
             return []
-        cost = self.pricing.cost(completion.usage, now)
-        self.ledger.add(st.guild_id, cost, now)
-        self.store.record_usage(
-            ts=now, day=self.ledger.day(now), guild_id=st.guild_id, channel_id=st.channel_id, kind="bubble", outcome="topics",
-            hit=completion.usage.hit, miss=completion.usage.miss, output=completion.usage.output, cost=cost,
-        )
         try:
             found = json.loads(completion.content).get("topics")
         except (ValueError, AttributeError):
@@ -2737,6 +2759,9 @@ class Engine:
             user_content, completion, cost, row = await self._ask_with_fallback(
                 st, kind, build, has_images, thinking, generation, max_tokens=max_tokens
             )
+        except _BudgetLimit:
+            await self._budget_blocked(st, triggers, targets)
+            return
         except LLMError as exc:
             if exc.status in BAD_REQUEST:
                 st.digest_seen.update(digest_marks)  # 这批内容被拒了：带过来的那几句也别再带，免得一直被拒
@@ -3017,10 +3042,7 @@ class Engine:
             # 链接才一个一个搜），结果还是放在模型写的那个位置。规矩照旧：
             # - 每天的次数照模型写的顺序占（各自一开始就先记一笔占住名额，再去搜、去找）；
             # - 排在点歌后面的不提前：按歌名找歌和搜索共用每天的搜索次数，谁先占要照原来的顺序（现在 _interpret 总把搜索、
-            #   找图排在点歌前面，这一条是保险）；
-            # - 打开链接用不用要花钱的读法，在它们开始之前就定好（和原来先读完再搜时一样）。搜不搜、找不找图，则是在这一轮
-            #   打开链接的钱记上之前定的：预算正好卡在这中间时，最多多搜这一轮的这几次
-            pay = not self._over_budget(st, view, now)[0]
+            #   找图排在点歌前面，这一条是保险）。
             early: dict[int, asyncio.Future[Any]] = {}
             for index, action in enumerate(ordered):
                 if action.kind == "music":
@@ -3033,7 +3055,7 @@ class Engine:
                     early[index] = asyncio.ensure_future(self._image_section(st, view, action, now))
             try:
                 results = await self._read_planned(st, plan, budget)
-                opened = await self._read_links(st, view, link_plan, budget, now, pay=pay)
+                opened = await self._read_links(st, view, link_plan, budget, now)
                 music_round: Any = None
                 i = 0
                 while i < len(ordered):
@@ -3119,8 +3141,11 @@ class Engine:
             content, completion, cost, row = await self._ask_with_fallback(
                 st, kind, build, has_images, thinking, generation, max_tokens=max_tokens
             )
-        except LLMError as exc:
-            await self._on_error(st, kind, exc, now, [], targets, conv, info)
+        except (LLMError, _BudgetLimit) as exc:
+            if isinstance(exc, _BudgetLimit):
+                await self._budget_blocked(st, [], targets)
+            else:
+                await self._on_error(st, kind, exc, now, [], targets, conv, info)
             if st.generation == generation and st.conversation is conv and conv.turns and conv.turns[-1].role == "assistant":
                 # 上一步记下的是“要去查”：补一句没查成，免得下一轮它以为还在等结果、又去查一次。
                 # 点歌是真的办了的（歌已经在放、在排队）：把结果也记上，免得它以为没点上、又点一次
@@ -3222,6 +3247,12 @@ class Engine:
 
     # ------------------------------------------------------------------ 上网搜
 
+    def _reserve_tool(self, st: ChannelState, view: View, cost: float) -> contextlib.AbstractContextManager[bool]:
+        return self._reserve_cost(
+            st.guild_id, view, cost, dm_channel_id=st.channel_id if st.private else None,
+            limit_dm=st.private and not any(m.trigger and m.from_owner for m in st.inflight),
+        )
+
     def _can_search(self, view: View) -> bool:
         return (
             bool(view.web_search)
@@ -3261,24 +3292,34 @@ class Engine:
         if self._over_budget(st, view, now)[0]:
             return f"（想搜「{shown}」，但今天的预算用完了。凭你已有的知识回答，拿不准就直说。）"
         assert self.searcher is not None
-        # 先记一笔占住名额，再去搜：别的频道同时在搜时，也不会一起超过上限
-        row = self.store.record_usage(ts=now, day=day, guild_id=st.guild_id, channel_id=st.channel_id, kind=usage_kind, outcome="pending")
-        try:
-            for query in queries:  # 冒泡：先只搜 X 上的，没搜到再搜全网（平时就一个搜索词）
-                result = await self.searcher.search(query, max_chars=self.ec.search_max_chars)
-                if result.sources or query is queries[-1]:
+        for query in queries:  # 冒泡：先只搜 X 上的，没搜到再搜全网，每次各占一次费用
+            reservation = (
+                self._reserve_tool(st, view, self.pricing.search_cost(1))
+                if getattr(self.searcher, "paid_search", True) else contextlib.nullcontext(True)
+            )
+            with reservation as allowed:
+                if not allowed and not getattr(self.searcher, "free_search", False):
+                    return f"（想搜「{shown}」，但今天的预算用完了。凭你已有的知识回答，拿不准就直说。）"
+                now = self.clock()
+                row = self.store.record_usage(
+                    ts=now, day=self.ledger.day(now), guild_id=st.guild_id, channel_id=st.channel_id, kind=usage_kind, outcome="pending"
+                )
+                try:
+                    if allowed:
+                        result = await self.searcher.search(query, max_chars=self.ec.search_max_chars)
+                    else:
+                        result = await self.searcher.search(query, max_chars=self.ec.search_max_chars, pay=False)
+                except asyncio.CancelledError as exc:
+                    self._finish_search(st, row, Usage(), "error", exc.paid if isinstance(exc, BilledCancellation) else 0)
+                    raise
+                except Exception as exc:
+                    log.warning("频道 %s：搜索「%s」失败：%s", st.channel_id, one_line(query, 60), exc)
+                    paid = getattr(exc, "paid", 0)
+                    self._finish_search(st, row, getattr(exc, "usage", None) or Usage(), "error", paid if isinstance(paid, int) else 0)
+                    return f"（搜「{shown}」失败了。凭你已有的知识回答，拿不准就直说。）"
+                self._finish_search(st, row, result.usage, "search", result.paid)
+                if result.sources:
                     break
-                self._finish_search(st, row, result.usage, "search", result.paid)  # 这一次也照实记账，再记一笔搜下一个
-                row = self.store.record_usage(ts=now, day=day, guild_id=st.guild_id, channel_id=st.channel_id, kind=usage_kind, outcome="pending")
-        except asyncio.CancelledError:
-            self._finish_search(st, row, Usage(), "error")  # 关机时被取消：别留下一笔一直“进行中”的记录
-            raise
-        except Exception as exc:  # SearchError，以及意料之外的错误：都只算这次没搜成（已经算了钱的照样记账）
-            log.warning("频道 %s：搜索「%s」失败：%s", st.channel_id, one_line(query, 60), exc)
-            paid = getattr(exc, "paid", 0)
-            self._finish_search(st, row, getattr(exc, "usage", None) or Usage(), "error", paid if isinstance(paid, int) else 0)
-            return f"（搜「{shown}」失败了。凭你已有的知识回答，拿不准就直说。）"
-        self._finish_search(st, row, result.usage, "search", result.paid)
         st.bubble_found = bool(result.sources)
         log.info("频道 %s：搜了「%s」（%s，%d 个来源）", st.channel_id, one_line(query, 60), result.provider, len(result.sources))
         return render_search(query, result.summary, result.sources, self.ec.search_max_chars)
@@ -3367,7 +3408,7 @@ class Engine:
                     query,
                     can_search=lambda: self._music_search(guild_id, channel_id, user_id, view, ticket),
                     paid=lambda: self._music_paid(guild_id, ticket),
-                    pay=not self._guild_over(guild_id, view, self.clock())[0],  # 超了预算不用要花钱的搜索
+                    pay=self._reserve_cost(guild_id, view, self.pricing.search_cost(1)),
                     state=state,
                 )
             if op == "skip":
@@ -3552,16 +3593,13 @@ class Engine:
         return await self._read_links(st, view, plan, budget, now)
 
     async def _read_links(
-        self, st: ChannelState, view: View, plan: list[_LinkPlan], budget: _Budget, now: float, *, pay: bool | None = None
+        self, st: ChannelState, view: View, plan: list[_LinkPlan], budget: _Budget, now: float
     ) -> list[tuple[_LinkPlan, DocBlock, FileText]]:
         """打开这些链接（同时打开，最多几秒）。名额、字数、每日次数不够的，告诉模型没打开。
-        超了预算就不用要花钱的读法（DeepSeek 的 Fetch 按次收费），和超了预算不搜一样；推文、Tavily 不花钱，照常。
-        pay：调用方已经定好了用不用要花钱的读法（查资料那一步：同时在搜的那几次的钱不算在前面）；不填就现在看预算。"""
+        每个可能收费的链接各自预留一次 Fetch 的费用；预算不足时，推文、Tavily 照常。"""
         if not plan:
             return []
         assert self.link_reader is not None
-        if pay is None:
-            pay = not self._over_budget(st, view, now)[0]
         day = self.ledger.day(now)
         limit = max(0, int(self.ec.daily_link_limit))
         used = self.store.count_usage(day, guild_id=st.guild_id, kind="link")
@@ -3586,21 +3624,44 @@ class Engine:
                 )
                 slots.append((item, None, row, cap))
 
-        async def open_one(item: _LinkPlan, cap: int) -> LinkResult:
+        pending = {row for _, skipped, row, _ in slots if skipped is None}
+
+        def finish(row: int, outcome: str, paid: int) -> None:
+            cost = self.pricing.fetch_cost(paid)
+            if cost:
+                done = self.clock()
+                self.ledger.add(st.guild_id, cost, done)
+                self.store.update_usage(row, outcome=outcome, cost=cost, ts=done, day=self.ledger.day(done))
+            else:
+                self.store.set_outcome(row, outcome)
+            pending.remove(row)
+
+        async def open_one(item: _LinkPlan, row: int, cap: int) -> LinkResult:
             assert self.link_reader is not None
             side = self.ec.image_max_side if budget.allow_images and not item.link.preview_image else None
-            return await self.link_reader.read(item.link.url, max_chars=cap, image_side=side, pay=pay)
+            url = item.link.url
+            paid_fetch = getattr(self.link_reader, "paid_fetch", None)
+            reservation = (
+                self._reserve_tool(st, view, self.pricing.fetch_cost(1))
+                if paid_fetch is None or paid_fetch(url) else contextlib.nullcontext(False)
+            )
+            with reservation as pay:
+                try:
+                    got = await self.link_reader.read(url, max_chars=cap, image_side=side, pay=pay)
+                except BilledCancellation as exc:
+                    finish(row, "error", exc.paid)
+                    raise
+                finish(row, "error" if got.result.error else "link", got.paid)
+                return got
 
-        jobs = [(i, item, cap) for i, (item, skipped, _, cap) in enumerate(slots) if skipped is None]
+        jobs = [(i, item, row, cap) for i, (item, skipped, row, cap) in enumerate(slots) if skipped is None]
         try:
-            fetched = await asyncio.gather(*(open_one(item, cap) for _, item, cap in jobs), return_exceptions=True)
-        except asyncio.CancelledError:
-            for item, skipped, row, _ in slots:
-                if skipped is None:
-                    self.store.update_usage(row, outcome="error")  # 关机时被取消：别留下一笔一直“进行中”的记录
-            raise
+            fetched = await asyncio.gather(*(open_one(item, row, cap) for _, item, row, cap in jobs), return_exceptions=True)
+        finally:
+            for row in pending:  # 包括还没开始就被取消的请求；已完成的保留实际花费
+                self.store.set_outcome(row, "error")
         results: dict[int, LinkResult] = {}
-        for (i, item, _), got in zip(jobs, fetched):
+        for (i, item, _, _), got in zip(jobs, fetched):
             if isinstance(got, BaseException):
                 if not isinstance(got, Exception):
                     raise got
@@ -3617,16 +3678,6 @@ class Engine:
                 got = results[i]
                 result = got.result
                 title = got.title or title
-                cost = self.pricing.fetch_cost(got.paid)  # DeepSeek 读到了网页：按次算钱（没读成的不算）
-                if cost:
-                    done = self.clock()
-                    self.ledger.add(st.guild_id, cost, done)
-                    # 记在花钱的这一刻：读的时候跨过了午夜，账本和数据库也记在同一天
-                    self.store.update_usage(
-                        row, outcome="error" if result.error else "link", cost=cost, ts=done, day=self.ledger.day(done)
-                    )
-                else:
-                    self.store.update_usage(row, outcome="error" if result.error else "link")
                 budget.chars += cap - len(result.text)  # 先按上限占的字数，没用完的还回去
                 result, trimmed = self._fit_images(result, budget, link=True)
                 # 网页本身比单个链接的上限还长、只能读前面的，不算没读完；是这一轮的额度不够才算
@@ -4118,11 +4169,14 @@ class Engine:
             ]
             try:
                 again, more, again_row = await self._ask(st, kind, messages, thinking, generation, max_tokens)
+            except _BudgetLimit:
+                pass  # 原回复照下方的规则处理
             except LLMError as exc:
                 # 不走 _on_error：这批消息已经答过了（不用冷却、不加 ⚠️）；超时的照样记账，余额不足、key 不对照样暂停
                 log.warning("频道 %s：让它重说时 DeepSeek 调用失败：%s", st.channel_id, exc)
                 self._pause_on(exc, self.clock())
-                self._record_error(st.guild_id, st.channel_id, kind, exc)
+                if exc.usage is None:
+                    self._record_error(st.guild_id, st.channel_id, kind, exc)
             else:
                 completion, cost, row = again, cost + more, again_row
                 redo, _ = self._interpret(st, again, kind, targets, allow_tools=False, cards_here=True)
@@ -4659,6 +4713,7 @@ class Engine:
     async def _review_task(self, cs: ConvState) -> None:
         """安静时整理记忆。只在挑要整理的聊天时占着这份记录；问模型的时候不占，有人叫它照样马上回。
         整理的时候又压缩了旧记录：压掉的那部分排着队，整理完这批接着整理。"""
+        deferred = False
         try:
             try:
                 async with cs.lock:
@@ -4679,23 +4734,24 @@ class Engine:
             cs.review_asking = None
             cs.review_parked.clear()  # 问的那一段问完了（没问成的话，压掉的那几条跟没连通过时一样不再整理）
             cs.review_cut = False
-            await self._review_queued(cs)
+            deferred = await self._review_queued(cs)
             if cs.key < 0 and not self.closing:
                 for cid in self.store.sync_members(cs.key):
                     self._review_frozen(cid)  # 连的时候没整理成的（暂时出错、预算用完了）：组里整理的时候再试
         finally:
-            self._review_done(cs)
+            self._review_done(cs, deferred)
 
     async def _compact_review(self, owner: Any) -> None:
         """压缩旧记录之前挑出来的那部分聊天：在后台整理（整理的时候又压缩了，压掉的也接着整理）。"""
         cs = self._cs(owner)
+        deferred = False
         try:
-            await self._review_queued(cs)
+            deferred = await self._review_queued(cs)
         finally:
-            self._review_done(cs)
+            self._review_done(cs, deferred)
 
-    async def _review_queued(self, owner: Any) -> None:
-        """按先后整理排着队的几批（压缩前挑出来的原话）。"""
+    async def _review_queued(self, owner: Any) -> bool:
+        """按先后整理压缩前挑出的原话，额度暂时不够时留下队列并返回 True。"""
         cs = self._cs(owner)
         while cs.review_jobs and not self.closing:
             job = cs.review_jobs.pop(0)
@@ -4703,13 +4759,17 @@ class Engine:
                 continue  # 排队的时候清空过记忆
             cs.review_current = job
             try:
-                await self._run_review(cs, job.conv, job.info, job.plan, job.generation, before_compact=True, frozen=job.frozen)
+                deferred = await self._run_review(cs, job.conv, job.info, job.plan, job.generation, before_compact=True, frozen=job.frozen)
+                if deferred:
+                    cs.review_jobs.insert(0, replace(job, plan=replace(job.plan, chunks=deferred)))
+                    return True  # 让出后台任务，等后续 tick 重新检查额度
             except Exception:
                 log.exception("频道 %s：压缩前整理记忆出错", cs.key)
             finally:
                 cs.review_current = None
+        return False
 
-    def _review_done(self, owner: Any) -> None:
+    def _review_done(self, owner: Any, deferred: bool) -> None:
         # 和上面最后一次检查队列之间不能有 await：不然这中间压缩时排进来的那批没人整理
         cs = self._cs(owner)
         cs.reviewing = False
@@ -4718,8 +4778,9 @@ class Engine:
         cs.review_parked.clear()
         cs.review_cut = False
         cs.review_current = None
-        cs.review_jobs.clear()  # 被取消（关机）时剩下的就不整理了
-        if any(o is cs for o in self._orphans):
+        if not deferred:
+            cs.review_jobs.clear()
+        if not cs.review_jobs and any(o is cs for o in self._orphans):
             self._orphans = [o for o in self._orphans if o is not cs]  # 散掉的组留下的那几批整理完了
 
     def _set_reviewed(self, owner: Any, conv: Conversation, turn_id: int) -> None:
@@ -4888,14 +4949,13 @@ class Engine:
         *,
         before_compact: bool,
         frozen: bool = False,
-    ) -> None:
+    ) -> list[_ReviewChunk] | None:
         """一段一段问模型、照着改，每整理完一段就记下进度。连着失败几次就放弃这一批（免得一直花钱）。
         owner：频道的状态或者那份记录；连通组的记录每一段照那段的频道整理（见 _plan_review）。
         frozen：连通的频道连通时挑出来的它自己原来那份：不会压掉，暂时的问题、段数到了上限都不记成整理过，以后再整理。"""
         cs = self._cs(owner)
         if cs.key < 0:
-            await self._run_shared_review(cs, conv, info, plan, generation, before_compact=before_compact)
-            return
+            return await self._run_shared_review(cs, conv, info, plan, generation, before_compact=before_compact)
         cs.last_review_at = self.clock()
         for i, chunk in enumerate(plan.chunks[:MAX_REVIEW_CHUNKS]):
             if self.closing:
@@ -4924,6 +4984,8 @@ class Engine:
                     result = "retry"  # 又变了：当成暂时的问题（平时的下次再整理；压缩前挑出来的那批只能跳过）
                 if cs.generation != generation:
                     return  # 整理的时候这份记录被清空了
+                if result == "budget" and before_compact and not frozen:
+                    return plan.chunks[i:]  # 原话已压掉，这一段和后面的留着再问
                 if result != "ok":
                     cs.review_failures += 1  # 越失败等得越久
                     # 连不上、限流、余额不足这类暂时的问题：等恢复了再整理，不放弃这批聊天；
@@ -4953,7 +5015,7 @@ class Engine:
 
     async def _run_shared_review(
         self, cs: ConvState, conv: Conversation, info: ChannelInfo, plan: _ReviewPlan, generation: int, *, before_compact: bool
-    ) -> None:
+    ) -> list[_ReviewChunk] | None:
         """连通组的记录：每个频道的聊天分开整理（照那个频道的设置、记进那个服务器）。几段不是按先后连着的：整理完一段记一段
         （review_done，库里每条记录上也记着，断开、重启以后都不再整理），进度只在整批都整理完时才记到最后。
         - 一个频道的那段没整理成：这次先不问它后面的几段，别的频道的照常整理；连着失败几次就只放弃它那部分。压缩前挑出来的
@@ -4968,6 +5030,7 @@ class Engine:
         stopped = False  # 这次有没整理到的：进度别记到最后
         counted = False  # 这次的失败算没算进等待的次数（一次整理只算一次，不按失败了几段算）
         asked = 0
+        deferred: list[_ReviewChunk] = []
         for chunk in plan.chunks:
             if self.closing:
                 return
@@ -5016,6 +5079,9 @@ class Engine:
                     return  # 整理的时候这份记录被清空了（压缩前挑出来、没整理完的交给新的那份接着整理）
                 if result == "left":
                     continue  # 问的时候这个频道断开了：没照着改，在它自己那份里整理
+                if result == "budget" and before_compact:
+                    deferred.append(chunk)  # 别的频道有额度的段照常整理
+                    continue
                 if result != "ok":
                     if before_compact:
                         # 马上就压掉了，没有下一次：只跳过这一段，别的频道的照常整理（不算进安静时整理的失败次数）
@@ -5047,6 +5113,8 @@ class Engine:
                 if not failed and not before_compact:
                     cs.review_failures = cs.review_bad = 0  # 有频道刚失败过的话别清零（它下次还要等一等）
             self._chunk_done(cs, chunk, before_compact)
+        if deferred:
+            return deferred
         if stopped or plan.partial:
             if before_compact:
                 self._set_reviewed(cs, conv, plan.last_id)  # 剩下的马上就压掉了
@@ -5166,40 +5234,19 @@ class Engine:
             {"role": "system", "content": system},
             {"role": "user", "content": render_review_input(listed, memories, chunk.lines, dm_list, foreign)},
         ]
-        now = self.clock()
         try:
-            completion = await self.llm.complete(
-                prompt,
-                thinking="off",
-                json_mode=True,
-                max_tokens=REVIEW_MAX_TOKENS,
-                user_id=f"guild-{guild}",
-                timeout_scale=REVIEW_TIMEOUT_SCALE,
+            completion, cost, _ = await self._call(
+                st, "review", prompt, "off", REVIEW_MAX_TOKENS, outcome="review", timeout_scale=REVIEW_TIMEOUT_SCALE,
             )
+        except _BudgetLimit:
+            return "retry" if self._over_budget(st, self.view(st), self.clock())[0] else "budget"
         except LLMError as exc:
             log.warning("频道 %s：整理记忆失败：%s", st.channel_id, exc)
-            self._record_error(guild, st.channel_id, "review", exc)
             if exc.timeout:
                 return "failed"  # 等了很久也没写完：多半是这段要写的太多，再试多半还是一样（对方可能还照样算钱）
             transient = exc.status is None or exc.status in (401, 402, 408, 429) or exc.status >= 500
             return "retry" if transient else "failed"
         now = self.clock()
-        cost = self.pricing.cost(completion.usage, now)
-        self.ledger.add(guild, cost, now)
-        u = completion.usage
-        self.store.record_usage(
-            ts=now,
-            day=self.ledger.day(now),
-            guild_id=guild,
-            channel_id=st.channel_id,
-            kind="review",
-            outcome="review",
-            hit=u.hit,
-            miss=u.miss,
-            output=u.output,
-            reasoning=u.reasoning,
-            cost=cost,
-        )
         if cs.generation != generation:
             return "retry"
         if chunk.dropped:
@@ -6146,13 +6193,31 @@ class Engine:
         return completion, cost, row
 
     async def _call(
-        self, st: ChannelState, kind: str, messages: list[dict[str, Any]], thinking: str, max_tokens: int | None = None
+        self, st: ChannelState, kind: str, messages: list[dict[str, Any]], thinking: str, max_tokens: int | None = None,
+        *, json_mode: bool = True, outcome: str = "pending", timeout_scale: float = 1.0,
     ) -> tuple[Completion, float, int]:
+        """每次实际调用单独预留；收到用量就结算，余额不足时不会产生用量记录。"""
         if max_tokens is None:
             max_tokens = self.ec.max_output_tokens if thinking == "off" else self.ec.max_thinking_tokens
-        completion = await self.llm.complete(
-            messages, thinking=thinking, json_mode=True, max_tokens=max_tokens, user_id=f"guild-{st.guild_id}"
-        )
+        estimate = self.pricing.cost(estimate_usage(messages, max_tokens), self.clock())
+        owner_dm = st.private and kind == "mention" and any(m.from_owner and m.trigger for m in st.inflight)
+        with self._reserve_cost(
+            st.guild_id, self.view(st), estimate, hard=kind == "mention" and (not st.private or owner_dm),
+            dm_channel_id=st.channel_id if st.private else None,
+            limit_dm=st.private and not owner_dm and kind in ("mention", "proactive", "bubble"),
+        ) as allowed:
+            if not allowed:
+                raise _BudgetLimit()
+            try:
+                completion = await self.llm.complete(
+                    messages, thinking=thinking, json_mode=json_mode, max_tokens=max_tokens,
+                    user_id=f"guild-{st.guild_id}", timeout_scale=timeout_scale,
+                )
+            except LLMError as exc:
+                if exc.usage is not None or kind == "review":
+                    self._record_error(st.guild_id, st.channel_id, kind, exc)
+                raise
+        # 从释放预留到记账没有 await；其他频道只能在这笔实际用量入账后申请额度。
         now = self.clock()
         cost = self.pricing.cost(completion.usage, now)
         self.ledger.add(st.guild_id, cost, now)
@@ -6164,7 +6229,7 @@ class Engine:
             guild_id=st.guild_id,
             channel_id=st.channel_id,
             kind=kind,
-            outcome="pending",
+            outcome=outcome,
             hit=u.hit,
             miss=u.miss,
             output=u.output,
@@ -6172,6 +6237,21 @@ class Engine:
             cost=cost,
         )
         return completion, cost, row
+
+    async def _budget_blocked(self, st: ChannelState, triggers: list[IncomingMessage], targets: list[int]) -> None:
+        st.last_decision = "剩余额度不足以发起这次请求"
+        # 跟着聊天时仍有未消费的消息，下次定时检查前给在途请求留出结算时间。
+        if st.following:
+            st.gap_until = max(st.gap_until, self.clock() + self._check_interval(self.view(st)))
+        for m in triggers:
+            m.trigger = False
+        if triggers and st.private and not any(m.from_owner for m in triggers):
+            await self._dm_limit_notice(st, triggers[-1], self.clock())
+            return
+        for sid in targets:
+            mid = st.msg_by_sid.get(sid)
+            if mid is not None:
+                await self._safe_react(st, mid, "⚠️")
 
     async def _on_error(
         self,
@@ -6198,7 +6278,8 @@ class Engine:
                 await self._compact(st, conv, info, force=True)
         else:
             st.error_until = now + ERROR_BACKOFF
-        self._record_error(st.guild_id, st.channel_id, kind, exc)
+        if exc.usage is None:
+            self._record_error(st.guild_id, st.channel_id, kind, exc)
         st.last_decision = f"出错：{exc}"
         if kind == "mention" and targets:
             mid = st.msg_by_sid.get(targets[-1])
@@ -6576,10 +6657,7 @@ class Engine:
             else:
                 cs.review_held = upto  # 安静时整理的那批：问完手上这一段就停，后面的归这一批
             return  # 它整理完手上的会接着整理这批
-        cs.reviewing = True
-        task = asyncio.get_running_loop().create_task(self._compact_review(cs))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._start_jobs(cs)
 
     def _asking_part(self, cs: ConvState, conv: Conversation, info: ChannelInfo, upto: int) -> list[_ReviewChunk]:
         """安静时整理正在问的那一段里马上要压掉的那几条（到 upto 为止），分好段（part_of 指着那一段）。连通组的记录里那个频道
@@ -6646,30 +6724,13 @@ class Engine:
                 "content": f"【旧摘要】\n{conv.summary or '（无）'}\n\n【聊天记录】\n" + "\n".join(lines),
             },
         ]
-        now = self.clock()
         try:
-            completion = await self.llm.complete(
-                prompt, thinking="off", json_mode=False, max_tokens=2000, user_id=f"guild-{st.guild_id}"
-            )
+            completion, _, _ = await self._call(st, "summary", prompt, "off", 2000, json_mode=False, outcome="summary")
+        except _BudgetLimit:
+            return
         except LLMError as exc:
             log.warning("频道 %s：压缩摘要失败：%s", st.channel_id, exc)
-            if exc.usage is not None:  # 超时、传到一半断了：对方多半照样算了钱，记一笔（别的错误照旧不记）
-                self._record_error(st.guild_id, st.channel_id, "summary", exc)
             return
-        cost = self.pricing.cost(completion.usage, now)
-        self.ledger.add(st.guild_id, cost, now)
-        self.store.record_usage(
-            ts=now,
-            day=self.ledger.day(now),
-            guild_id=st.guild_id,
-            channel_id=st.channel_id,
-            kind="summary",
-            outcome="summary",
-            hit=completion.usage.hit,
-            miss=completion.usage.miss,
-            output=completion.usage.output,
-            cost=cost,
-        )
         summary = completion.content.strip()
         if not summary or st.generation != generation or self.closing:
             return  # 关机了：压掉的那部分来不及整理记忆，留到下次启动再压
@@ -6895,12 +6956,12 @@ class Engine:
                 out.append(_ReviewJob(job.conv, job.info, replace(job.plan, chunks=chunks), target.generation, job.frozen))
         return out
 
-    def _start_jobs(self, target: ConvState, jobs: list[_ReviewJob]) -> None:
-        """接过来的那几批排进 target 的队里，在后台整理。"""
-        if not jobs or self.closing:
+    def _start_jobs(self, target: ConvState, jobs: Sequence[_ReviewJob] = ()) -> None:
+        """把接过来的几批排进队，在后台整理队列里的原话。"""
+        if self.closing:
             return
         target.review_jobs.extend(jobs)
-        if target.reviewing:
+        if not target.review_jobs or target.reviewing:
             return  # 它整理完手上的会接着整理这几批
         target.reviewing = True
         task = asyncio.get_running_loop().create_task(self._compact_review(target))

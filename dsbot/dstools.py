@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +37,24 @@ class ToolError(Exception):
         self.status = status
         self.transient = transient
         self.ours = status in _OURS if ours is None else ours
+
+
+class BilledCancellation(asyncio.CancelledError):
+    """DeepSeek 已经计费，清理结果或等备用服务时才被取消。"""
+
+    def __init__(self, paid: int, original: asyncio.CancelledError):
+        super().__init__(*original.args)
+        self.paid = paid
+
+
+@contextmanager
+def keep_tool_charge(paid: int):
+    try:
+        yield
+    except asyncio.CancelledError as exc:
+        if paid:
+            raise BilledCancellation(paid, exc) from exc
+        raise
 
 
 @dataclass

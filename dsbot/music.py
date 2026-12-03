@@ -25,6 +25,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -574,6 +575,10 @@ class BiliSource:
         self._last_api = 0.0
         self._seq = itertools.count(1)  # 下载的文件名：同时下载的几首不会撞名
 
+    @property
+    def paid_search(self) -> bool:
+        return self.tools is not None
+
     def reset_cache(self) -> None:
         """启动时清掉上次没来得及删的音频。"""
         shutil.rmtree(self.cache, ignore_errors=True)
@@ -927,7 +932,7 @@ class MusicPlayer:
         *,
         can_search: Callable[[], str | None] | None = None,
         paid: Callable[[], None] | None = None,
-        pay: bool = True,
+        pay: bool | AbstractContextManager[bool] = True,
         state: RoundState | None = None,
     ) -> str:
         """点一首歌：query 是歌名或者 B站链接。can_search：按歌名找之前问一下还能不能搜（能搜就顺便记一次，返回 None；
@@ -967,7 +972,7 @@ class MusicPlayer:
         query: str,
         can_search: Callable[[], str | None] | None,
         paid: Callable[[], None] | None,
-        pay: bool,
+        pay: bool | AbstractContextManager[bool],
         state: RoundState | None,
         attempt: _Attempt,
     ) -> str:
@@ -982,7 +987,19 @@ class MusicPlayer:
             if refused:
                 return refused
             try:
-                urls = await self.source.search(query, paid=paid, pay=pay)
+                with ExitStack() as hold:
+                    if isinstance(pay, bool):
+                        allowed = pay
+                    else:
+                        allowed = getattr(self.source, "paid_search", True) and hold.enter_context(pay)
+
+                    def charged() -> None:
+                        # 已经结算，后面即使还要等免费备用搜索也不再占着预留。
+                        hold.close()
+                        if paid is not None:
+                            paid()
+
+                    urls = await self.source.search(query, paid=charged, pay=allowed)
             except MusicError as exc:
                 return str(exc)
             except Exception as exc:

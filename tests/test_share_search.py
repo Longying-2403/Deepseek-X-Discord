@@ -1,5 +1,6 @@
 """跨频道记忆和联网搜索。"""
 
+import asyncio
 import json
 import unittest
 from unittest import mock
@@ -362,8 +363,8 @@ class Search(unittest.IsolatedAsyncioTestCase):
 
     async def test_over_budget_does_not_search(self):
         searcher = FakeSearcher()
-        engine, llm, transport, clock = setup([SEARCH("a"), REPLY(1, "好")], searcher=searcher, daily_budget_usd=0.0001)
-        engine.ledger.add(GUILD, 0.00015, clock())  # 超了预算，但还没到连点名都不回的两倍
+        engine, llm, transport, clock = setup([SEARCH("a"), REPLY(1, "好")], searcher=searcher, daily_budget_usd=0.01)
+        engine.ledger.add(GUILD, 0.015, clock())  # 超了软上限，离硬上限仍够这两次模型请求
         await engine.handle_message(msg(501, "@小D 查一下 a", mentions_bot=True))
         await engine.drain()
         self.assertEqual(searcher.calls, [])
@@ -412,6 +413,32 @@ class SearchClient(unittest.IsolatedAsyncioTestCase):
     def client(self, routes, *, tavily=False):
         http = FakeApi(routes)
         return WebSearch(DeepSeekTools(http, "sk-test"), Tavily(http, "tvly-1") if tavily else None, tz="Asia/Taipei"), http
+
+    async def test_remaining_budget_only_allows_the_free_provider(self):
+        client, http = self.client({TAVILY_SEARCH: TAVILY_OK}, tavily=True)
+        engine, llm, _, clock = setup([SEARCH("天气"), REPLY(1, "好")], searcher=client, daily_budget_usd=0.005)
+        self.addCleanup(engine.store.close)
+        engine.ledger.add(GUILD, 0.0047, clock())
+        await engine.handle_message(msg(501, "@小D 查天气", mentions_bot=True))
+        await engine.drain()
+        self.assertEqual([url for url, _, _ in http.calls], [TAVILY_SEARCH])
+        self.assertIn("（你搜了「天气」：）", user_text(llm.calls[1]))
+        row = engine.store.db.execute("SELECT cost FROM usage WHERE kind = 'search'").fetchone()
+        self.assertEqual(row["cost"], 0)
+
+    async def test_cancellation_after_billed_search_keeps_the_charge(self):
+        unusable = {"results": [{"url": "invalid", "title": "链接无效"}]}
+        client, _ = self.client({DS_SEARCH: (200, unusable)}, tavily=True)
+        client.tavily.search = mock.AsyncMock(side_effect=asyncio.CancelledError)
+        engine, _, _, clock = setup([SEARCH("天气")], searcher=client)
+        self.addCleanup(engine.store.close)
+        await engine.handle_message(msg(501, "@小D 查天气", mentions_bot=True))
+        await engine.drain()
+        client.tavily.search.assert_awaited_once()
+        rows = engine.store.db.execute("SELECT outcome, cost FROM usage WHERE kind = 'search'")
+        self.assertEqual([tuple(r) for r in rows], [("error", engine.pricing.search_cost(1))])
+        day = engine.ledger.day(clock())
+        self.assertAlmostEqual(engine.ledger.guild_spent(GUILD, clock()), engine.store.spend_by_guild(day)[GUILD])
 
     async def test_request_and_result(self):
         client, http = self.client({DS_SEARCH: (200, HITS)})

@@ -271,26 +271,30 @@ class LookingThingsUp(unittest.IsolatedAsyncioTestCase):
         self.assertIn("（你搜了「a」：）", text)
         self.assertIn("想搜「b」，但今天这个服务器的搜索次数用完了（1 次）", text)
 
-    async def test_paying_for_links_is_settled_before_the_searches(self):
-        """打开链接用不用要花钱的读法，和以前（先读完文件、打开完链接才搜）一样，不算同一轮里同时在搜的那几次的钱。"""
+    async def test_search_reservation_leaves_only_free_link_readers(self):
+        """只能付一次的钱：搜索还没回来时，同时打开的链接照常读，但只能用免费的读法。"""
         url = "https://example.com/post"
-        reader = FakeReader()
-        searcher = FakeSearcher()  # 搜一次算一次钱：搜完这个服务器今天就超预算了
+        meeting = Meeting(2)
+
+        class Reader(FakeReader):
+            async def read(self, url, **kw):
+                await meeting.join()
+                return await super().read(url, **kw)
+
+        class Searcher(FakeSearcher):
+            async def search(self, query, **kw):
+                await meeting.join()
+                return await super().search(query, **kw)
+
+        reader, searcher = Reader(), Searcher()
         engine, llm, transport, clock = self.make(
-            [READ(1), SEARCH("a")], searcher=searcher, link_reader=reader, defaults={"daily_budget_usd": 0.0005}
+            [READ(1), SEARCH("a")], searcher=searcher, link_reader=reader, defaults={"daily_budget_usd": 0.001},
+            engine_cfg={"max_output_tokens": 64},
         )
-
-        async def slow_file(att, max_chars):
-            for _ in range(12):  # 文件读得慢：这时候搜索已经搜完、记上账了
-                await asyncio.sleep(0)
-            return FileText(kind="文本", text="文件内容")
-
-        engine.file_reader = slow_file
         await self.ask(engine, clock, links=[url])
         self.assertEqual(searcher.calls, ["a"])
-        self.assertTrue(engine._guild_over(GUILD, engine.settings.view(GUILD, CHANNEL), clock())[0])  # 搜完确实超了
         self.assertEqual([c[0] for c in reader.calls], [url])
-        self.assertEqual(reader.pays, [True])
+        self.assertEqual(reader.pays, [False])
 
     async def test_a_crash_while_reading_stops_the_search(self):
         """读文件的地方出了意料之外的错：同时在搜的那一次停下，记账的那一笔不会一直“进行中”。"""

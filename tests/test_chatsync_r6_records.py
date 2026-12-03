@@ -233,9 +233,17 @@ class OwnCompactionReviewWhenLeaving(unittest.IsolatedAsyncioTestCase):
         hold_reviews(llm, "我养了一只猫", gate)
         await compact(engine, HALL)  # 别的服 #大厅还没连通：压掉猫那一轮，挑出来一批（一段），正在问
         await spin()
-        engine.ledger.add(OTHER, 1000.0, clock())  # 别的服今天的预算用完了
+        review_hook = llm.hook
+
+        async def exhaust_during_summary(call):
+            if not call["json_mode"]:  # 第二次摘要已经发出，等它返回时预算才用完
+                engine.ledger.add(OTHER, 1000.0, clock())
+            await review_hook(call)
+
+        llm.hook = exhaust_during_summary
         await compact(engine, HALL)  # 又压缩了一次：压掉的那部分整理不了，整理进度直接记过去
         self.assertGreater(engine.store.load_conversation(HALL, OTHER).reviewed_upto, 2)  # 对照：记过了猫那一段（记录 1、2）
+        clock.advance(86400)  # 次日恢复预算，交给新的那份后能再问
         connect(engine, HALL, CHANNEL)  # 正在问猫那一段的时候，别的服 #大厅连进组里又断开了
         self.assertEqual(disconnect(engine, HALL), ([HALL], [CHANNEL, LOBBY]))
         await spin()
@@ -244,6 +252,31 @@ class OwnCompactionReviewWhenLeaving(unittest.IsolatedAsyncioTestCase):
         llm.hook = None
         # 问到一半的那次（第 1 次）作废；那一段还没整理过，交给新的那份再问（第 2 次）：猫没丢
         self.assertEqual([m.text for m in memory.entries(OTHER)], ["小红养了一只猫（第2次问到）"])
+
+    async def test_compacted_words_wait_for_budget_without_spinning(self):
+        cards, memory = stores()
+        engine, llm, _, clock = world(
+            notes({"我养了一只猫": "小红养了一只猫"}), cards=cards, memory=memory, engine_cfg={"review_min_rounds": 1000}
+        )
+        rounds = [(HALL, f"我养了一只猫{HEAVY}")] + [(HALL, f"别的服闲聊{i}") for i in range(5)]
+        await say_in_order(engine, clock, rounds)
+        await compact(engine, HALL)
+        st = engine.states[HALL]
+        view = engine.view(st)
+        remaining = view.daily_budget_usd - engine.ledger.guild_spent(OTHER, clock())
+        with engine.ledger.reserve(OTHER, remaining - 0.000001, clock(), guild_limit=view.daily_budget_usd, total_limit=10) as allowed:
+            self.assertTrue(allowed)
+            await engine.drain()
+            self.assertEqual(times_reviewed(llm, "我养了一只猫"), 0)
+            self.assertEqual(len(st.review_jobs), 1)
+            await engine.tick()  # 时间没走，同一批不用立即重试
+            self.assertFalse(st.reviewing)
+        clock.advance(engine.ec.review_idle_seconds + 1)
+        await engine.tick()
+        await engine.drain()
+        self.assertEqual(times_reviewed(llm, "我养了一只猫"), 1)
+        self.assertEqual([m.text for m in memory.entries(OTHER)], ["小红养了一只猫"])
+        self.assertFalse(st.review_jobs)
 
 
 class ClearingWhatTheGroupsReviewStillHolds(WithCommands):
