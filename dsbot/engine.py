@@ -18,6 +18,7 @@ import logging
 import random
 import re
 import time
+import weakref
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from collections import deque
@@ -812,7 +813,7 @@ class ChannelState:
     dm_notice_day: str = ""  # 私信：哪天已经说过“今天聊太多了”
     remind_notes: list[str] = field(default_factory=list)  # 提醒的事（设好了、取消了、到点说过了）：下一轮告诉它
     conv: ConvState = None  # type: ignore[assignment]  # 它现在用的那份记录（Engine.state 建的时候填上）
-    conv_seen: Conversation | None = None  # 照哪次载入的记录算过上面这几样（名单、最近说话的人、正在放什么）
+    conv_seen: weakref.ReferenceType[Conversation] | None = None  # 上次用来恢复名单、最近作者和音乐状态的记录，闲置时可回收
 
     # 下面这些存在 conv 里（连通的几个频道共用）：写法照旧是 st.xxx
     lock = _Shared()
@@ -2354,8 +2355,8 @@ class Engine:
 
     def _conversation(self, st: ChannelState) -> Conversation:
         conv = self._load(st.conv)
-        if st.conv_seen is not conv:
-            st.conv_seen = conv
+        if st.conv_seen is None or st.conv_seen() is not conv:
+            st.conv_seen = weakref.ref(conv)
             mine = self._mine(st, conv.turns)
             st.listed = last_listed(mine)
             origin = st.channel_id if self._synced(st) else None

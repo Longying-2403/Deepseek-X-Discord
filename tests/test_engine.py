@@ -1,8 +1,10 @@
 import json
 import unittest
+import weakref
 
 from helpers import CHANNEL, GUILD, make_engine, msg
 
+from dsbot.engine import IDLE_EVICT
 from dsbot.llm import LLMError
 from dsbot.render import content_text
 from dsbot.models import ImageAttachment
@@ -218,6 +220,24 @@ class Errors(unittest.IsolatedAsyncioTestCase):
 
 
 class Memory(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_history_is_released_and_restored_on_next_message(self):
+        engine, llm, _, clock = make_engine(lambda call: REPLY(None, "记住了"))
+        self.addCleanup(engine.store.close)
+        await engine.handle_message(msg(501, "明天去爬山", mentions_bot=True))
+        await engine.drain()
+        history = weakref.ref(engine.states[CHANNEL].conversation)
+
+        clock.advance(IDLE_EVICT + 1)
+        await engine.tick()
+        self.assertIsNone(history())
+
+        await engine.handle_message(msg(502, "明天去哪", mentions_bot=True))
+        await engine.drain()
+        messages = llm.calls[-1]["messages"]
+        self.assertIn("明天去爬山", messages[-3]["content"])
+        self.assertIn("记住了", messages[-2]["content"])
+        self.assertIn("#2 阿明：明天去哪", messages[-1]["content"])
+
     async def test_compaction_keeps_recent_rounds_and_summarizes_old_ones(self):
         def responder(call):
             if not call["json_mode"]:

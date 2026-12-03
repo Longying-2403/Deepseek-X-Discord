@@ -6,6 +6,7 @@
 
 import asyncio
 import unittest
+import weakref
 from types import SimpleNamespace as NS
 
 from helpers import CHANNEL, GUILD, OWNER, msg
@@ -13,7 +14,7 @@ from test_chatsync import HALL, LOBBY, chats, connect, disconnect, say, text_of,
 from test_dm import OTHER
 from test_memory import ACTIONS, REPLY, is_review, stores
 
-from dsbot.engine import PASSIVE_REPLY
+from dsbot.engine import IDLE_EVICT, PASSIVE_REPLY
 
 
 async def spin(n=100):
@@ -67,6 +68,33 @@ def sent(transport):
 def prompt_of(call):
     """这次请求模型看到的全部：system prompt、记录、这一轮。"""
     return "\n".join(text_of(m["content"]) for m in call["messages"])
+
+
+class SharedHistory(unittest.IsolatedAsyncioTestCase):
+    async def test_history_is_released_when_all_members_are_idle(self):
+        engine, llm, _, clock = world()
+        self.addCleanup(engine.store.close)
+        connect(engine)
+        await say(engine, clock, 1, "主服先聊")
+        await say(engine, clock, 2, "大厅也聊", channel=HALL)
+        history = weakref.ref(engine.states[CHANNEL].conversation)
+        self.assertIs(history(), engine.states[HALL].conversation)
+
+        clock.advance(IDLE_EVICT + 1)
+        engine.handle_typing(HALL)
+        await engine.tick()
+        self.assertIsNotNone(history())
+
+        clock.advance(IDLE_EVICT + 1)
+        await engine.tick()
+        self.assertIsNone(history())
+
+        await say(engine, clock, 3, "接着聊", channel=HALL)
+        messages = chats(llm)[-1]["messages"]
+        self.assertIn("接着聊", text_of(messages[-1]["content"]))
+        earlier = [text_of(m["content"]) for m in messages[:-1] if m["role"] == "user"]
+        self.assertTrue(any("主服先聊" in turn for turn in earlier))
+        self.assertTrue(any("大厅也聊" in turn for turn in earlier))
 
 
 class LinkWhileBusy(unittest.IsolatedAsyncioTestCase):
