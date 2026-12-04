@@ -4814,11 +4814,12 @@ class Engine:
         连通的几个频道共用的记录：按每段是哪个频道的分开，每段照那个频道的设置整理、记进那个服务器（或组）的那份；
         那个频道找不到了的那段不整理。
 
-        upto：只挑到这条记录（压缩旧记录之前：那部分马上要压成摘要，原话就看不到了）。
+        upto：只挑到这条记录（压缩旧记录之前：那部分马上要压成摘要，原话就看不到了）。预算跟压缩一样算到 2 倍。
         after：这条之前的不挑（正在整理的那一段已经挑走了）。
         frozen：连通的频道连通时挑它自己原来那份（不会压掉）：预算用完了不记成整理过，以后再整理。
         已经整理过的那几条（review_done：连通组分开整理完的、断开时拿回来在组里整理过的）不再挑。"""
         now = self.clock()
+        compacting = upto is not None and not frozen  # 压缩前挑的：跟压缩一样，超过 2 倍才算预算用完了
         start = max(conv.reviewed_upto, after)
         turns = [t for t in conv.turns if t.id > start and (upto is None or t.id <= upto)]
         if not turns:
@@ -4869,7 +4870,7 @@ class Engine:
             memory_ok = self._memory_on(view) and self.implicit_ok(channel, "long_memory")
             dm_ok = home.private and info.dm_user is not None and self._dm_memory_on(view)
             live = self._live(home, view)
-            if live and (cards_ok or memory_ok or dm_ok) and self._over_budget(home, view, now)[0]:
+            if live and (cards_ok or memory_ok or dm_ok) and self._over_budget(home, view, now)[1 if compacting else 0]:
                 if shared:
                     # 这个服务器今天的预算用完了：只是它那部分不整理（别的服务器的照常）。安静时整理的等明天再说；
                     # 马上要压掉的只好不整理
@@ -4956,6 +4957,7 @@ class Engine:
         cs = self._cs(owner)
         if cs.key < 0:
             return await self._run_shared_review(cs, conv, info, plan, generation, before_compact=before_compact)
+        compacting = before_compact and not frozen  # 原话马上（或者已经）压掉了：额度跟压缩一样算，不够就留着
         cs.last_review_at = self.clock()
         for i, chunk in enumerate(plan.chunks[:MAX_REVIEW_CHUNKS]):
             if self.closing:
@@ -4976,10 +4978,14 @@ class Engine:
                 if home is None:
                     result = "ok"  # 那个频道找不到了：这段不整理
                 else:
-                    result = await self._review_chunk(home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs)
+                    result = await self._review_chunk(
+                        home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs, compacting=compacting
+                    )
                 if result == "regroup" and cs.generation == generation and not self.closing and home is not None:
                     # 问的时候连组、退组了：照新的组马上再问一次（压缩前挑出来的这批没有下一次）
-                    result = await self._review_chunk(home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs)
+                    result = await self._review_chunk(
+                        home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs, compacting=compacting
+                    )
                 if result == "regroup":
                     result = "retry"  # 又变了：当成暂时的问题（平时的下次再整理；压缩前挑出来的那批只能跳过）
                 if cs.generation != generation:
@@ -5067,11 +5073,13 @@ class Engine:
                 result = "ok"
                 if home is not None:
                     result = await self._review_chunk(
-                        home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs, member_since=since
+                        home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs, member_since=since,
+                        compacting=before_compact,
                     )
                     if result == "regroup" and cs.generation == generation and not self.closing:
                         result = await self._review_chunk(
-                            home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs, member_since=since
+                            home, where, chunk, cards_ok, memory_ok, generation, dm_ok, cs=cs, member_since=since,
+                            compacting=before_compact,
                         )
                     if result == "regroup":
                         result = "retry"
@@ -5149,12 +5157,15 @@ class Engine:
         *,
         cs: ConvState | None = None,
         member_since: int | None = None,
+        compacting: bool = False,
     ) -> str:
         """问模型这一段聊天里有什么值得长期记住的，照着改。st：这段聊天在哪个频道（照它的服务器记）；
         cs：整理的是哪份记录（不填就是 st 现在用的那份；连通组的记录里的一段，或者连通的频道自己原来那份）。
         member_since：连通组安静时整理：这一段的频道这次连进来时的那条记录（问的时候它断开了，就不照着改）。
+        compacting：压缩前挑出来的（原话已经压掉了）：额度跟压缩一样算到 2 倍。
 
         返回 "ok"；"retry"（连不上、限流、余额不足：之后再试）；"failed"（模型的输出不能用、等太久没写完）；
+        "budget"（压缩前挑出来的这一段这次额度不够：留着，等额度够了再整理）；
         "regroup"（问的时候这个服务器连组、退组了，它看到的长期记忆不是现在这份：照新的再问）；"left"（问的时候这一段的
         频道断开了：它这部分拿回去了，在它自己那份里整理）。"""
         cs = cs or st.conv
@@ -5237,9 +5248,12 @@ class Engine:
         try:
             completion, cost, _ = await self._call(
                 st, "review", prompt, "off", REVIEW_MAX_TOKENS, outcome="review", timeout_scale=REVIEW_TIMEOUT_SCALE,
+                hard=compacting,
             )
         except _BudgetLimit:
-            return "retry" if self._over_budget(st, self.view(st), self.clock())[0] else "budget"
+            # 这次的额度不够。压缩前挑出来的（原话已经压掉了，没有下一次）：差一点也好、已经超了也好，都留着，等额度够了
+            # （最晚第二天）再整理；平时的跟暂时出错一样，下次再整理
+            return "budget" if compacting else "retry"
         except LLMError as exc:
             log.warning("频道 %s：整理记忆失败：%s", st.channel_id, exc)
             if exc.timeout:
@@ -6194,15 +6208,19 @@ class Engine:
 
     async def _call(
         self, st: ChannelState, kind: str, messages: list[dict[str, Any]], thinking: str, max_tokens: int | None = None,
-        *, json_mode: bool = True, outcome: str = "pending", timeout_scale: float = 1.0,
+        *, json_mode: bool = True, outcome: str = "pending", timeout_scale: float = 1.0, hard: bool | None = None,
     ) -> tuple[Completion, float, int]:
-        """每次实际调用单独预留；收到用量就结算，余额不足时不会产生用量记录。"""
+        """每次实际调用单独预留；收到用量就结算，余额不足时不会产生用量记录。
+        hard：额度算到每日预算的 hard_stop_multiplier 倍（默认 2 倍）为止，不然到 1 倍为止。不填就照点名算：点名算到 2 倍
+        （私信里只有主人点名才算到 2 倍），别的到 1 倍。"""
         if max_tokens is None:
             max_tokens = self.ec.max_output_tokens if thinking == "off" else self.ec.max_thinking_tokens
         estimate = self.pricing.cost(estimate_usage(messages, max_tokens), self.clock())
         owner_dm = st.private and kind == "mention" and any(m.from_owner and m.trigger for m in st.inflight)
+        if hard is None:
+            hard = kind == "mention" and (not st.private or owner_dm)
         with self._reserve_cost(
-            st.guild_id, self.view(st), estimate, hard=kind == "mention" and (not st.private or owner_dm),
+            st.guild_id, self.view(st), estimate, hard=hard,
             dm_channel_id=st.channel_id if st.private else None,
             limit_dm=st.private and not owner_dm and kind in ("mention", "proactive", "bubble"),
         ) as allowed:
@@ -6725,7 +6743,11 @@ class Engine:
             },
         ]
         try:
-            completion, _, _ = await self._call(st, "summary", prompt, "off", 2000, json_mode=False, outcome="summary")
+            # 跟点名一样算到 2 倍：超了每日预算以后点名照回，记录也要照常压（不然越来越长，每次点名越来越贵，最后长到超过模型的
+            # 上限，点名也回不了）。超过 2 倍时什么都不回，也就用不着压
+            completion, _, _ = await self._call(
+                st, "summary", prompt, "off", 2000, json_mode=False, outcome="summary", hard=True
+            )
         except _BudgetLimit:
             return
         except LLMError as exc:

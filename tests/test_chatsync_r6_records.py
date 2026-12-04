@@ -263,8 +263,9 @@ class OwnCompactionReviewWhenLeaving(unittest.IsolatedAsyncioTestCase):
         await compact(engine, HALL)
         st = engine.states[HALL]
         view = engine.view(st)
-        remaining = view.daily_budget_usd - engine.ledger.guild_spent(OTHER, clock())
-        with engine.ledger.reserve(OTHER, remaining - 0.000001, clock(), guild_limit=view.daily_budget_usd, total_limit=10) as allowed:
+        limit = view.daily_budget_usd * engine.ec.hard_stop_multiplier  # 压缩前挑出来的那批跟压缩一样算到 2 倍
+        remaining = limit - engine.ledger.guild_spent(OTHER, clock())
+        with engine.ledger.reserve(OTHER, remaining - 0.000001, clock(), guild_limit=limit, total_limit=10) as allowed:
             self.assertTrue(allowed)
             await engine.drain()
             self.assertEqual(times_reviewed(llm, "我养了一只猫"), 0)
