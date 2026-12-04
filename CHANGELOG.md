@@ -2,6 +2,79 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.2] - 2026-12-04
+
+> 英文版这次没有更新，还是 2.0.0。
+> The English edition wasn't updated this time and stays at 2.0.0.
+
+### 中文
+
+**修复**
+
+- **提醒到点时正好重启、断线，这条可能就漏了**：以前到点时先把提醒记成“办完了”再发，这中间重启（或者进程被关掉），这条就再也不会发。现在真正发出去之前那一刻才记成“发送中”：还没开始发的，重启后照常补发（晚了不到 6 小时的写明晚了多久）；正好发到一半断了的，Discord 可能已经收到了，记成“投递待核对”，不自动再发一次（免得重复提醒），在 `/ds-dm 提醒 查看` 里留 3 天，写着“投递待核对，请查看目标频道或私信”，取消的选项里也不再列出它。
+- **私信提醒发不出去时**：只有 Discord 明确拒绝（他关了私信、屏蔽了它之类）才改到当初说的那个频道里 @ 他；网络断了这种说不准发出去没有的，同样记成“投递待核对”，不会私信、频道两边都发。
+- **几个频道同时花钱，可能一起冲过当天的预算**：以前每次问模型、搜索、读网页之前只看“现在已经花了多少”，几个频道同时在问时都看到还有额度，就可能一起超过每日预算（服务器的、全局的）。现在每次花钱的请求发出之前，先按估算占住这次的额度（服务器的、全局的；私信里还有每人每天的私信预算），占不下就不发；请求结束后按实际用量结算，占着的放回去。被叫到时额度不够，跟超了预算一样加个 ⚠️（私信里照旧说一声）。搜索占不下额度时，填了 `TAVILY_API_KEY` 的话改用 Tavily 搜（不花钱）；读网页占不下时不用 DeepSeek 读，推文和 Tavily 照常。
+- 压缩旧聊天、冒泡前看大家的兴趣、整理记忆这几种调用也一样要先占额度。压缩旧聊天和压缩前整理记忆跟点名一样算到 2 倍：超了每日预算以后点名照回，记录也照常压，不会越来越长、越来越贵；别的到 1 倍为止。压缩前挑出来的那批原话，整理的时候额度不够就排着队，等额度够了（最晚第二天）再整理，不直接跳过。
+
+**改进**
+
+- 闲下来的频道，聊天记录会从内存里放掉（以前有一处一直拿着，放不掉），下次有人说话再从数据库读回来。频道多、开得久的时候省内存。
+- 回复里没有 @ 就不去准备“能 @ 谁”的名单，没有 # 就不准备频道名单。
+- 找“能带进这个服务器的私信记忆”时，只查私信挂在这个服务器（和同组服务器）的人，不再把所有人的都读出来再筛；数据库多了两个索引。
+
+**升级须知**
+
+- 这次只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.0.2 启动中`。
+- 启动时数据库会自动升级：`reminders` 表多一列 `uncertain_at`，另加两个索引。换回 3.0.1 也能用升级过的数据库（旧版本不认“投递待核对”，那几条 7 天后会被清掉）。
+- system prompt 没变，缓存不受影响。
+- 英文版这次没有更新，还是 v2.0.0。
+
+**开发**
+
+- `discord_app.py`：`send()`、`send_dm()` 多了 `before_send`：真正调用 `channel.send` 之前回调（提醒用它记“发送中”）。传了它时，Discord 明确拒绝（HTTP 400、401、403、404、413、429）以外的错误会抛出去，由调用的一方当成“结果不明”；没传时照旧记日志、返回 `None`。`send_dm()` 改用 `user.create_dm()`。
+- `store.py`：`reminders.uncertain_at`；启动时把上次停在 `sending` 的改成 `uncertain`；`mark_delivery_uncertain()`；`reminders_of()` 也列出 3 天内的 `uncertain`；`tidy_reminders()` 不删 `sending`；`dm_users_for_guild()`；索引 `idx_dm_homes_guild`、`idx_server_groups_group`。
+- `engine.py`（提醒）：`_remind_due()` 不再先记成办完；`_remind_fire()` 在 `before_send` 里把 `set` 改成 `sending`，发成了改成 `done`，发不出改成 `failed`；私信被明确拒绝时改回 `set` 再发到频道；发的时候被取消、或者出了说不准的错，`mark_delivery_uncertain()`。
+- `ledger.py`：`Ledger.reserve()`（上下文管理器）：照服务器、全局（和私信每人每天）的上限，检查“今天已花 + 别的请求占着的 + 这次的估算”，放得下就占住、退出时放掉；跨过午夜还没结束的请求照样占着。
+- `engine.py`（预算）：`_call()` 每次调用之前用 `estimate_usage()` 估算（最后两条消息算没命中缓存，输出按 `max_tokens` 的一半算）再预留：点名算到 `hard_stop_multiplier` 倍（私信里只有主人点名才算到那么多），`hard=` 可以另外指定（压缩摘要、压缩前整理用 `hard=True`）；占不下抛 `_BudgetLimit`，由 `_budget_blocked()` 处理。冒泡前看兴趣、压缩摘要、整理记忆也走 `_call()`。搜索、读网页每次各自预留（`_reserve_tool()`），点歌的付费搜索把预留交给 `MusicPlayer`（`pay` 可以是上下文管理器）。压缩前整理额度不够时 `_review_chunk()` 返回 `"budget"`，没整理的留在 `review_jobs`，`tick()` 隔 `review_idle_seconds` 再试。
+- `dstools.py`：`BilledCancellation`、`keep_tool_charge()`：DeepSeek 已经算了钱以后才被取消（等 Tavily、整理网页内容时），那几次照样记账。
+- `engine.py`（其他）：`ChannelState.conv_seen` 改成弱引用；`_directory()` 只在回复里有 @、# 时才建对应的名单（两样都没有就不调 `_link_mentions()`）。
+- `memory.py`：`MemoryStore.dm_shared(user_ids=None)` 可以只读给出的这些人（每批 500 个），按时间从新到旧排。
+- 测试共 1641 个。新加 `test_reminder_delivery.py`（提醒的投递状态）、`test_budget_compaction.py`（超了每日预算时的压缩和压缩前整理）；`test_timeout_billing.py`、`test_engine.py`、`test_chatsync_r6_records.py` 等加了预留额度的测试。
+
+### English
+
+**Fixed**
+
+- **A reminder could be lost if the bot restarted or disconnected right as it fired**: the bot used to mark a reminder done before sending it, so a restart (or the process being killed) in between meant it was never sent. It's now marked "sending" right before the message actually goes out. Reminders that hadn't started sending are delivered after the restart as usual (late by under 6 hours, with a note saying how late); one that was cut off mid-send may already have reached Discord, so it's marked "delivery unconfirmed" and not resent automatically (to avoid a duplicate). `/ds-dm 提醒 查看` lists it for 3 days as "投递待核对，请查看目标频道或私信" (check the target channel or DM), and it's no longer offered for cancellation.
+- **When a DM reminder can't be delivered**: it falls back to mentioning the person in the original channel only when Discord explicitly refuses (DMs closed, the bot blocked and so on). When it's unclear whether the DM went out (for example a dropped connection), the reminder is marked "delivery unconfirmed" too, instead of being sent both ways.
+- **Several channels spending at once could overshoot the daily budget together**: before calling the model, searching or reading a web page, the bot only looked at how much had been spent so far, so several channels asking at the same time could all see room left and together exceed the daily budget (per server and global). Every paid request now reserves its estimated cost first (per server, global, and in DMs the per-person DM budget) and isn't sent if it doesn't fit; when it finishes, the actual usage is booked and the reservation released. A mention that doesn't fit gets ⚠️, same as when over budget (in DMs it still says so once). A search that doesn't fit falls back to Tavily (free) when `TAVILY_API_KEY` is set; a page that doesn't fit isn't read through DeepSeek, while tweets and Tavily still work.
+- Summarizing old chat, the interest check before bubbling and memory review now reserve too. Summarizing and the memory review right before it count up to 2× like mentions: past the daily budget mentions are still answered, so the history keeps being compacted instead of growing longer and pricier. The others stop at 1×. If the words picked before a compaction can't be reviewed for lack of budget, they wait in a queue until there is budget again (at the latest the next day) instead of being skipped.
+
+**Improved**
+
+- An idle channel's chat history is now released from memory (one place kept holding on to it) and read back from the database when someone talks again. This saves memory with many channels and long uptimes.
+- The list of people who can be @-mentioned is only built when a reply contains @, and the channel list only when it contains #.
+- Finding the shareable DM memories for a server now only looks at people whose DMs are attached to that server (or its server group) instead of reading everyone's and filtering. Two database indexes were added.
+
+**Upgrading**
+
+- Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.0.2 启动中`.
+- The database is upgraded automatically at startup: the `reminders` table gets an `uncertain_at` column, plus two indexes. 3.0.1 still works with the upgraded database if you go back (it doesn't know "delivery unconfirmed"; those reminders are cleaned up after 7 days).
+- The system prompt didn't change, so the prompt cache is unaffected.
+- The English edition wasn't updated this time and stays at v2.0.0.
+
+**Development**
+
+- `discord_app.py`: `send()` and `send_dm()` take `before_send`, called right before `channel.send` (reminders use it to mark "sending"). When it's given, errors other than an explicit refusal by Discord (HTTP 400, 401, 403, 404, 413, 429) are raised so the caller can treat the result as unknown; without it, errors are logged and `None` is returned as before. `send_dm()` now uses `user.create_dm()`.
+- `store.py`: `reminders.uncertain_at`; at startup, reminders left in `sending` become `uncertain`; `mark_delivery_uncertain()`; `reminders_of()` also lists `uncertain` ones from the last 3 days; `tidy_reminders()` keeps `sending`; `dm_users_for_guild()`; indexes `idx_dm_homes_guild` and `idx_server_groups_group`.
+- `engine.py` (reminders): `_remind_due()` no longer marks a reminder done up front; `_remind_fire()` moves `set` to `sending` in `before_send`, then to `done` on success or `failed` if it couldn't be sent; an explicitly refused DM goes back to `set` before the channel fallback; a cancellation or an unclear error while sending calls `mark_delivery_uncertain()`.
+- `ledger.py`: `Ledger.reserve()` (a context manager) checks "spent today + what other requests hold + this estimate" against the per-server, global (and per-person DM) limits, holds the amount if it fits and releases it on exit; a request still running past midnight keeps holding it.
+- `engine.py` (budget): `_call()` estimates every call with `estimate_usage()` (the last two messages count as cache misses, output as half of `max_tokens`) and reserves it. Mentions count up to `hard_stop_multiplier` times the budget (in DMs only the owner's mentions do), and `hard=` can say otherwise (summaries and the review before a compaction use `hard=True`); a reservation that doesn't fit raises `_BudgetLimit`, handled by `_budget_blocked()`. The interest check before bubbling, summaries and memory review also go through `_call()`. Searches and page reads reserve per request (`_reserve_tool()`), and music's paid search hands its reservation to `MusicPlayer` (`pay` may be a context manager). When the review before a compaction doesn't fit, `_review_chunk()` returns `"budget"`, the rest stays in `review_jobs` and `tick()` retries after `review_idle_seconds`.
+- `dstools.py`: `BilledCancellation` and `keep_tool_charge()`: if DeepSeek has already charged for a tool call that gets cancelled afterwards (while waiting for Tavily or tidying the page), the charge is still booked.
+- `engine.py` (other): `ChannelState.conv_seen` is now a weak reference; `_directory()` only builds the people list when a reply contains @ and the channel list when it contains # (with neither, `_link_mentions()` isn't called).
+- `memory.py`: `MemoryStore.dm_shared(user_ids=None)` can read just the given people (in batches of 500), newest first.
+- There are now 1641 tests. New: `test_reminder_delivery.py` (reminder delivery states) and `test_budget_compaction.py` (compaction and the review before it past the daily budget); `test_timeout_billing.py`, `test_engine.py`, `test_chatsync_r6_records.py` and others gained reservation tests.
+
 ## [3.0.1] - 2026-11-22
 
 > 英文版这次没有更新，还是 2.0.0。
