@@ -1429,8 +1429,14 @@ class Engine:
                 item.lines[0] = f"{one_line(updated.author_name, 32)}：{said}"
 
     def _prune(self, st: ChannelState, now: float) -> None:
-        """丢掉缓冲区里太旧的消息，以及超出上限的部分（从最早的丢，在叫它的留着）。"""
         cutoff = now - self.ec.pending_max_age_seconds
+        self._prune_pending(st, cutoff)
+        self._expire_recent(st.conv, cutoff)
+        self._cap_entries(st, st.recent_files, RECENT_FILES_KEEP)
+        self._cap_entries(st, st.recent_links, RECENT_LINKS_KEEP)
+
+    def _prune_pending(self, st: ChannelState, cutoff: float) -> None:
+        """丢掉缓冲区里太旧的消息，以及超出上限的部分（从最早的丢，在叫它的留着）。"""
         fresh = [m for m in st.pending if m.received_at >= cutoff]
         overflow = len(fresh) - self.ec.max_pending_messages
         if overflow > 0:
@@ -1442,12 +1448,13 @@ class Engine:
         if len(fresh) != len(st.pending):
             st.pending = fresh
             st.first_human_at = next((m.received_at for m in st.pending if not m.is_bot), None)
-        for mid in [mid for mid, e in st.recent_files.items() if e.message.received_at < cutoff]:
-            del st.recent_files[mid]
-        self._cap_entries(st, st.recent_files, RECENT_FILES_KEEP)
-        for mid in [mid for mid, e in st.recent_links.items() if e.message.received_at < cutoff]:
-            del st.recent_links[mid]
-        self._cap_entries(st, st.recent_links, RECENT_LINKS_KEEP)
+            st.mention_due = st.mention_due and any(m.trigger for m in st.pending)
+
+    @staticmethod
+    def _expire_recent(cs: ConvState, cutoff: float) -> None:
+        for entries in (cs.recent_files, cs.recent_links):
+            for mid in [mid for mid, e in entries.items() if e.message.received_at < cutoff]:
+                del entries[mid]
 
     def _cap_entries(self, st: ChannelState, entries: dict[int, Any], keep: int) -> None:
         """带文件（链接）的消息只留最近 keep 条。连通组共用的那份里每个频道各留各的：别的频道刷屏挤不掉这个频道刚发的。"""
@@ -1519,13 +1526,19 @@ class Engine:
             if not log_:
                 del self.interactions[key]
         talked = {person for _, person in self.interactions}  # 跨服务器时，别的服务器的对话也会带过来
+        cutoff = now - self.ec.pending_max_age_seconds
         for st in self.states.values():
+            if st.pending and not st.lock.locked():
+                self._prune_pending(st, cutoff)
             # 这个人在别处已经没有可带的对话了，记录“带到哪了”也没用了；以后新的对话序号更大，照样会带
             for person in [p for p in st.digest_seen if p not in talked]:
                 del st.digest_seen[person]
         for cs in self.convs.values():
+            if cs.lock.locked():
+                continue
+            self._expire_recent(cs, cutoff)  # 文件、链接是连通频道共用的，每份记录只清理一次
             members = self._members(cs)
-            if cs.conversation is None or cs.lock.locked() or any(m.scheduled for m in members):
+            if cs.conversation is None or any(m.scheduled for m in members):
                 continue
             if members:
                 if min(now - max(m.last_activity_at, m.last_eval_at) for m in members) > IDLE_EVICT:

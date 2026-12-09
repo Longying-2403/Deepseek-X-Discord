@@ -4,10 +4,10 @@ import weakref
 
 from helpers import CHANNEL, GUILD, make_engine, msg
 
-from dsbot.engine import IDLE_EVICT
+from dsbot.engine import HOUSEKEEP_EVERY, IDLE_EVICT
 from dsbot.llm import LLMError
 from dsbot.render import content_text
-from dsbot.models import ImageAttachment
+from dsbot.models import FileAttachment, ImageAttachment, LinkRef
 
 REPLY = lambda to, *texts: json.dumps(  # noqa: E731
     {"actions": [{"type": "reply", "to": to, "messages": list(texts)}]}, ensure_ascii=False
@@ -230,6 +230,37 @@ class Errors(unittest.IsolatedAsyncioTestCase):
 
 
 class Memory(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_pending_messages_files_and_links_expire(self):
+        engine, llm, _, clock = make_engine()
+        self.addCleanup(engine.store.close)
+        refs = {"files": [FileAttachment("笔记.txt", "text/plain", 8)], "links": [LinkRef("https://example.org")]}
+        await engine.handle_message(msg(501, "旧笔记", **refs))
+        clock.advance(HOUSEKEEP_EVERY)
+        await engine.handle_message(msg(502, "新笔记", **refs))
+        newest = clock()
+        clock.advance(engine.ec.pending_max_age_seconds)  # 新的刚好到保留期限，旧的已过期
+        await engine.tick()
+        await engine.drain()
+        st = engine.states[CHANNEL]
+        self.assertEqual([m.message_id for m in st.pending], [502])
+        self.assertEqual(st.first_human_at, newest)
+        self.assertEqual(set(st.recent_files), {502})
+        self.assertEqual(set(st.recent_links), {502})
+
+        async with st.lock:  # 本轮还在读附件，清理推迟到下一次
+            clock.advance(HOUSEKEEP_EVERY)
+            await engine.tick()
+            self.assertEqual(set(st.recent_files), {502})
+            self.assertEqual([m.message_id for m in st.pending], [502])
+        clock.advance(HOUSEKEEP_EVERY)
+        await engine.tick()
+        await engine.drain()
+        self.assertEqual(st.pending, [])
+        self.assertIsNone(st.first_human_at)
+        self.assertEqual(st.recent_files, {})
+        self.assertEqual(st.recent_links, {})
+        self.assertFalse(llm.calls)
+
     async def test_idle_history_is_released_and_restored_on_next_message(self):
         engine, llm, _, clock = make_engine(lambda call: REPLY(None, "记住了"))
         self.addCleanup(engine.store.close)
