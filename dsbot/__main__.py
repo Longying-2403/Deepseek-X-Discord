@@ -20,18 +20,20 @@ def _load_dotenv() -> None:
     load_dotenv()
 
 
-def check_files() -> None:
+def check_files() -> bool:
     """读文件需要的组件：真的开一个解析子进程读一个小 Word 文件。"""
     import asyncio
     import io
     import zipfile
 
+    ok = True
     try:
         import pypdf
 
         print(f"✓ PDF 支持：pypdf {pypdf.__version__}")
     except ImportError:
         print("✗ 没装 pypdf，读不了 PDF（pip install -r requirements.txt）")
+        ok = False
 
     from .files import _child_user, _probe, read_file
 
@@ -49,13 +51,16 @@ def check_files() -> None:
         # 那几个它导入得了没有，另外开一个不带文件的子进程（全部导入）看一下
         if asyncio.run(_probe(_child_user())) != "ok":
             print("✗ 文件解析子进程导入不了要用的库（pypdf、charset_normalizer、Pillow）：PDF、不是 UTF-8 的文本可能读不了")
+            ok = False
     else:
         print(f"✗ 文件解析子进程出问题：{result.error or result}")
+        ok = False
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         if _child_user():
             print("✓ 解析子进程以 nobody 用户运行，读不到 token 和 API key")
         else:
             print("! 解析子进程没法降成 nobody（bot 的代码或装的库别的用户读不到），会以 root 运行")
+    return ok
 
 
 def check(config_path: str) -> int:
@@ -72,14 +77,17 @@ def check(config_path: str) -> int:
     note = unknown_note(cfg)
     if note:
         print(f"! {note}")
+    ok = True
     try:
         secrets = load_secrets()
         control = "、".join(str(g) for g in secrets.control_guild_ids) or "未设置"
         print(f"✓ .env 已填写（OWNER_ID={secrets.owner_id}，CONTROL_GUILD_ID={control}）")
     except SystemExit as exc:
         print(f"✗ {exc}")
+        ok = False
         secrets = Secrets("x", "x", 0, control_guild_ids=(1,))
-    check_files()
+    if not check_files():
+        ok = False
     from .dstools import tools_base
 
     base = tools_base(cfg.deepseek.base_url)
@@ -149,8 +157,8 @@ def check(config_path: str) -> int:
             subs = [opt["name"] for opt in payload.get("options", [])]
             where = "全局" if guild_id is None else f"CONTROL_GUILD_ID 里的 {len(secrets.control_guild_ids)} 个服务器"
             print(f"✓ /{payload['name']}（{where}）：{' '.join(subs)}")
-    print("自检完成。")
-    return 0
+    print("自检完成。" if ok else "自检失败，请检查上方标有 ✗ 的项目。")
+    return 0 if ok else 1
 
 
 def test_search(config_path: str, query: str) -> int:
