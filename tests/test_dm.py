@@ -392,6 +392,19 @@ class Homes(BotCase):
         guild, _ = await bot.dm_home(NS(id=11), DM)
         self.assertEqual(guild.id, OTHER)
 
+    async def test_closed_servers_do_not_use_membership_checks(self):
+        closed = FakeGuild(100, "A")
+        absent = FakeGuild(101, "B")
+        common = FakeGuild(102, "C", {11})
+        beyond_limit = FakeGuild(103, "D", {11})
+        guilds = [closed, absent, common, beyond_limit]
+        bot = self.make(guilds)
+        bot.settings.set("guild", closed.id, "dm", "关")
+        with mock.patch("dsbot.discord_app.DM_SCAN_GUILDS", 2):
+            guild, _ = await bot.dm_home(NS(id=11), DM)
+        self.assertIs(guild, common)
+        self.assertEqual([g.fetched for g in guilds], [0, 1, 1, 0])
+
     async def test_left_the_server_moves_and_clears(self):
         a, b = FakeGuild(GUILD, "A服", {11}), FakeGuild(OTHER, "B服", {11})
         bot = self.make([a, b])

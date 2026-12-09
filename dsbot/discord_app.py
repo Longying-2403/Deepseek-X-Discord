@@ -9,6 +9,7 @@ import signal
 import tempfile
 import time
 from collections import deque
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -784,8 +785,9 @@ class DSBot(discord.Client):
                 recent[gid] = max(recent.get(gid, 0.0), talks[-1].at)
         guilds = sorted(self.guilds, key=lambda g: (-recent.get(g.id, 0.0), g.name.casefold(), g.id))
         out = []
-        for guild in guilds[:DM_SCAN_GUILDS]:
-            if self.dm_open(guild) and await self.is_member(guild, user_id):
+        enabled = (guild for guild in guilds if self.dm_open(guild))
+        for guild in islice(enabled, DM_SCAN_GUILDS):
+            if await self.is_member(guild, user_id):
                 out.append(guild)
         return out
 
