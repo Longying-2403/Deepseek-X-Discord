@@ -232,6 +232,13 @@ class WhatItShares(Case):
         self.assertIn(f"关于「{NEWS_QUERY}」搜到的内容", text(llm.calls[1]))
         self.assertEqual(engine.store.count_usage(engine.ledger.day(clock()), guild_id=GUILD, kind="search"), 2)  # 两次都记上
 
+    async def test_x_uses_the_last_daily_search(self):
+        searcher = FakeSearcher({X_QUERY: SearchResult(summary="", sources=[], provider="DeepSeek", paid=0)})
+        engine, llm, _, clock, _ = await self.bubbled(searcher=searcher, daily_search_limit=1)
+        self.assertEqual(searcher.calls, [X_QUERY])
+        self.assertEqual(engine.store.count_usage(engine.ledger.day(clock()), guild_id=GUILD, kind="search"), 1)
+        self.assertIn(BUBBLE_GREET, text(llm.calls[-1]).split("\n")[-1])
+
     async def test_some_of_the_time_it_searches_the_news(self):
         Fixed.rolls = [0.5, 0.75]  # 这次去搜（不在不搜的那三成里），但不在先搜 X 的那七成里
         engine, llm, transport, clock, searcher = await self.bubbled()

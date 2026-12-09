@@ -3285,14 +3285,15 @@ class Engine:
         if not self._can_search(view):
             return f"（想搜「{shown}」，但这里不能上网搜。凭你已有的知识回答，拿不准就直说。）"
         limit = int(view.daily_proactive_search_limit) if auto else int(view.daily_search_limit)
-        day = self.ledger.day(now)
         usage_kind = AUTO_SEARCH if auto else "search"
-        if (limit > 0 or not auto) and self.store.count_usage(day, guild_id=st.guild_id, kind=usage_kind) >= limit:
-            return f"（想搜「{shown}」，但今天这个服务器的搜索次数用完了（{limit} 次）。凭你已有的知识回答，拿不准就直说。）"
-        if self._over_budget(st, view, now)[0]:
-            return f"（想搜「{shown}」，但今天的预算用完了。凭你已有的知识回答，拿不准就直说。）"
         assert self.searcher is not None
-        for query in queries:  # 冒泡：先只搜 X 上的，没搜到再搜全网，每次各占一次费用
+        for query in queries:  # 冒泡从 X 改搜全网时，也要重新检查当天的次数和预算
+            now = self.clock()
+            day = self.ledger.day(now)
+            if limit > 0 and self.store.count_usage(day, guild_id=st.guild_id, kind=usage_kind) >= limit:
+                return f"（想搜「{shown}」，但今天这个服务器的搜索次数用完了（{limit} 次）。凭你已有的知识回答，拿不准就直说。）"
+            if self._over_budget(st, view, now)[0]:
+                return f"（想搜「{shown}」，但今天的预算用完了。凭你已有的知识回答，拿不准就直说。）"
             reservation = (
                 self._reserve_tool(st, view, self.pricing.search_cost(1))
                 if getattr(self.searcher, "paid_search", True) else contextlib.nullcontext(True)
@@ -3300,9 +3301,8 @@ class Engine:
             with reservation as allowed:
                 if not allowed and not getattr(self.searcher, "free_search", False):
                     return f"（想搜「{shown}」，但今天的预算用完了。凭你已有的知识回答，拿不准就直说。）"
-                now = self.clock()
                 row = self.store.record_usage(
-                    ts=now, day=self.ledger.day(now), guild_id=st.guild_id, channel_id=st.channel_id, kind=usage_kind, outcome="pending"
+                    ts=now, day=day, guild_id=st.guild_id, channel_id=st.channel_id, kind=usage_kind, outcome="pending"
                 )
                 try:
                     if allowed:
