@@ -2,6 +2,30 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.3] - 2026-12-09
+
+### 中文
+
+- 摘要的实际费用触及预算上限时，待整理的原话会先排队，额度恢复后再整理。连通频道中仍有额度的服务器可继续整理自己的部分。
+- Windows 上的文件解析子进程使用固定的换行标记，恢复了文本与文档附件的读取。清空或压缩聊天时，会同时删除原话对应的私信记忆撤回索引，升级时也会清理旧库里失去原话的索引。
+- 冒泡从 X 改搜全网前会重新检查当日搜索名额。空闲频道也会按保留期限清理待处理消息、附件和链接。
+- 私信预算按日期和频道查询用量。首次私信时，只有开启私信的服务器占用成员查询名额。查找共享人设卡时，只读取本服和同组可见的候选人及昵称。
+- 点歌超时或取消后，下一首歌的提取会等旧线程退出。每次向 B 站请求视频信息时，都会按本次提取的剩余时间设置网络超时。
+- `python -m dsbot --check` 的必检项失败时返回退出码 1，可选功能缺失仍只显示提示。系统浏览器未能打开网址时，桌面代理会将失败结果发回 Discord。
+
+从 3.0.2 升级时，更新 `dsbot` 并重启服务即可自动升级数据库。使用桌面操作的用户还需在电脑上替换 `desktop_agent/agent.py` 并重启代理。
+
+### English
+
+- If a summary uses the last of the budget, the original messages queued for memory review wait for funds to become available. Other servers in a linked conversation can still review their own messages.
+- A fixed line ending in the parser handshake restores text and document attachments on Windows. Clearing or compacting history also removes the DM memory references for deleted messages. The database upgrade removes existing orphaned references.
+- Falling back from X to web search checks the daily search allowance again. Idle channels now expire pending messages and their attachment and link references.
+- DM budget checks use a date-and-channel index. Only DM-enabled servers count towards membership checks for a first DM. Shared profile card lookups read candidates and aliases visible to the current server and its group.
+- After a music lookup times out or is cancelled, the next extraction waits for the worker to finish. Bilibili metadata requests use the time remaining for that extraction.
+- `python -m dsbot --check` exits with status 1 when a required check fails. Missing optional features produce a warning. The desktop agent reports a failure when the system browser cannot open a URL.
+
+To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgrades automatically. Desktop control users should also replace `desktop_agent/agent.py` on their PC and restart the agent.
+
 ## [3.0.2] - 2026-12-04
 
 > 英文版这次没有更新，还是 2.0.0。
