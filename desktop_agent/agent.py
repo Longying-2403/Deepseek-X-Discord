@@ -111,7 +111,7 @@ class Actions:
         runner: Callable[..., Any] = subprocess.run,
         popen: Callable[..., Any] = subprocess.Popen,
         opener: Callable[[str], Any] | None = None,
-        browser: Callable[[str], Any] = webbrowser.open,
+        browser: Callable[[str], bool] = webbrowser.open,
     ):
         self.apps = apps
         self.runner = runner
@@ -165,7 +165,8 @@ class Actions:
         url = target.strip()
         if not URL_OK.match(url):
             return False, "只打开 http / https 网址"
-        self.browser(url)
+        if not self.browser(url):
+            return False, "系统浏览器未能打开这个网址"
         log.info("打开了网址 %s", url)
         return True, "用浏览器打开了"
 

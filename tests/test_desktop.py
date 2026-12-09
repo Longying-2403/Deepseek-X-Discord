@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 from helpers import CHANNEL, GUILD, OWNER, make_engine, msg
 from test_memory import ACTIONS, REPLY, system_text, user_text
@@ -266,7 +267,8 @@ class Link(unittest.IsolatedAsyncioTestCase):
 
 class AgentActions(unittest.TestCase):
     def make(self, returncode=0):
-        self.opened, self.ran, self.browsed, self.spawned = [], [], [], []
+        self.opened, self.ran, self.spawned = [], [], []
+        self.browser = Mock(return_value=True)
         apps = {
             "steam": agent.AppEntry("steam", "Steam", open="steam://open/main", process="steam.exe", aliases=["蒸汽"]),
             "tool": agent.AppEntry("tool", "工具", open="C:/tools/tool.exe", args=["--quiet"]),
@@ -276,7 +278,7 @@ class AgentActions(unittest.TestCase):
             runner=lambda cmd, **kw: (self.ran.append(cmd), NS(returncode=returncode, stdout="", stderr="拒绝访问"))[1],
             popen=lambda cmd, **kw: self.spawned.append(cmd),
             opener=self.opened.append,
-            browser=self.browsed.append,
+            browser=self.browser,
         )
 
     def test_open_and_close(self):
@@ -303,7 +305,11 @@ class AgentActions(unittest.TestCase):
         for bad in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-settings:", "http://x\nshutdown"):
             self.assertFalse(actions.do("url", bad)[0], bad)
         self.assertTrue(actions.do("url", "https://example.com/a?b=1")[0])
-        self.assertEqual(self.browsed, ["https://example.com/a?b=1"])
+        self.browser.assert_called_once_with("https://example.com/a?b=1")
+        self.browser.return_value = False
+        ok, message = actions.do("url", "https://example.com")
+        self.assertFalse(ok)
+        self.assertIn("未能打开", message)
         self.assertEqual(actions.do("format", "C:"), (False, "不认识的操作"))
 
     def test_config(self):
