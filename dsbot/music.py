@@ -515,9 +515,27 @@ def _bilibili_ie() -> Any:
     return _patched_ie
 
 
-def _youtube_dl(yt_dlp: Any, opts: dict[str, Any]) -> Any:
-    """建一个 YoutubeDL，B站视频用加了退路的解析器（_bilibili_ie）。"""
-    ydl = yt_dlp.YoutubeDL(opts)
+class _InfoLimit:
+    def __init__(self) -> None:
+        self.deadline = time.monotonic() + INFO_TIMEOUT
+        self.stopped = threading.Event()
+
+    def remaining(self) -> float:
+        left = self.deadline - time.monotonic()
+        if left <= 0 or self.stopped.is_set():
+            raise TimeoutError("Bilibili extraction timed out")
+        return left
+
+
+def _youtube_dl(yt_dlp: Any, opts: dict[str, Any], limit: _InfoLimit) -> Any:
+    """搜歌、取视频信息共用一次截止时间；B站视频用加了退路的解析器（_bilibili_ie）。"""
+    class Extractor(yt_dlp.YoutubeDL):
+        def urlopen(self, req: Any) -> Any:
+            # B站解析器通过 yt-dlp 的 Request 发出每个请求，包括详情接口和重试。
+            req.extensions["timeout"] = min(req.extensions.get("timeout") or opts["socket_timeout"], limit.remaining())
+            return super().urlopen(req)
+
+    ydl = Extractor(opts)
     patched = _bilibili_ie()
     if patched is not None and hasattr(ydl, "add_info_extractor"):
         ydl.add_info_extractor(patched())  # 同名的解析器会被换掉
@@ -584,17 +602,31 @@ class BiliSource:
         shutil.rmtree(self.cache, ignore_errors=True)
         self.cache.mkdir(parents=True, exist_ok=True)
 
-    async def _call(self, func: Callable[..., Any], *args: Any) -> Any:
-        async with self._api:
+    async def _call(self, func: Callable[[str, _InfoLimit], Any], arg: str) -> Any:
+        await self._api.acquire()
+        try:
             wait = self._last_api + API_GAP - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
-            try:
-                return await asyncio.wait_for(asyncio.to_thread(func, *args), INFO_TIMEOUT)
-            except asyncio.TimeoutError:
-                raise MusicError("B站那边太久没回应，过一会儿再试", retry=False) from None
-            finally:
-                self._last_api = time.monotonic()
+            limit = _InfoLimit()
+            worker = asyncio.get_running_loop().run_in_executor(None, func, arg, limit)
+        except BaseException:
+            self._api.release()
+            raise
+
+        def finished(work: asyncio.Future[Any]) -> None:
+            self._last_api = time.monotonic()  # 从线程退出时算间隔；此时才能让下一个提取器进来
+            self._api.release()
+            if not work.cancelled():
+                work.exception()  # 点歌的人可能已经超时或取消，不再等待这个结果
+
+        worker.add_done_callback(finished)
+        try:
+            return await asyncio.wait_for(asyncio.shield(worker), INFO_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise MusicError("B站那边太久没回应，过一会儿再试", retry=False) from None
+        finally:
+            limit.stopped.set()
 
     async def search(self, query: str, *, paid: Callable[[], None] | None = None, pay: bool = True) -> list[str]:
         if self.tools is not None and pay:
@@ -619,10 +651,10 @@ class BiliSource:
                     return found
         return rank(query, await self._call(self._bilisearch, query))  # 前面都没找到：用 B站自己的搜索
 
-    def _bilisearch(self, query: str) -> list[tuple[str, str]]:
+    def _bilisearch(self, query: str, limit: _InfoLimit) -> list[tuple[str, str]]:
         yt_dlp = load_ytdlp()
         try:
-            with yt_dlp.YoutubeDL(_options(extract_flat=True)) as ydl:
+            with _youtube_dl(yt_dlp, _options(extract_flat=True), limit) as ydl:
                 info = ydl.extract_info(f"bilisearch5:{query}", download=False)
         except Exception as exc:
             raise explain(exc, searching=True) from None
@@ -665,11 +697,11 @@ class BiliSource:
             url = await self.expand(url)
         return await self._call(self._resolve, url)
 
-    def _resolve(self, url: str) -> Track:
+    def _resolve(self, url: str, limit: _InfoLimit) -> Track:
         yt_dlp = load_ytdlp()
         try:
             # extract_flat：链接是合集之类的话，别把里面每个视频都去拿一遍信息
-            with _youtube_dl(yt_dlp, _options(format=FORMAT, extract_flat="in_playlist")) as ydl:
+            with _youtube_dl(yt_dlp, _options(format=FORMAT, extract_flat="in_playlist"), limit) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:
             raise explain(exc) from None

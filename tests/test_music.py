@@ -666,6 +666,75 @@ class BilibiliCase(unittest.IsolatedAsyncioTestCase):
 
 
 class Bilibili(BilibiliCase):
+    async def test_timed_out_or_cancelled_extractor_keeps_its_slot_until_it_exits(self):
+        loop = asyncio.get_running_loop()
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                entered = asyncio.Event()
+                release = threading.Event()
+                calls = []
+
+                def extract(ydl, url, download=False):
+                    calls.append(url)
+                    if url == LINK:
+                        loop.call_soon_threadsafe(entered.set)
+                        release.wait(5)
+                        raise RuntimeError("迟到的提取错误")
+                    return {"entries": []}
+
+                with mock.patch.object(FakeYDL, "extract_info", extract), mock.patch.object(music, "INFO_TIMEOUT", .1):
+                    first = asyncio.create_task(self.source.resolve(LINK))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        if cancel:
+                            first.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await first
+                        else:
+                            with self.assertRaises(MusicError) as caught:
+                                await asyncio.wait_for(first, 2)
+                            self.assertFalse(caught.exception.retry)
+                        queued = asyncio.create_task(self.source.search("排队时取消"))
+                        await asyncio.sleep(0)
+                        queued.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await queued
+                        second = asyncio.create_task(self.source.search("下一首"))
+                        try:
+                            done, _ = await asyncio.wait([second], timeout=.1)
+                        finally:
+                            release.set()
+                        self.assertEqual(await asyncio.wait_for(second, 2), [])
+                        self.assertFalse(done)
+                        self.assertEqual(calls, [LINK, "bilisearch5:下一首"])
+                    finally:
+                        release.set()
+
+    async def test_metadata_network_requests_share_the_extraction_deadline(self):
+        clock = FakeClock()
+        for operation, argument in ((self.source.resolve, LINK), (self.source.search, "晴天")):
+            timeouts = []
+
+            def extract(ydl, url, download=False):
+                clock.advance(music.INFO_TIMEOUT - 1)
+                ydl.urlopen(types.SimpleNamespace(extensions={}))
+                clock.advance(1)
+                ydl.urlopen(types.SimpleNamespace(extensions={}))
+                return {}
+
+            def urlopen(ydl, req):
+                timeouts.append(req.extensions.get("timeout"))
+
+            with (
+                mock.patch.object(music, "time", monotonic=clock),
+                mock.patch.object(FakeYDL, "extract_info", extract),
+                mock.patch.object(FakeYDL, "urlopen", urlopen, create=True),
+            ):
+                with self.assertRaises(MusicError) as caught:
+                    await operation(argument)
+                self.assertFalse(caught.exception.retry)
+                self.assertEqual(timeouts, [1])
+
     async def test_resolve_then_download(self):
         FakeYDL.infos[LINK] = {"id": BV, "title": "晴天", "uploader": "周杰伦", "duration": 269.5, "webpage_url": LINK + "?p=1"}
         track = await self.source.resolve(LINK)
@@ -1087,7 +1156,7 @@ class BilibiliFallbackRealYtdlp(unittest.TestCase):
     def test_replaces_the_extractor(self):
         import yt_dlp
 
-        ydl = music._youtube_dl(yt_dlp, music._options())
+        ydl = music._youtube_dl(yt_dlp, music._options(), music._InfoLimit())
         ie = ydl.get_info_extractor("BiliBili")
         self.assertIs(type(ie), music._bilibili_ie())
         self.assertEqual((ie.ie_key(), ie.IE_NAME), ("BiliBili", "BiliBili"))
@@ -1097,7 +1166,7 @@ class BilibiliFallbackRealYtdlp(unittest.TestCase):
     def test_only_asks_the_api_when_the_page_has_no_state(self):
         import yt_dlp
 
-        ie = music._youtube_dl(yt_dlp, music._options()).get_info_extractor("BiliBili")
+        ie = music._youtube_dl(yt_dlp, music._options(), music._InfoLimit()).get_info_extractor("BiliBili")
         fake = FakeBiliIE(DETAIL)
         ie._sign_wbi, ie._download_json = fake._sign_wbi, fake._download_json
         ie._wanted = ("BV", BV[2:])
