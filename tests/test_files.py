@@ -592,13 +592,13 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
         self.assertIn("启动不了", result.error)
 
     async def test_child_crash_is_a_problem_with_the_file(self):
-        started = files.CHILD_READY.encode()  # 启动好了、读文件的时候崩的
+        started = files.CHILD_READY  # 启动好了、读文件的时候崩的
         result = await self._read_with(lambda: _FakeProcess(-11, stdout=started, stderr=b"Segmentation fault"))
         self.assertFalse(result.transient)
         self.assertEqual(result.error, "文件太复杂或者损坏了，没读出来")
 
     async def test_file_content_cannot_fake_a_startup_failure(self):
-        started = files.CHILD_READY.encode()
+        started = files.CHILD_READY
         stderr = b"ModuleNotFoundError: PermissionError"  # 比如 PDF 里的字被 pypdf 打进了日志
         result = await self._read_with(lambda: _FakeProcess(-9, stdout=started, stderr=stderr))
         self.assertFalse(result.transient)
@@ -627,7 +627,7 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
             if user is not None:
                 return _FakeProcess(1, stderr=denied)
             self.assertTrue(probe, "触发失败的文件不能改用 root 去读")
-            return _FakeProcess(0, stdout=files.CHILD_READY.encode())
+            return _FakeProcess(0, stdout=files.CHILD_READY)
 
         with self.assertLogs("dsbot.files", "WARNING"):
             result, calls, dropping = await self._with_nobody(fake_exec)
@@ -647,7 +647,7 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
     async def test_unconfirmed_permission_problem_keeps_dropping(self):
         async def fake_exec(user, probe):
             if probe:  # 再试一次就好了：不是稳定的权限问题
-                return _FakeProcess(0, stdout=files.CHILD_READY.encode())
+                return _FakeProcess(0, stdout=files.CHILD_READY)
             return _FakeProcess(1, stderr=b"ModuleNotFoundError: No module named 'dsbot'")
 
         with self.assertLogs("dsbot.files", "ERROR"):
@@ -658,6 +658,22 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
     async def test_real_probe(self):
         self.assertEqual(await files._probe({}), "ok")
 
+    def test_child_handshake_uses_lf_with_windows_text_newlines(self):
+        import subprocess
+        import sys
+
+        script = (
+            "import sys\n"
+            "from dsbot.files import _child_main\n"
+            "sys.stdout.reconfigure(newline='\\r\\n')\n"
+            "_child_main()\n"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-c", script, json.dumps({"probe": True})],
+            cwd=files.PROJECT_ROOT, capture_output=True, timeout=30, check=True,
+        )
+        self.assertEqual(probe.stdout, b"dsbot-child-ready\n")
+
     async def _libs_for(self, name=None, content_type=None):
         """读这个文件时（不给文件名就是只看能不能启动）子进程先导入哪几个库。假装三个库都装了。"""
         from unittest import mock
@@ -666,7 +682,7 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
 
         async def fake_exec(*args, **kwargs):
             seen.append(json.loads(args[3]))
-            return _FakeProcess(0, stdout=files.CHILD_READY.encode() + b'{"kind": "x", "text": "y"}')
+            return _FakeProcess(0, stdout=files.CHILD_READY + b'{"kind": "x", "text": "y"}')
 
         with mock.patch.object(files, "_preload", list(files._PRELOAD)):
             with mock.patch.object(files.asyncio, "create_subprocess_exec", fake_exec):
@@ -695,7 +711,7 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
 
         async def fake_exec(*args, **kwargs):
             seen.append(json.loads(args[3])["libs"])
-            return _FakeProcess(0, stdout=files.CHILD_READY.encode() + b"{}")
+            return _FakeProcess(0, stdout=files.CHILD_READY + b"{}")
 
         with mock.patch.object(files, "_preload", ["charset_normalizer"]):  # 比如没装 pypdf、Pillow
             with mock.patch.object(files.asyncio, "create_subprocess_exec", fake_exec):

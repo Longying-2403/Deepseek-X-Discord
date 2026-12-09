@@ -1049,7 +1049,7 @@ def _child_user() -> dict[str, Any]:
     return dict(_NOBODY) if _drop_privileges else {}
 
 
-CHILD_READY = "dsbot-child-ready\n"  # 子进程把要用的库都导入好、开始读文件之前先打印这一行
+CHILD_READY = b"dsbot-child-ready\n"  # 管道协议固定用 LF，包括 Windows
 _PRELOAD = ("pypdf", "charset_normalizer", "PIL.Image")  # 子进程启动时就导入（装了的话），导入不了算启动失败
 # 读文件时只先导入这种文件用得到的那几个（classify 的类型 -> 库；没列的类型一个都不用）：文本不是 UTF-8 时要猜编码；
 # PDF 要 pypdf，扫描件还要 Pillow 缩页面图；Office 文件只用标准库。全都导入的话，读一个文本、Word 文件也要多等一百多毫秒
@@ -1122,7 +1122,7 @@ async def _probe(user: dict[str, Any]) -> str:
             pass
         await proc.wait()
         return "other"
-    if out.startswith(CHILD_READY.encode()):
+    if out.startswith(CHILD_READY):
         return "ok"
     return "permission" if _looks_like_permission_problem(err) else "other"
 
@@ -1168,15 +1168,14 @@ async def _run_child(raw: bytes, filename: str, content_type: str | None, max_ch
         await proc.wait()
         log.info("解析文件 %s 超时（%g 秒）", filename, timeout)
         return {"error": "文件太复杂，读了太久没读完"}
-    ready = CHILD_READY.encode()
-    if not out.startswith(ready):
+    if not out.startswith(CHILD_READY):
         # 还没开始读文件就退出了：是 bot 这边的问题（缺库、没权限、内存不够），不是文件的问题
         detail = err.decode("utf-8", "replace")[-500:]
         log.error("解析文件的子进程启动不了：%s", detail)
         if user:
             await _check_dropping("permission" if _looks_like_permission_problem(err) else "other", detail)
         return unavailable
-    out = out[len(ready) :]
+    out = out[len(CHILD_READY) :]
     if proc.returncode != 0 or not out:
         log.info("解析文件 %s 的子进程失败（返回码 %s）：%s", filename, proc.returncode, err.decode("utf-8", "replace")[-500:])
         return {"error": "文件太复杂或者损坏了，没读出来"}
@@ -1237,8 +1236,9 @@ def _child_main() -> None:
     args = json.loads(sys.argv[1])  # bot 自己生成的参数
     for name in args.get("libs") or []:
         importlib.import_module(name)  # 装了的库先导入：导入不了（比如没权限读）就在这里失败，不会打印下面这行
-    sys.stdout.write(CHILD_READY)  # 启动好了；文件内容到这之后才读
-    sys.stdout.flush()
+    output = sys.stdout.buffer
+    output.write(CHILD_READY)  # 启动好了；文件内容到这之后才读
+    output.flush()
     if args.get("probe"):
         return
     try:
@@ -1248,8 +1248,8 @@ def _child_main() -> None:
         result = {"error": "文件太复杂，读的时候内存不够"}
     except Exception as exc:
         result = {"error": f"解析失败（{type(exc).__name__}）"}
-    sys.stdout.write(json.dumps(result))  # 纯 ASCII 输出，不会因为奇怪的字符写不出去
-    sys.stdout.flush()
+    output.write(json.dumps(result).encode("ascii"))
+    output.flush()
 
 
 if __name__ == "__main__":
