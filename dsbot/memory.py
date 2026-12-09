@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS card_seen (
     name TEXT NOT NULL,           -- 他在那个服务器的名字（各服务器的昵称可能不一样：@ 人、按名字查卡时用）
     PRIMARY KEY (guild_id, user_id, seen_in)
 );
+CREATE INDEX IF NOT EXISTS idx_card_seen_server ON card_seen (guild_id, seen_in, user_id);
 CREATE TABLE IF NOT EXISTS card_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL           -- shared：1 = 所有服务器共用一张（卡都记在 0 下面），0 或者没有 = 每个服务器一张
@@ -418,19 +420,29 @@ class CardStore:
         key = " ".join(wanted.split()).lstrip("@＠").strip().casefold()
         if not key:
             return []
-        rows = [self._card(r) for r in self.db.execute("SELECT * FROM cards WHERE guild_id = ? ORDER BY user_id", (scope,))]
         here_names: dict[int, str] = {}
         aliases: dict[int, dict[str, str]] = {}  # 人 -> {名字（不分大小写）: 原样}
-        nearby: set[int] = set()  # 在 near 里的服务器出现过的人
-        for r in self.db.execute("SELECT user_id, seen_in, name FROM card_seen WHERE guild_id = ? ORDER BY seen_in", (scope,)):
+        if near is None:
+            seen = self.db.execute("SELECT user_id, seen_in, name FROM card_seen WHERE guild_id = ? ORDER BY seen_in", (scope,))
+        else:
+            seen = self._seen_near(scope, here, near)
+        for r in seen:
             if r["seen_in"] == here:
                 here_names[r["user_id"]] = r["name"]
-            elif near is not None and r["seen_in"] not in near:
-                continue  # 不相干的服务器：他在那边出现过、叫什么都不算
-            else:
-                nearby.add(r["user_id"])
             if r["name"]:
                 aliases.setdefault(r["user_id"], {}).setdefault(r["name"].casefold(), r["name"])
+
+        if near is None:
+            rows = [self._card(r) for r in self.db.execute("SELECT * FROM cards WHERE guild_id = ? ORDER BY user_id", (scope,))]
+        else:
+            # 在本服出现过的（包括私信），以及在同组服务器记着名字的。按用户 ID 的顺序读卡，同名时结果稳定。
+            rows = []
+            for users in self._id_batches(here_names.keys() | aliases.keys()):
+                marks = ",".join("?" * len(users))
+                found = self.db.execute(
+                    f"SELECT * FROM cards WHERE guild_id = ? AND user_id IN ({marks}) ORDER BY user_id", (scope, *users)
+                )
+                rows.extend(self._card(r) for r in found)
 
         def every(card: Card) -> dict[str, str]:
             names = {card.name.casefold(): card.name} if card.name else {}
@@ -446,7 +458,7 @@ class CardStore:
         wide = every if near is None else known
         named = [c for c in rows if here_names.get(c.user_id)]
         dm_only = [c for c in rows if c.user_id in here_names and not here_names[c.user_id]]
-        others = [c for c in rows if c.user_id not in here_names and (near is None or c.user_id in nearby)]
+        others = [c for c in rows if c.user_id not in here_names]
         tiers: list[tuple[list[Card], Any, str, bool]] = [
             (named, own, "", True),
             (named, wide, "（这是他在这里的名字；你查的是他在别的服务器用的名字）", True),
@@ -473,18 +485,28 @@ class CardStore:
                     ]
         return []
 
+    def _id_batches(self, ids: Collection[int]) -> Iterator[list[int]]:
+        ordered = sorted(ids)
+        size = self.db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 2  # 给 scope、here 留两个参数
+        for start in range(0, len(ordered), size):
+            yield ordered[start : start + size]
+
+    def _seen_near(self, scope: int, here: int, near: Collection[int], *, owners_only: bool = False) -> Iterator[sqlite3.Row]:
+        columns = "DISTINCT s.user_id" if owners_only else "s.user_id, s.seen_in, s.name"
+        # 按服务器顺序读取：同一人在几处留下的昵称大小写不同时，沿用最先出现的写法。
+        order = "" if owners_only else "ORDER BY s.seen_in"
+        for guilds in self._id_batches({here, *near}):
+            marks = ",".join("?" * len(guilds))
+            yield from self.db.execute(
+                f"SELECT {columns} FROM card_seen s JOIN cards c ON c.guild_id = s.guild_id AND c.user_id = s.user_id "
+                f"WHERE s.guild_id = ? AND s.seen_in IN ({marks}) AND (s.seen_in = ? OR s.name != '') {order}",
+                (scope, *guilds, here),
+            )
+
     def owners_near(self, scope: int, here: int, near: Collection[int]) -> set[int]:
         """所有服务器共用一张卡时，在这里查得到、现在有卡的人：在 here 出现过的（只在私信里出现过的也算），和在 near
         （组里别的服务器）的频道里出现过、记着名字的（在那边只在私信里出现过的查不到，也不算）。"""
-        guilds = sorted(set(near) - {here})
-        marks = ",".join("?" * len(guilds))
-        near_part = f" OR (s.seen_in IN ({marks}) AND s.name != '')" if guilds else ""
-        rows = self.db.execute(
-            "SELECT DISTINCT s.user_id FROM card_seen s JOIN cards c ON c.guild_id = s.guild_id AND c.user_id = s.user_id "
-            f"WHERE s.guild_id = ? AND (s.seen_in = ?{near_part})",
-            (scope, here, *guilds),
-        ).fetchall()
-        return {r["user_id"] for r in rows}
+        return {r["user_id"] for r in self._seen_near(scope, here, near, owners_only=True)}
 
     def named_here(self, scope: int, guild_id: int) -> list[tuple[int, str]]:
         """组里在 guild_id 出现过、记着他在那里的名字、有人设卡的人：[(用户 ID, 他在那里的名字)]（提示词里“有卡的人”）。

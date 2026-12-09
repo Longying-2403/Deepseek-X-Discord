@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -315,6 +316,47 @@ class Switching(unittest.TestCase):
         cards.put(SHARED, 25, "Rain", "小雨的卡", via="command")
         cards.note_seen(SHARED, 25, GUILD, "")  # 只在私信里出现过：不知道他在这里叫什么，只能按卡上的名字认
         self.assertEqual(find("Rain", set()), [(25, "Rain", False)])
+
+    def test_local_lookup_only_reads_visible_cards_and_names(self):
+        cards = CardStore(":memory:")
+        self.addCleanup(cards.close)
+        for user in range(11, 115):
+            cards.put(SHARED, user, "小红", "卡", via="command")
+            cards.note_seen(SHARED, user, GUILD if user == 11 else THIRD, "小红")
+        cards.note_seen(SHARED, 11, OTHER, "同组昵称")
+        cards.note_seen(SHARED, 11, THIRD, "别的昵称")
+        seen_users, seen_guilds = set(), set()
+        returned = []
+        row_factory = cards.db.row_factory
+
+        def record(cursor, values):
+            returned.append(values)
+            row = row_factory(cursor, values)
+            if "user_id" in row.keys():
+                seen_users.add(row["user_id"])
+            if "seen_in" in row.keys():
+                seen_guilds.add(row["seen_in"])
+            return row
+
+        cards.db.row_factory = record
+        hits = cards.find_here(SHARED, "小红", GUILD, near={OTHER})
+        self.assertEqual([card.user_id for card, _, _, _ in hits], [11])
+        self.assertEqual((seen_users, seen_guilds), ({11}, {GUILD, OTHER}))
+        returned.clear()
+        self.assertEqual(cards.owners_near(SHARED, GUILD, {OTHER}), {11})
+        self.assertEqual(returned, [(11,)])  # 数人时每人只从数据库取一个 ID
+
+    def test_large_group_keeps_lookup_order_and_limit(self):
+        cards = CardStore(":memory:")
+        self.addCleanup(cards.close)
+        for user in range(30, 10, -1):
+            cards.put(SHARED, user, "卡上的名字", "卡", via="command")
+            cards.note_seen(SHARED, user, 1000 - user, "同名")
+        cards.db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 8)
+        near = range(960, 1000)
+        hits = cards.find_here(SHARED, "同名", GUILD, near=near)
+        self.assertEqual([(card.user_id, shown) for card, shown, _, _ in hits], [(11, "同名"), (12, "同名"), (13, "同名")])
+        self.assertEqual(cards.owners_near(SHARED, GUILD, near), set(range(11, 31)))
 
     def test_mode_is_kept_in_the_file_and_a_failure_changes_nothing(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
