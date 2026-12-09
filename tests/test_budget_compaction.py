@@ -9,7 +9,12 @@ import json
 import unittest
 
 from helpers import CHANNEL, GUILD, make_engine, msg
+from test_chatsync import HALL, connect, replies, say, world
+from test_dm import OTHER
 from test_memory import ACTIONS, REPLY, chat, is_review, stores, user_text
+
+from dsbot.models import Completion, Usage
+from dsbot.pricing import Pricing
 
 FIRST = "第0句话"  # 压缩时压掉的那几轮里的一句
 
@@ -97,6 +102,75 @@ class OverDailyBudget(unittest.IsolatedAsyncioTestCase):
 
 
 class CompactedWordsWaitForBudget(unittest.IsolatedAsyncioTestCase):
+    async def test_summary_settlement_reaches_the_hard_stop(self):
+        cards, memory = stores()
+        normal = chat([ACTIONS(REPLY(1, "嗯"))], review=noting_the_first_words())
+
+        def responder(call):
+            if not call["json_mode"]:
+                return Completion("摘要", None, Usage(output=call["max_tokens"]))
+            return normal(call)
+
+        engine, llm, _, clock = make_engine(
+            responder, cards=cards, memory=memory, engine_cfg={"max_output_tokens": 60, "max_thinking_tokens": 60}
+        )
+        llm.prompt_tokens = 10
+        await long_chat(engine, clock)
+        # 只按输出计费。还剩 0.0015 美元，点名花 0.00003；摘要预估 0.001，结算 0.002。
+        engine.pricing = Pricing(cache_hit=0, cache_miss=0, output=1, offpeak_factor=1)
+        engine.ledger.add(GUILD, 2 - 0.0015 - engine.ledger.guild_spent(GUILD, clock()), clock())
+        await overflow(engine, llm)
+        self.assertEqual(len(summaries(llm)), 1)
+        self.assertIn(FIRST, user_text(summaries(llm)[0]))
+        self.assertGreater(engine.ledger.guild_spent(GUILD, clock()), 2)
+        self.assertEqual(engine.states[CHANNEL].conversation.summary, "摘要")
+        self.assertEqual(reviews(llm), [])
+
+        for seconds in (86400, engine.ec.review_idle_seconds + 1):
+            clock.advance(seconds)
+            await engine.tick()
+            await engine.drain()
+        self.assertEqual([m.text for m in memory.entries(GUILD)], ["阿明说了第0句话"])
+        self.assertEqual(sum(f"#1 阿明：@小D {FIRST}" in user_text(c) for c in reviews(llm)), 1)
+
+    async def test_shared_channel_spends_its_budget_while_summary_is_in_flight(self):
+        cards, memory = stores()
+        engine, llm, transport, clock = world(
+            replies(), cards=cards, memory=memory, engine_cfg={"review_min_rounds": 1000}
+        )
+        connect(engine)
+        await say(engine, clock, 1, "@小D 主服的约定")
+        await say(engine, clock, 2, "@小D 别服的约定", channel=HALL, author=21, name="小红")
+        for i in range(4):
+            await say(engine, clock, 3 + i, f"@小D 新的一轮{i}", channel=HALL, author=21, name="小红")
+
+        async def spend_during_summary(call):
+            if not call["json_mode"]:
+                engine.ledger.add(GUILD, 2.1, clock())
+
+        llm.hook = spend_during_summary
+        st = engine.states[HALL]
+        await engine._compact(st, engine._conversation(st), transport.channel_info(HALL), force=True)
+        await engine.drain()
+        self.assertEqual(len(summaries(llm)), 1)
+        for phrase in ("主服的约定", "别服的约定"):
+            self.assertIn(phrase, user_text(summaries(llm)[0]))
+        self.assertEqual([c["user_id"] for c in reviews(llm)], [f"guild-{OTHER}"])
+        self.assertIn("别服的约定", user_text(reviews(llm)[0]))
+        self.assertNotIn("主服的约定", user_text(reviews(llm)[0]))
+
+        clock.advance(engine.ec.review_idle_seconds + 1)
+        await engine.tick()
+        await engine.drain()
+        self.assertEqual(len(reviews(llm)), 1)
+        for seconds in (86400, engine.ec.review_idle_seconds + 1):
+            clock.advance(seconds)
+            await engine.tick()
+            await engine.drain()
+        self.assertEqual([c["user_id"] for c in reviews(llm)], [f"guild-{OTHER}", f"guild-{GUILD}"])
+        self.assertIn("主服的约定", user_text(reviews(llm)[1]))
+        self.assertNotIn("别服的约定", user_text(reviews(llm)[1]))
+
     async def test_already_over_when_the_review_starts(self):
         """挑的时候还没超，开始整理之前超过了 2 倍（别的频道刚花掉）：留着，第二天预算重新算了再整理。"""
         cards, memory = stores()

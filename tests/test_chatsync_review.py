@@ -155,7 +155,7 @@ class ReviewSharedRecord(unittest.IsolatedAsyncioTestCase):
         self.assertIn("主服的话", summary_in)
         dropped = [f"别的服第{i}句" for i in range(4) if f"别的服第{i}句" in summary_in]
         self.assertTrue(dropped)
-        # 别的服压掉的那几句照常整理（记进别的服）；主服那句不整理（马上压掉了，只好不整理）
+        # 别的服压掉的那几句照常整理（记进别的服）；主服那句等自己的预算恢复
         done = reviews(llm)
         self.assertEqual([uid for uid, _ in done], ["guild-2"])
         for w in dropped:

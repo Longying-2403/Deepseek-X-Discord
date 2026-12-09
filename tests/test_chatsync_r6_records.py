@@ -3,8 +3,8 @@
 - 组散了，压缩前挑出来、交给不在组里的一份接着整理的那批：散了以后才删的消息也认得出，不拿删掉的消息写人设卡。
 - 频道自己那份安静时整理正在问的那一段，问的时候压缩掉了一部分（原话只在那一段里了）：这时候频道连进组又断开（或者组散了），
   问到一半的那次作废，压掉的那几条交给新的那份整理，只记一次；那一段已经问完了的话，压掉的那几条不再交出去（不然记两次）。
-- 频道自己那份压缩前挑出来的那批：断开时交给新的那份的，只看每一段自己整理过没有，不看整理进度（又压缩了一次、那个服务器今天
-  的预算用完了，整理进度就记过了它，它却还没整理过）。
+- 频道自己那份压缩前挑出来的那批：断开时交给新的那份的，只看每一段自己整理过没有，不看整理进度（关掉整理时又压缩了一次，
+  整理进度就记过了它，它却还没整理过）。
 - 清空一个频道的记忆：每份记录（组还在的也算）排着队的、正在整理的那几批里它的那几段都不整理了，不靠组的摘要记着它（组里别的
   频道清空时摘要整个删了）；正在问的那一段问完也不照着改。别的频道的那几段照样整理完。
 - 连通、断开、清空等锁：拿到以后照现在的情况再算一遍要等哪几份记录（等的时候这几个频道连通、断开了，有组的记录里留下了它说的），
@@ -233,17 +233,12 @@ class OwnCompactionReviewWhenLeaving(unittest.IsolatedAsyncioTestCase):
         hold_reviews(llm, "我养了一只猫", gate)
         await compact(engine, HALL)  # 别的服 #大厅还没连通：压掉猫那一轮，挑出来一批（一段），正在问
         await spin()
-        review_hook = llm.hook
-
-        async def exhaust_during_summary(call):
-            if not call["json_mode"]:  # 第二次摘要已经发出，等它返回时预算才用完
-                engine.ledger.add(OTHER, 1000.0, clock())
-            await review_hook(call)
-
-        llm.hook = exhaust_during_summary
-        await compact(engine, HALL)  # 又压缩了一次：压掉的那部分整理不了，整理进度直接记过去
+        engine.settings.set("guild", OTHER, "cards", False)
+        engine.settings.set("guild", OTHER, "long_memory", False)
+        await compact(engine, HALL)  # 这次压掉的聊天不用整理，进度直接记过去
         self.assertGreater(engine.store.load_conversation(HALL, OTHER).reviewed_upto, 2)  # 对照：记过了猫那一段（记录 1、2）
-        clock.advance(86400)  # 次日恢复预算，交给新的那份后能再问
+        engine.settings.set("guild", OTHER, "cards", True)
+        engine.settings.set("guild", OTHER, "long_memory", True)
         connect(engine, HALL, CHANNEL)  # 正在问猫那一段的时候，别的服 #大厅连进组里又断开了
         self.assertEqual(disconnect(engine, HALL), ([HALL], [CHANNEL, LOBBY]))
         await spin()

@@ -4814,12 +4814,12 @@ class Engine:
         连通的几个频道共用的记录：按每段是哪个频道的分开，每段照那个频道的设置整理、记进那个服务器（或组）的那份；
         那个频道找不到了的那段不整理。
 
-        upto：只挑到这条记录（压缩旧记录之前：那部分马上要压成摘要，原话就看不到了）。预算跟压缩一样算到 2 倍。
+        upto：只挑到这条记录。要压成摘要的原话先排队，等实际整理时再按压缩的预算上限检查。
         after：这条之前的不挑（正在整理的那一段已经挑走了）。
         frozen：连通的频道连通时挑它自己原来那份（不会压掉）：预算用完了不记成整理过，以后再整理。
         已经整理过的那几条（review_done：连通组分开整理完的、断开时拿回来在组里整理过的）不再挑。"""
         now = self.clock()
-        compacting = upto is not None and not frozen  # 压缩前挑的：跟压缩一样，超过 2 倍才算预算用完了
+        compacting = upto is not None and not frozen
         start = max(conv.reviewed_upto, after)
         turns = [t for t in conv.turns if t.id > start and (upto is None or t.id <= upto)]
         if not turns:
@@ -4869,18 +4869,14 @@ class Engine:
             cards_ok = self._cards_on(view) and self.implicit_ok(channel, "cards")
             memory_ok = self._memory_on(view) and self.implicit_ok(channel, "long_memory")
             dm_ok = home.private and info.dm_user is not None and self._dm_memory_on(view)
-            live = self._live(home, view)
-            if live and (cards_ok or memory_ok or dm_ok) and self._over_budget(home, view, now)[1 if compacting else 0]:
+            can_review = self._live(home, view) and (cards_ok or memory_ok or dm_ok)
+            if can_review and not compacting and self._over_budget(home, view, now)[0]:
                 if shared:
-                    # 这个服务器今天的预算用完了：只是它那部分不整理（别的服务器的照常）。安静时整理的等明天再说；
-                    # 马上要压掉的只好不整理
-                    blocked = blocked or upto is None
+                    blocked = True  # 安静时整理：这个服务器等预算恢复，别的服务器照常
                     continue
-                if upto is not None and not frozen:
-                    self._set_reviewed(cs, conv, last_id)  # 这部分马上就压掉了，以后也整理不了（连通时挑出来的那份不会压掉）
                 cs.last_review_at = now  # 今天的预算用完了：隔一阵再看（预算是按天算的）
                 return None
-            part = self._review_chunks(run, info.bot_name) if live and (cards_ok or memory_ok or dm_ok) else []
+            part = self._review_chunks(run, info.bot_name) if can_review else []
             if origin is not None:
                 for chunk in part:
                     chunk.origin, chunk.cards_ok, chunk.memory_ok, chunk.dm_ok, chunk.info = origin, cards_ok, memory_ok, dm_ok, info
