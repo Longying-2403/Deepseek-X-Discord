@@ -1,7 +1,10 @@
 """2.6.0：私信记忆（每人一份，跟着人走；敏感的只在私信里用）和跨服务器跟着人走。"""
 
 import json
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 from helpers import CHANNEL, GUILD, msg
@@ -12,6 +15,7 @@ from dsbot.actions import parse_actions
 from dsbot.memory import MemoryStore, parse_memory_op, parse_review
 from dsbot.models import ChannelPlace
 from dsbot.render import own_text, review_text
+from dsbot.store import SCHEMA, Store as ChatStore
 
 HALL, SECRET_ROOM = 700, 701  # 另一个服务器的公开频道、私密频道
 
@@ -55,6 +59,40 @@ class Store(unittest.TestCase):
         self.assertEqual(m.dm_clear(11, now=9), 2)
         self.assertEqual((entries(m), m.dm_cleared_at(11)), ([], 9))
         self.assertEqual(entries(m, 12), [("别人的", False)])  # 别人的不受影响
+
+
+class AttachedMemoryIndex(unittest.TestCase):
+    def test_compact_and_clear_remove_only_deleted_turns(self):
+        store = ChatStore(":memory:")
+        self.addCleanup(store.close)
+        shared = store.load_conversation(-1, 0)
+        other = store.load_conversation(HALL, OTHER)
+        for conv, channel in ((shared, CHANNEL), (other, HALL), (shared, CHANNEL)):
+            store.append_round(conv, "原话", "回复", [], origin=channel if conv is shared else None)
+            store.note_dm_memory(conv.turns[-2].id, channel, 11, "阿明")
+
+        remaining = [(other.turns[0].id, HALL, 11, "阿明"), (shared.turns[2].id, CHANNEL, 11, "阿明")]
+        store.compact(shared, "摘要", 2)
+        self.assertEqual(store.dm_memory_turns(), remaining)
+        store.reset_conversation(shared.channel_id)
+        self.assertEqual(store.dm_memory_turns(), remaining[:1])
+
+    def test_upgrade_removes_only_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chat.sqlite3"
+            db = sqlite3.connect(path)
+            try:
+                db.executescript(SCHEMA)
+                db.execute("INSERT INTO turns (id, channel_id, role, content, created_at) VALUES (1, 10, 'user', '[]', 0)")
+                db.executemany("INSERT INTO dm_memory_attached VALUES (?, 10, 11, '阿明')", [(1,), (2,)])
+                db.commit()
+            finally:
+                db.close()
+            store = ChatStore(path)
+            try:
+                self.assertEqual(store.dm_memory_turns(), [(1, 10, 11, "阿明")])
+            finally:
+                store.close()
 
 
 class Parse(unittest.TestCase):

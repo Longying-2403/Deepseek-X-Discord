@@ -334,6 +334,13 @@ class Store:
                         "UPDATE conversations SET reviewed_upto = "
                         "(SELECT COALESCE(MAX(id), 0) FROM turns WHERE turns.channel_id = conversations.channel_id)"
                     )
+        # 旧库可能还留着已压缩或清空的记录的撤回索引。首次安装触发器时一起清理，以后随原记录删除。
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'drop_turn_dm_memory'").fetchone():
+            self.db.execute("DELETE FROM dm_memory_attached WHERE NOT EXISTS (SELECT 1 FROM turns WHERE id = turn_id)")
+            self.db.execute(
+                "CREATE TRIGGER IF NOT EXISTS drop_turn_dm_memory AFTER DELETE ON turns BEGIN "
+                "DELETE FROM dm_memory_attached WHERE turn_id = OLD.id; END"
+            )
         self.db.commit()
 
     def close(self) -> None:
@@ -1310,9 +1317,6 @@ class Store:
             marks = ",".join("?" for _ in leaving)
             self.db.execute(f"DELETE FROM chat_syncs WHERE channel_id IN ({marks})", leaving)
             if len(rest) <= 1:
-                self.db.execute(
-                    "DELETE FROM dm_memory_attached WHERE turn_id IN (SELECT id FROM turns WHERE channel_id = ?)", (sync_id,)
-                )
                 self.db.execute("DELETE FROM turns WHERE channel_id = ?", (sync_id,))
                 self.db.execute("DELETE FROM msgmap WHERE channel_id = ?", (sync_id,))
                 self.db.execute("DELETE FROM conversations WHERE channel_id = ?", (sync_id,))
@@ -1429,10 +1433,6 @@ class Store:
                     "SELECT 1 FROM chat_sync_summary WHERE sync_id = ? AND channel_id = ?", (sync_id, channel_id)
                 ).fetchone()
                 is not None
-            )
-            self.db.execute(
-                "DELETE FROM dm_memory_attached WHERE turn_id IN (SELECT id FROM turns WHERE channel_id = ? AND origin = ?)",
-                (sync_id, channel_id),
             )
             self.db.execute("DELETE FROM turns WHERE channel_id = ? AND origin = ?", (sync_id, channel_id))
             self.db.execute("DELETE FROM msgmap WHERE channel_id = ? AND origin = ?", (sync_id, channel_id))
