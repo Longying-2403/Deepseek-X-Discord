@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS usage (
     cost REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage (day, guild_id, channel_id);
+CREATE INDEX IF NOT EXISTS idx_usage_day_channel ON usage (day, channel_id);
 CREATE TABLE IF NOT EXISTS persona_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
