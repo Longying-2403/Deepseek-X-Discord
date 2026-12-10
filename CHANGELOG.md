@@ -2,6 +2,16 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.4] - 2026-12-10
+
+### 中文
+
+- 私信顺着上一句聊时，文字和图片默认以普通消息发送。回头答较早的问题、打字途中你又发来新消息，或你明确请它引用时，它可以挂上对应的原话。分几段回答时，引用只出现在第一段。
+
+### English
+
+- In DMs, the bot now sends ordinary messages when responding to what you just said. It can quote a specific message when answering an earlier question, when another message arrives while it is typing, or when you ask it to quote you. Text and media follow the same rule. In a multi-part reply, only the first part carries the reference.
+
 ## [3.0.3] - 2026-12-09
 
 ### 中文
