@@ -2995,7 +2995,7 @@ class Engine:
             text = completion.content.strip()
             # 不像 JSON 的才当成直接说的话发出去；用 ``` 框起来的是写坏了的 JSON，别把它发到频道里
             if kind == "mention" and text and not text.startswith(("{", "[", "```")):
-                actions = [Action("reply", targets[-1] if targets else None, [text[:1800]])]
+                actions = [Action("reply", targets[-1] if targets and not st.private else None, [text[:1800]])]
             return actions, dump_actions(actions)
         tools = [a for a in actions if a.kind in TOOL_KINDS]
         if not tools:
@@ -6451,6 +6451,18 @@ class Engine:
             """假装打字的时候私信换了服务器：按原来那个服务器的人设、记忆写的话不发了。"""
             return st.private and st.guild_id != guild
 
+        def reference(action: Action, to: int | None, mid: int | None) -> tuple[int | None, bool]:
+            """发出时再决定是否挂引用，打字期间对方可能又发来了消息。"""
+            if mid is None:
+                return None, False
+            if st.private and not action.quote and (action.to is None or (targets and to == targets[-1])):
+                if not any(not m.is_bot for m in st.pending):
+                    return None, False
+            ping = kind == "mention" and to in targets and mid not in pinged
+            if ping:
+                pinged.add(mid)
+            return mid, ping
+
         for action in actions:
             if action.kind == "react":
                 # 连通的别的频道的消息：不跑到那边加表情
@@ -6466,13 +6478,10 @@ class Engine:
                     continue  # 叫它的消息都被删了：不回
                 to = live[-1]
             # 回连通的别的频道的消息：在这里直接说（挂不成回复：Discord 只能回同一个频道的消息）
-            reply_mid = st.msg_by_sid.get(to) if to is not None and self._here(st, to) else None
-            if reply_mid is not None and reply_mid in st.deleted:
+            target_mid = st.msg_by_sid.get(to) if to is not None and self._here(st, to) else None
+            if target_mid is not None and target_mid in st.deleted:
                 log.info("频道 %s：#%s 在它回话之前被删了，不回它", st.channel_id, to)
                 continue
-            ping = kind == "mention" and to in targets and reply_mid not in pinged
-            if ping and reply_mid is not None:
-                pinged.add(reply_mid)
             if action.kind in SEND_KINDS:
                 if sent_count >= MAX_MESSAGES_PER_ROUND or (action.kind != "pick" and not action.name):
                     continue
@@ -6483,6 +6492,7 @@ class Engine:
                     await self.sleep(delay)
                 if moved():
                     break
+                reply_mid, ping = reference(action, to, target_mid)
                 sent = await self._send_media(st, action, reply_mid, ping)
                 if sent is not None:
                     spoke = True
@@ -6508,13 +6518,13 @@ class Engine:
                     return spoke, reacted, failed
                 people, channels = await self._directory(st, text, kind, directory)
                 for j, chunk in enumerate(split_for_discord(text)):
-                    first = i == 0 and j == 0
+                    reply_mid, ping = reference(action, to, target_mid) if i == 0 and j == 0 else (None, False)
                     pings = []
                     if people or channels:
                         chunk, pings = self._link_mentions(st, chunk, people, channels, kind, directory)
                     try:
                         sent = await self.transport.send(
-                            st.channel_id, chunk, reply_to=reply_mid if first else None, ping=ping and first, mentions=pings
+                            st.channel_id, chunk, reply_to=reply_mid, ping=ping, mentions=pings
                         )
                     except Exception:
                         log.exception("频道 %s：发消息出错", st.channel_id)

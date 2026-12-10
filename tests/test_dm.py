@@ -50,6 +50,66 @@ def chats(llm):
 
 
 class Basics(unittest.IsolatedAsyncioTestCase):
+    async def test_answer_to_the_latest_dm_is_a_plain_message(self):
+        text = "好，忙完早点睡。"
+        missing_target = ACTIONS({"type": "reply", "messages": [text]})
+        for response in (text, missing_target, ACTIONS(REPLY(None, text)), ACTIONS(REPLY(1, text))):
+            with self.subTest(response=response):
+                engine, _, transport, _ = dm_engine(lambda call: response)
+                self.addCleanup(engine.store.close)
+                await engine.handle_message(dm(501, "忙完这个就睡"))
+                await engine.drain()
+                self.assertEqual(transport.sent, [(DM, text, None, False)])
+
+    async def test_explicit_reply_to_an_earlier_dm_keeps_the_reference(self):
+        engine, _, transport, _ = dm_engine(lambda call: ACTIONS(REPLY(1, "这张是昨天拍的。")))
+        self.addCleanup(engine.store.close)
+        await engine.handle_message(dm(501, "第一张是什么时候拍的？"))
+        await engine.handle_message(dm(502, "第二张我认出来了"))
+        await engine.drain()
+        self.assertEqual([(text, ref) for _, text, ref, _ in transport.sent], [("这张是昨天拍的。", 501)])
+
+    async def test_latest_dm_can_be_quoted_on_request(self):
+        action = {**REPLY(1, "好，引用在这里。", "我记住了。"), "quote": True}
+        engine, _, transport, _ = dm_engine(lambda call: ACTIONS(action))
+        self.addCleanup(engine.store.close)
+        await engine.handle_message(dm(501, "请引用回复我这条，方便对照"))
+        await engine.drain()
+        self.assertEqual([ref for _, _, ref, _ in transport.sent], [501, None])
+
+    async def test_dm_target_becomes_an_earlier_message_while_typing(self):
+        for to in (1, None):
+            with self.subTest(to=to):
+                engine, llm, transport, _ = dm_engine(chat([ACTIONS(REPLY(to, "九点到。")), ACTIONS(REPLY(None, "带伞。"))]))
+                self.addCleanup(engine.store.close)
+                sleep = engine.sleep
+
+                async def send_while_typing(seconds):
+                    await sleep(seconds)
+                    if llm.calls:
+                        engine.sleep = sleep
+                        await engine.handle_message(dm(502, "还要带什么？"))
+
+                engine.sleep = send_while_typing
+                await engine.handle_message(dm(501, "几点到？"))
+                await engine.drain()
+                self.assertEqual([(text, ref) for _, text, ref, _ in transport.sent], [("九点到。", 501), ("带伞。", None)])
+
+    async def test_dm_memes_use_the_same_reference_rules(self):
+        memes = mock.Mock()
+        memes.names.return_value = ["比心"]
+        memes.find.return_value = NS(name="比心")
+        memes.load.return_value = (b"image", "heart.png")
+        meme = {"type": "meme", "name": "比心"}
+        engine, _, transport, _ = dm_engine(chat([ACTIONS({**meme, "to": 1}), ACTIONS(meme)]), memes=memes)
+        self.addCleanup(engine.store.close)
+        await engine.handle_message(dm(501, "我通过了！"))
+        await engine.handle_message(dm(502, "还收到了录取通知"))
+        await engine.drain()
+        await engine.handle_message(dm(503, "谢谢！"))
+        await engine.drain()
+        self.assertEqual([f[3] for f in transport.files_sent], [501, None])
+
     async def test_every_message_is_for_it_and_prompt_says_dm(self):
         engine, llm, transport, clock = dm_engine()
         await engine.handle_message(dm(1, "在吗"))

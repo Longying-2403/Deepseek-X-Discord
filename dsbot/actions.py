@@ -184,6 +184,7 @@ def parse_actions(content: str) -> tuple[list[Action], bool]:
             continue
         kind = str(item.get("type", "")).strip().lower()
         to = _coerce_id(item.get("to"))
+        quote = to is not None and item.get("quote") is True
         if kind in ("reply", "message", "say", "send", "text"):
             raw = item.get("messages")
             if raw is None:
@@ -194,7 +195,7 @@ def parse_actions(content: str) -> tuple[list[Action], bool]:
                 continue
             msgs = [m.strip()[:MAX_MESSAGE_CHARS] for m in raw if isinstance(m, str) and m.strip()]
             if msgs:
-                actions.append(Action("reply", to, msgs[:MAX_MESSAGES_PER_REPLY]))
+                actions.append(Action("reply", to, msgs[:MAX_MESSAGES_PER_REPLY], quote=quote))
         elif kind in ("react", "reaction", "emoji"):
             emoji = item.get("emoji")
             if isinstance(emoji, str) and 0 < len(emoji.strip()) <= 64 and to not in reacted:
@@ -203,11 +204,11 @@ def parse_actions(content: str) -> tuple[list[Action], bool]:
         elif kind in ("sticker", "send_sticker"):
             name = _text_field(item, "name", "sticker", "text")
             if name and not any(a.kind == "sticker" for a in actions):  # 一轮最多一张贴图
-                actions.append(Action("sticker", to, name=name))
+                actions.append(Action("sticker", to, name=name, quote=quote))
         elif kind in ("meme", "send_meme", "表情包"):
             name = _text_field(item, "name", "meme", "text")
             if name and not any(a.kind == "meme" for a in actions):  # 一轮最多一张表情包
-                actions.append(Action("meme", to, name=name))
+                actions.append(Action("meme", to, name=name, quote=quote))
         elif kind in ("image", "find_image", "image_search", "search_image", "picture") and _text_field(item, "query", "q", "keywords", "text"):
             query = _text_field(item, "query", "q", "keywords", "text")
             if not any(a.kind == "image" for a in actions):  # 一轮只找一次图
@@ -216,7 +217,7 @@ def parse_actions(content: str) -> tuple[list[Action], bool]:
             # {"type": "image", "image": 2} 这种写混了的也当成发图
             index = _coerce_index(item.get("image", item.get("pick", item.get("index", item.get("n")))))
             if index is not None and not any(a.kind == "pick" for a in actions):
-                actions.append(Action("pick", to, image=index))
+                actions.append(Action("pick", to, image=index, quote=quote))
         elif kind in ("persona", "set_persona", "change_persona"):
             raw = item.get("text", item.get("persona", item.get("content")))
             text = raw.strip()[:MAX_PERSONA_PARSE_CHARS] if isinstance(raw, str) else None  # None：没写新的人设

@@ -155,6 +155,7 @@ class Action:
     who: list[str] = field(default_factory=list)  # remind：要提醒的人的名字（不写 = 说这话的人自己）
     dm: bool = False  # remind：到点了发私信（只给一个人）
     say: str | None = None  # remind：到点时说的那句话
+    quote: bool = False  # 私信发消息时，明确要求把 to 指向的原话挂在上方
 
     def to_json(self) -> dict[str, Any]:
         if self.kind == "card":
@@ -208,18 +209,6 @@ class Action:
             if self.op == "remove" and self.index is not None:
                 return {**d, "index": self.index}
             return d
-        if self.kind in ("sticker", "meme"):
-            d: dict[str, Any] = {"type": self.kind}
-            if self.to is not None:
-                d["to"] = self.to
-            d["name"] = self.name
-            return d
-        if self.kind == "pick":
-            d = {"type": "pick"}
-            if self.to is not None:
-                d["to"] = self.to
-            d["image"] = self.image
-            return d
         if self.kind == "image":
             return {"type": "image", "query": self.query}
         if self.kind == "persona":
@@ -248,10 +237,18 @@ class Action:
                 d["to"] = self.to
             d["emoji"] = self.emoji
             return d
-        d = {"type": "reply"}
+        d = {"type": self.kind}
         if self.to is not None:
             d["to"] = self.to
-        d["messages"] = list(self.messages)
+            if self.quote:
+                d["quote"] = True
+        if self.kind in ("sticker", "meme"):
+            d["name"] = self.name
+        elif self.kind == "pick":
+            d["image"] = self.image
+        else:
+            d["type"] = "reply"
+            d["messages"] = list(self.messages)
         return d
 
 
