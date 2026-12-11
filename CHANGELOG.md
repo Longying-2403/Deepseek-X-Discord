@@ -2,6 +2,71 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.1.0] - 2026-12-11
+
+> 英文版这次没有更新，还是 2.0.0。
+> The English edition wasn't updated this time and stays at 2.0.0.
+
+### 中文
+
+**新增**
+
+- **主动读链接**：没人叫它、但它想接话，而大家正在聊的就是某个链接里的内容、只看 Discord 的预览说不准时，它可以自己先打开那个链接再说（以前只有被叫到时才会打开）。
+  - 主人的参数「主动读链接」，**默认开**；`/dsowner 设置 参数:主动读链接 值:关` 关掉（可以指定服务器）。要开着「读链接」。
+  - 它觉得需要才开，不会见到链接就开；一轮只开一个链接；看完觉得没什么可说的，照样可以不说话。文件还是要有人叫它才看。
+  - 和被叫到时共用每个服务器每天打开链接的次数（`daily_link_limit`，默认 100 个），没有另外的上限。
+- `/dsadmin 状态` 的“读链接”那一行多写主动读链接开没开。
+
+**须知**
+
+- **升级后默认就是开着的**：开了主动发言的频道里（还有冒泡以后跟着聊的那一阵），它会比以前多打开链接。推文走 FxTwitter，不花钱；别的网页由 DeepSeek 读，读到了按次算钱（一次 0.075 美分），算进服务器的每日预算。超了每日预算它本来就不主动说话，也就不会自己去打开。不想要就关掉「主动读链接」。
+- 私信（每句都算叫它，叫它那条消息里的链接本来就会打开）和冒泡那一句不受影响。
+
+**升级须知**
+
+- `dsbot` 文件夹和 `config.toml` 变了：换掉 `dsbot`，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.1.0 启动中`。`config.toml` 不换也行（新的一项用默认值：开）。
+- 数据库不用改。system prompt 里“链接”的规则多了一句、动作的说明改了一句，升级后第一轮对话的缓存会重新建立。
+- 从 3.0.2 或更早的版本升级，也看一下 3.0.3 的升级说明：数据库会自动升级；用桌面操作的，电脑上要换 `desktop_agent/agent.py`。
+- 英文版这次没有更新，还是 v2.0.0。
+
+**开发**
+
+- `config.py`：主人参数 `proactive_links`（主动读链接），默认开。
+- `engine.py`：`_auto_links_on` / `_auto_links_ready`（开着读链接和主动读链接、不在私信里、不是冒泡那一轮、今天打开链接的次数还没用完）；没人叫它的那一轮把 `read` 放进 `extra_tools`，只取一个 `read`；`_plan_reads(links_only=True)` 只打开一个链接、不看文件，没打开的会告诉它。
+- `prompts.py`：`build_system_prompt(auto_links=…)`，「这里能用的」里读链接那一行加“（没人叫你时也能打开）”；“链接”一节多了一句，动作说明里 `read` 的那句改了。
+- `commands.py`：`/dsadmin 状态` 的读链接那一行；`whatsnew.py`：3.1.0 的更新公告草稿。
+- 测试共 1683 个（新增 `tests/test_auto_links.py`）。
+
+### English
+
+**Added**
+
+- **Proactive link reading**: when nobody called the bot but it wants to join in, and the chat is about what's behind a link that Discord's preview doesn't settle, it may open that link itself before speaking (it only opened links when called before).
+  - Owner setting 「主动读链接」, **on by default**; turn it off with `/dsowner 设置 参数:主动读链接 值:关` (optionally per server). Requires 「读链接」 to be on.
+  - It opens a link only when it needs to, not every link it sees; one link per round; after reading it may still decide to say nothing. Files still need a call.
+  - Shares the per-server daily count of opened links with called rounds (`daily_link_limit`, 100 by default); there is no separate cap.
+- The "读链接" line of `/dsadmin 状态` also shows whether proactive link reading is on.
+
+**Notes**
+
+- **It is on after upgrading**: in channels with proactive speaking enabled (and while it follows a conversation after bubbling) the bot will open more links than before. Posts on X go through FxTwitter for free; other pages are read by DeepSeek and charged per page read (0.075 cents), counting toward the server's daily budget. Over the daily budget it doesn't speak on its own, so it doesn't open links on its own either. Turn 「主动读链接」 off if you don't want it.
+- DMs (every message counts as a call, so the links in it were already opened) and the bubble message itself are unaffected.
+
+**Upgrading**
+
+- The `dsbot` folder and `config.toml` changed: replace `dsbot`, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.1.0 启动中`. Keeping your old `config.toml` is fine (the new setting uses its default: on).
+- No database change. The system prompt's link rules gained a sentence and one sentence of the action rules changed, so the prompt cache is rebuilt on the first round after upgrading.
+- When upgrading from 3.0.2 or older, also read the 3.0.3 upgrade notes: the database upgrades automatically, and desktop control users replace `desktop_agent/agent.py` on their PC.
+- The English edition wasn't updated this time and stays at v2.0.0.
+
+**Development**
+
+- `config.py`: owner setting `proactive_links` (主动读链接), on by default.
+- `engine.py`: `_auto_links_on` / `_auto_links_ready` (link reading and proactive link reading on, not a DM, not the bubble round, today's link count not used up); uncalled rounds get `read` in `extra_tools` and only one `read` is taken; `_plan_reads(links_only=True)` opens just one link, skips files and tells the model what it didn't open.
+- `prompts.py`: `build_system_prompt(auto_links=…)`; the link line of the tools block adds "（没人叫你时也能打开）"; one sentence added to the link rules, and the `read` sentence of the action rules changed.
+- `commands.py`: the link line of `/dsadmin 状态`; `whatsnew.py`: the 3.1.0 announcement draft.
+- There are now 1683 tests (new `tests/test_auto_links.py`).
+
 ## [3.0.4] - 2026-12-10
 
 ### 中文
