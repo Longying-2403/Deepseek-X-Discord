@@ -201,6 +201,7 @@ SYSTEM_RULES = """\
 
 ## 链接
 - 群友发的链接，平时你只看得到 Discord 的预览。被叫到时，叫你的那条消息里的链接会直接打开给你看；前面别的消息里的链接，需要时用 read 打开，和看文件一样。
+- 「这里能用的」里写着“没人叫你时也能打开”的：没人叫你、但你想接话，而大家正在聊的就是某个链接里的内容、只看预览说不准时，可以用 read 先打开那一个链接再说（一次一个）。不打算接话就不开，别见到链接就开。文件还是要有人叫你才看。
 - 打不开的（要登录才能看的网站，比如 Threads、IG、Facebook，或者网站不让看），就照实说你只看到了预览，别照着标题瞎猜内容。
 - 视频你看不了，只看得到标题、简介和封面。
 
@@ -307,7 +308,7 @@ SYSTEM_RULES = """\
    - 只能设一次性的：要每天、每周重复的，照实说现在只能设一次。「这里能用的」里说没开提醒时别用，直说这里没开。
 
 card、memory、remind 可以和 reply 放在一起，记完顺便回一句。
-read、search、recall、persona、who、music 只在被叫到时用（「这里能用的」里写了没人叫你时也能搜的，search 没人叫你也能用，一次只搜一个），read、search、recall、who、music 可以一起用；image 被叫到或者没人叫你时都能用，也可以和 read、search 一起用。用这些动作的时候这一次只输出它们，结果给你之后再回复。
+read、search、recall、persona、who、music 只在被叫到时用（「这里能用的」里写了没人叫你时也能搜的，search 没人叫你也能用，一次只搜一个；写了没人叫你时也能打开链接的，read 没人叫你也能用，一次只开一个链接），read、search、recall、who、music 可以一起用；image 被叫到或者没人叫你时都能用，也可以和 read、search 一起用。用这些动作的时候这一次只输出它们，结果给你之后再回复。
 不说话就输出 {"actions": []}。
 
 ## 例子
@@ -671,6 +672,7 @@ def build_system_prompt(
     more_memes: int = 0,
     images: bool = False,
     links: str = "off",
+    auto_links: bool = False,
     cards: Sequence[str] | None = None,
     more_cards: int = 0,
     cards_elsewhere: int = 0,
@@ -735,7 +737,7 @@ def build_system_prompt(
         stickers=_listing("、".join(stickers), more_stickers),
         memes=_listing("、".join(memes), more_memes),
         images="能用" if images else "这里不能用",
-        links=LINKS_MODES.get(links, LINKS_MODES["off"]),
+        links=LINKS_MODES.get(links, LINKS_MODES["off"]) + ("（没人叫你时也能打开）" if auto_links and links in ("all", "x") else ""),
         cards=_cards_line(cards, more_cards, card_max, cards_elsewhere, shared=shared),
         memory="这里没开"
         if memories is None

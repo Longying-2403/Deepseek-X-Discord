@@ -764,6 +764,7 @@ def status_text(bot: "DSBot", interaction: discord.Interaction) -> str:
     link_line = LINK_MODES.get(st["links_mode"], LINK_MODES["off"])
     if st["links_mode"] != "off":
         link_line += f" · 今天本服务器打开了 {st['links_opened']} 个"
+        link_line += " · 主动读链接：开（没人叫它时也会打开）" if st.get("auto_links") else " · 主动读链接：关"
     lines.append(link_line)
     if st["memes_on"]:
         own, shared = st["meme_counts"]

@@ -2789,6 +2789,8 @@ class Engine:
         extra = ("image",) if kind == "proactive" and self._image_ready(st, view, now) else ()
         if kind == "proactive" and self._auto_search_ready(st, view, now):
             extra += ("search",)  # 主动搜索：没人叫它、它想接话时，不懂的可以先搜一下
+        if kind == "proactive" and self._auto_links_ready(st, view, now):
+            extra += ("read",)  # 主动读链接：大家聊的是某个链接里的内容时，可以先打开那一个再说（文件不行）
         seen = self._seen_cards(conv, user_content)  # 这次请求里它看得到的人设卡（从记录里认：重启之后也算）
         actions, stored = self._interpret(
             st, completion, kind, targets, allow_tools=kind == "mention", extra_tools=extra, cards_here=bool(card_lines or seen)
@@ -2848,7 +2850,11 @@ class Engine:
             # 只有第一步没改人设时，第二步还能改一次人设，比如看完角色卡再照着改）
             self.store.set_outcome(row, "+".join(sorted({a.kind for a in tools})))
             if kind != "mention":
-                st.last_decision = "想接话，先去搜一下" if any(a.kind == "search" for a in tools) else "想发图，先去找"
+                st.last_decision = (
+                    "想接话，先去搜一下" if any(a.kind == "search" for a in tools)
+                    else "想接话，先打开链接看看" if any(a.kind == "read" for a in tools)
+                    else "想发图，先去找"
+                )
             else:
                 st.last_decision = "被点名，先去点歌" if all(a.kind == "music" for a in tools) else "被点名，先去查资料"
             allow_persona = any(m.from_owner for m in triggers) and any(a.kind == "read" for a in tools)
@@ -3005,7 +3011,7 @@ class Engine:
         if tools:
             # 要查资料时这一次只算这些动作；历史里也只记它们，和实际做的事一致
             picked = (
-                [a for a in tools if a.kind == "read"][:MAX_READ_TARGETS]
+                [a for a in tools if a.kind == "read"][: MAX_READ_TARGETS if kind == "mention" else 1]
                 + [a for a in tools if a.kind == "search"][: max(1, self.ec.max_searches_per_round) if kind == "mention" else 1]
                 + [a for a in tools if a.kind == "recall"][:MAX_RECALLS]
                 + [a for a in tools if a.kind == "who"][:MAX_WHO]
@@ -3040,7 +3046,7 @@ class Engine:
     ) -> tuple[Completion, float, int, list[Action], list[str]] | None:
         now = self.clock()
         reads = [a for a in tools if a.kind == "read"]
-        plan, link_plan, file_notes, wanted = self._plan_reads(st, view, reads)
+        plan, link_plan, file_notes, wanted = self._plan_reads(st, view, reads, links_only=kind != "mention")
         sections: list[str] = []
         gallery: Gallery | None = None
         who_marks: list[tuple[int, float]] = []  # 查到的人设卡：写进记录后记成“已经给它看过了”
@@ -3204,10 +3210,22 @@ class Engine:
         self._mark_cards(st, conv, who_marks)
         return completion, cost, row, actions, seen
 
+    def _auto_links_on(self, st: ChannelState, view: View) -> bool:
+        """这里开着主动读链接（没人叫它时也能打开链接）。私信里每句都算叫它，用不上。"""
+        return bool(view.proactive_links) and self._links_mode(view) != "off" and not st.private
+
+    def _auto_links_ready(self, st: ChannelState, view: View, now: float) -> bool:
+        """这一轮（没人叫它）现在就能打开链接：开着、不是冒泡、今天打开链接的次数还没用完（和被叫到时共用）。"""
+        if not self._auto_links_on(st, view) or st.bubbling:
+            return False
+        used = self.store.count_usage(self.ledger.day(now), guild_id=st.guild_id, kind="link")
+        return used < max(0, int(self.ec.daily_link_limit))
+
     def _plan_reads(
-        self, st: ChannelState, view: View, reads: list[Action]
+        self, st: ChannelState, view: View, reads: list[Action], *, links_only: bool = False
     ) -> tuple[list[_Planned], list[_LinkPlan], list[str], set[str]]:
-        """read 动作要看的文件和链接。返回 (要读的文件, 要打开的链接, 给模型的说明, 要看的是文件还是链接)。"""
+        """read 动作要看的文件和链接。返回 (要读的文件, 要打开的链接, 给模型的说明, 要看的是文件还是链接)。
+        links_only：没人叫它的那一轮（主动读链接），只打开一个链接，文件不看。"""
         plan: list[_Planned] = []
         link_plan: list[_LinkPlan] = []
         notes: list[str] = []
@@ -3220,6 +3238,11 @@ class Engine:
             lentry = st.recent_links.get(mid) if mid is not None else None
             has_files = fentry is not None and bool(fentry.message.files)
             has_links = lentry is not None and bool(lentry.message.links)
+            if links_only and has_files:
+                notes.append(f"（#{action.to} 的文件要有人叫你才能看，这次没看）")
+                has_files = False
+                if not has_links:
+                    continue
             if not has_files and not has_links:
                 notes.append(f"（#{action.to} 里没有能读的文件或链接，或者太久已经拿不到了）")
                 continue
@@ -3254,6 +3277,8 @@ class Engine:
                     notes.append(f"（#{action.to} 的链接「{name}」前面已经给你看过了，往上翻就有）")
                 elif not self.link_reader.readable(link.url):
                     notes.append(f"（#{action.to} 的链接「{name}」打不开：这里只能打开 X 的推文，别的网站只看得到 Discord 的预览）")
+                elif links_only and link_plan:
+                    notes.append(f"（没人叫你时一次只打开一个链接，#{action.to} 的「{name}」没打开）")
                 else:
                     link_plan.append(_LinkPlan(mid, lentry, link))
         return plan, link_plan, notes, wanted
@@ -5653,6 +5678,7 @@ class Engine:
             more_memes=len(meme_names) - len(memes),
             images=self._can_find_images(view),
             links=self._links_mode(view),
+            auto_links=self._auto_links_on(st, view),
             cards=card_names,
             more_cards=more_cards,
             cards_elsewhere=elsewhere,
@@ -7546,6 +7572,7 @@ class Engine:
             "memes_on": self._memes_on(view),
             "meme_counts": self.memes.counts(guild_id) if self.memes is not None else (0, 0),
             "links_mode": self._links_mode(view),
+            "auto_links": bool(view.proactive_links) and self._links_mode(view) != "off",
             "media_blocked_for": max(0.0, st.media_blocked_until - now) if st else 0.0,
             "cards_on": self._cards_on(view),
             "memory_on": self._memory_on(view),

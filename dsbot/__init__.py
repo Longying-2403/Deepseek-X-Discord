@@ -1,3 +1,3 @@
 """DeepSeek 群友：一个会在 Discord 群聊里自然互动的 bot。"""
 
-__version__ = "3.0.4"
+__version__ = "3.1.0"

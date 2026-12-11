@@ -23,7 +23,7 @@
 - **省钱**：对话历史只追加（只有消息被删、最近的消息被编辑时才改那一处），尽量吃满 DeepSeek 的前缀缓存；没额度时连判断都不做；每日预算超了自动降级。
 - **能看图**：上传的图片、GIF 选单发的 GIF、贴的图片链接、链接预览的图、Discord 贴图都会一起发给模型（动图只看第一帧，可关）。
 - **能读文件**：文本和代码、PDF（扫描件会看前几页的图）、Word、Excel、PPT。叫它时附上的文件直接读；“帮我看看上面那个文件”这种，它会自己去打开。
-- **能打开链接**：平时看 Discord 生成的链接预览；被叫到时真的打开：X（推特）的推文走 FxTwitter（不用账号），别的网页交给 DeepSeek 读（读不了再交给 Tavily）。要登录才能看的网站只看预览。
+- **能打开链接**：平时看 Discord 生成的链接预览；被叫到时真的打开：X（推特）的推文走 FxTwitter（不用账号），别的网页交给 DeepSeek 读（读不了再交给 Tavily）。要登录才能看的网站只看预览。没人叫它、它自己想接话的时候，大家聊的是某个链接里的内容，它也会先打开那一个链接看看再说（主动读链接，默认开，见“九”）。
 - **会发表情包和图**：有表情包库（通用的放在 NAS 上，各服务器也能自己上传），也会上网找图——找到的图它先看一遍，合适才发。
 - **能上网搜**：被叫到时，问到新闻、价格、比分、天气这类它不知道的最新信息，会先用 DeepSeek 的搜索查一下再回答（不到 1 秒）。每个服务器每天有次数上限。没人叫它、它自己想接话的时候，碰到不懂的也会先搜一下再说（主动搜索，默认开，见“八”）。
 - **跨频道记忆**（管理员开启）：在 A 频道跟它聊过的事，换到 B 频道它也接得上；也能翻开了共享的别的频道的记录。私密频道默认不外传。
@@ -59,7 +59,7 @@ A Discord bot powered by DeepSeek V4.1 Flash (`deepseek-flash`) that hangs out i
 - **Saves money**: the conversation history is append-only (only the spot where a message was deleted, or a recent one edited, gets changed), to get the most out of DeepSeek's prefix cache; with no quota left it doesn't even run a check; over the daily budget it scales back automatically.
 - **Sees images**: uploaded images, GIFs from the GIF picker, pasted image links, link-preview images and Discord stickers are sent to the model too (only the first frame of animated images; can be turned off).
 - **Reads files**: text and code, PDF (for scans it looks at images of the first few pages), Word, Excel, PowerPoint. Files attached to the message that calls it are read directly; for requests like "can you look at that file above", it opens the file itself.
-- **Opens links**: normally it sees the link previews Discord generates; when it's called it really opens them: posts on X (Twitter) through FxTwitter (no account needed), other web pages through DeepSeek (Tavily as the backup). Sites you have to log in to see only get the preview.
+- **Opens links**: normally it sees the link previews Discord generates; when it's called it really opens them: posts on X (Twitter) through FxTwitter (no account needed), other web pages through DeepSeek (Tavily as the backup). Sites you have to log in to see only get the preview. When nobody called it but it wants to join in and the chat is about what's behind a link, it may open that one link on its own first (proactive link reading, on by default, see section 九).
 - **Sends memes and pictures**: it has a meme library (a shared one on your NAS, and each server can upload its own), and it can also look for pictures online. It looks at what it finds first and only sends one if it fits.
 - **Searches the web**: when it's called with a question about news, prices, scores, weather or anything else recent that it doesn't know, it looks it up with DeepSeek's search first (in under a second), then answers. Each server has a daily search cap.
 - **Cross-channel memory** (turned on by admins): what you talked about with it in channel A carries over when you talk to it in channel B, and it can look through the history of other channels that share. Private channels don't share by default.
@@ -126,9 +126,9 @@ docker compose logs -f          # 看日志，确认“已登录”
 
 **更新到新版本**：代码是构建时复制进镜像的，所以要把新代码放进项目原来的文件夹，再重新构建：
 
-1. 在 File Station 里先把项目文件夹里的 `dsbot` 文件夹整个删掉，再把压缩包里的 `dsbot` 复制进来；`Dockerfile` 和 `requirements.txt` 也用压缩包里的覆盖（2.2.0 起镜像里要多装 ffmpeg、yt-dlp 和语音库，这两个文件没换的话点歌用不了）。压缩包最外面有一层 `ds-discord-bot` 文件夹，要的是它**里面**的这几样；新代码要放进项目原来的文件夹，构建只认那里。先删再复制，免得复制时遇到同名文件选了“跳过”，旧文件还留在里面。`.env` 和 `data/` 不用动；`config.toml` 没改过的话一起覆盖，改过的话留着自己的也行（新参数都有默认值）。`docker-compose.yml` 没改过的话也一起覆盖（2.2.0 把关机时的等待时间 `stop_grace_period` 加到了 45 秒，让它有时间离开语音频道）；改过的话，自己把那一行改成 `45s` 就行。从 2.2.0 到 2.7.0 之间的版本更新到 2.7.1 只有 `dsbot` 文件夹变了（想用桌面操作的话，见“十五”）。2.8.1 的 `Dockerfile` 多了一步“构建时先把代码编译好”（启动、读文件都快一些）：没换成新的也照样能跑，只是慢一点。`config.toml` 里新加的参数不加也行，都有默认值；`[deepseek]` 下面的 `search_base_url`、`search_timeout_seconds`、`search_max_uses` 从 2.5.0 起用不到了，留着也没关系。从 3.0.0 更新到 3.0.1、3.0.2 只有 `dsbot` 文件夹变了。从 3.0.2 升级到 3.0.3 时，NAS 上更新 `dsbot` 并重新构建。使用桌面操作的，还要在电脑上替换 `desktop_agent/agent.py` 并重启小程序。从 3.0.3 升级到 3.0.4 时，更新 `dsbot` 后重新构建即可。
+1. 在 File Station 里先把项目文件夹里的 `dsbot` 文件夹整个删掉，再把压缩包里的 `dsbot` 复制进来；`Dockerfile` 和 `requirements.txt` 也用压缩包里的覆盖（2.2.0 起镜像里要多装 ffmpeg、yt-dlp 和语音库，这两个文件没换的话点歌用不了）。压缩包最外面有一层 `ds-discord-bot` 文件夹，要的是它**里面**的这几样；新代码要放进项目原来的文件夹，构建只认那里。先删再复制，免得复制时遇到同名文件选了“跳过”，旧文件还留在里面。`.env` 和 `data/` 不用动；`config.toml` 没改过的话一起覆盖，改过的话留着自己的也行（新参数都有默认值）。`docker-compose.yml` 没改过的话也一起覆盖（2.2.0 把关机时的等待时间 `stop_grace_period` 加到了 45 秒，让它有时间离开语音频道）；改过的话，自己把那一行改成 `45s` 就行。从 2.2.0 到 2.7.0 之间的版本更新到 2.7.1 只有 `dsbot` 文件夹变了（想用桌面操作的话，见“十五”）。2.8.1 的 `Dockerfile` 多了一步“构建时先把代码编译好”（启动、读文件都快一些）：没换成新的也照样能跑，只是慢一点。`config.toml` 里新加的参数不加也行，都有默认值；`[deepseek]` 下面的 `search_base_url`、`search_timeout_seconds`、`search_max_uses` 从 2.5.0 起用不到了，留着也没关系。从 3.0.0 更新到 3.0.1、3.0.2 只有 `dsbot` 文件夹变了。从 3.0.2 升级到 3.0.3 时，NAS 上更新 `dsbot` 并重新构建。使用桌面操作的，还要在电脑上替换 `desktop_agent/agent.py` 并重启小程序。从 3.0.3 升级到 3.0.4 时，更新 `dsbot` 后重新构建即可。从 3.0.4 升级到 3.1.0 时，同样更新 `dsbot` 后重新构建即可；`config.toml` 多了一项 `proactive_links`（主动读链接），不加也行（默认开）。
 2. 重新构建。最稳的是 SSH 进 NAS，在项目文件夹里跑 `sudo docker compose up -d --build`（没有 `compose` 命令就用 `sudo docker-compose up -d --build`），这样一定会用新代码重建。Container Manager 的“构建”有时会沿用已有的旧镜像。
-3. 确认新版生效了：日志里会有一行 `dsbot 3.0.4 启动中`（点歌能用的话，还会有一行 `点歌：开`），接着是 `已注册 4 个全局斜杠命令：…`，列出 `/dsadmin`、`/ds-rp`、`/ds-music`、`/ds-dm`（2.9.0 起管理员的命令从 `/ds` 改名成 `/dsadmin`，写法也变了，见“四、命令”）；或者跑 `sudo docker exec dsbot python -m dsbot --version`。
+3. 确认新版生效了：日志里会有一行 `dsbot 3.1.0 启动中`（点歌能用的话，还会有一行 `点歌：开`），接着是 `已注册 4 个全局斜杠命令：…`，列出 `/dsadmin`、`/ds-rp`、`/ds-music`、`/ds-dm`（2.9.0 起管理员的命令从 `/ds` 改名成 `/dsadmin`，写法也变了，见“四、命令”）；或者跑 `sudo docker exec dsbot python -m dsbot --version`。
 4. 如果日志里提醒 `config.toml 里有不认识的配置项`，多半是 `config.toml` 换成了新的、代码却还是旧的：回到第 1、2 步。（2.0.0 起这种情况只提醒、不会起不来；更早的版本会直接报错退出。）
 
 ### 方式 B：直接用 Python（3.11 及以上）
@@ -294,6 +294,7 @@ python -m dsbot
 | 读文件 | 开 | 是否读取群友上传的文件 |
 | 联网搜索 | 开 | 被叫到时，需要最新信息就上网搜 |
 | 主动搜索 | 开 | 没人叫它、它自己想接话时，碰到不懂的可以先上网搜一下再说（要开着联网搜索，见“八”）。`/dsowner 设置 参数:主动搜索 值:关` 关掉 |
+| 主动读链接 | 开 | 没人叫它、它自己想接话时，可以先打开大家在聊的那个链接再说（要开着读链接，见“九”）。`/dsowner 设置 参数:主动读链接 值:关` 关掉 |
 | 每日搜索上限 | 30 | 每个服务器每天最多搜几次，填 0 就不搜。按歌名点歌也算一次（见“十三”）。例如 `/dsowner 设置 参数:每日搜索上限 值:50` |
 | 每日主动搜索上限 | 0 | 每个服务器每天最多主动搜几次，0 = 不限。不占上面那 30 次，花费照样算进每日预算 |
 | 读链接 | 开 | 被叫到时打开消息里的链接（推文走 FxTwitter，别的网页由 DeepSeek 读，Tavily 备用） |
@@ -395,7 +396,7 @@ python -m dsbot
 - 搜到的几条（标题、网站、日期、摘要）交给它自己读，挑对得上的用自己的话说；问最近的事，它会在关键词里写上具体日期。
 - 被叫到的一轮最多搜 2 次。
 - **主动搜索**（默认开）：没人叫它、但它想接话，而大家聊的东西它不认识、或者要知道最新的情况才说得准（新出的产品、最近的比赛、新的梗），它可以自己先搜一次再说，不用等谁叫它去搜。
-  - 只在它会主动说话的地方才有这回事（开了主动发言的频道）；闲聊、常识、别人的私事它不会去搜。搜完觉得没什么可说的，照样可以不说话。
+  - 只在它会主动说话的时候才有这回事（开了主动发言的频道，或者冒泡以后跟着聊的那一阵）；闲聊、常识、别人的私事它不会去搜。搜完觉得没什么可说的，照样可以不说话。
   - 一轮只搜一次，只开搜索：打开链接、翻别的频道这些还是要叫它才做。
   - **默认没有次数上限**，也不占被叫到时每天那 30 次；想限制就 `/dsowner 设置 参数:每日主动搜索上限 值:20`（0 = 不限）。每次搜索照样算钱（一次 0.075 美分）、算进这个服务器的每日预算，超了预算就不搜。
   - 不想要：`/dsowner 设置 参数:主动搜索 值:关`（可以指定服务器）。`/dsadmin 状态` 的“联网搜索”那一行写着开没开、今天主动搜了几次。
@@ -420,9 +421,13 @@ python -m dsbot
 
 ## 九、读链接
 
-群友发的链接，它分两种情况看：
+群友发的链接，它分三种情况看：
 
-- **平时**（包括主动聊天）：只看 Discord 自己生成的链接预览：标题、作者、开头一段描述，预览图也会看（排在群友发的图后面）。不额外花钱。
+- **平时**（包括主动聊天）：先只看 Discord 自己生成的链接预览：标题、作者、开头一段描述，预览图也会看（排在群友发的图后面）。不额外花钱。
+- **主动读链接**（默认开）：没人叫它、但它想接话，而大家正在聊的就是某个链接里的内容、只看预览说不准时，它可以自己先打开那个链接再说。
+  - 它觉得需要才开，不会见到链接就开；一轮只开一个；看完觉得没什么可说的，照样可以不说话。文件还是要有人叫它才看。
+  - 只在它会主动说话的时候才有这回事（开了主动发言的频道，或者冒泡以后跟着聊的那一阵）。和被叫到时共用每个服务器每天打开链接的次数（默认 100 个）；网页读到了照样算钱（推文不花钱），算进每日预算。
+  - 不想要：`/dsowner 设置 参数:主动读链接 值:关`（可以指定服务器）。`/dsadmin 状态` 的“读链接”那一行写着开没开。
 - **被叫到时真的打开**：叫它的那条消息里的链接、叫它时回复的那条消息里的链接、同一个人两分钟内刚发的链接，会直接打开再回答；“帮我看看上面那个链接”这种，它会自己去打开（和看文件一样，多一次调用，慢几秒）。B站的视频链接（包括 `b23.tv` 短链接）不打开，只看 Discord 的预览（标题、简介、封面）：视频它本来就看不了，要放歌就叫它点歌（见“十三”）。
   - **X（推特）的推文**：走 [FxTwitter](https://github.com/FxEmbed/FxEmbed) 的免费接口，不用账号、不用 key。能拿到全文、引用的推文、投票、社区笔记和图片（图片交给它看图）。视频只看得到时长和封面。
   - **别的网页**：先交给 DeepSeek 的 Fetch 接口（`/v1/tools/fetch`）去读，用的也是 `DEEPSEEK_API_KEY`。读到了按次收费（每 1000 个 0.75 美元，读不到不算钱），算进每日预算。DeepSeek 读不了的（PDF、有的网站不让它看），填了 `TAVILY_API_KEY` 的话再交给 [Tavily](https://tavily.com) 试一次（每打开 5 个网页算 1 次额度，免费每月 1000 次）。

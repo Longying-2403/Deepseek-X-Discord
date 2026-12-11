@@ -77,6 +77,10 @@ _SPEC_LIST = [
         "每个服务器每天最多主动搜几次（0 = 不限）。不占被叫到时的每日搜索上限，花费照样算进预算", 0, 1000,
     ),
     Spec("links", "读链接", bool, "owner", "被叫到时打开消息里的链接（推文走 FxTwitter，别的网页由 DeepSeek 读，Tavily 备用）"),
+    Spec(
+        "proactive_links", "主动读链接", bool, "owner",
+        "没人叫它、它自己想接话时，大家聊的是某个链接里的内容，可以先打开那一个链接再说（要开着读链接；和被叫到时共用每天打开链接的次数）",
+    ),
     Spec("daily_image_limit", "每日找图上限", int, "owner", "每个服务器每天最多上网找几次图（0 = 不找，表情包库照常能用）", 0, 1000),
     Spec("desktop", "桌面操作", bool, "owner", "替你开关电脑上登记过的程序、打开网址（只认你本人；要在电脑上运行桌面小程序）"),
     Spec("dm_daily_budget_usd", "每人每日私信预算美元", float, "owner", "每个人每天私信它最多花多少美元（也算进那个服务器的预算；你自己不受限）", 0, 100),
@@ -115,6 +119,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "web_search": True,
     "daily_search_limit": 30,
     "proactive_search": True,
+    "proactive_links": True,
     "daily_proactive_search_limit": 0,
     "links": True,
     "daily_image_limit": 10,
