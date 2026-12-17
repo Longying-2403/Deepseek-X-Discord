@@ -4,7 +4,7 @@
             兴趣（冒泡时去搜的话题）、状态、清空记忆。有几种做法的（区域、表情包、长期记忆）是子命令：/dsadmin 区域 允许、/dsadmin 长期记忆 添加……
             （2.9.0 以前叫 /ds，用“操作”一栏选做法；“区域列表”“主动”“记忆共享”三个命令并进了 区域 查看 和 设置。）
 /ds-rp      所有人：查看、修改自己在这个服务器的人设卡（只有自己看得到；管理员看不到别人的卡）。私信里用是私信挂的那个服务器的卡。
-/ds-dm …    服务器里和私信里都能用：私信挂在哪个服务器（用那里的人设、记忆和人设卡）、看今天的私信额度、清空私信记录、
+/ds-dm …    服务器里和私信里都能用：私信挂在哪个服务器（用那里的人设、记忆和人设卡）、补充私信提示词、看今天的私信额度、清空私信记录、
             要不要私信收更新公告。
 /ds-music … 所有人：点歌（B站）、切歌、暂停、继续、停止、看队列、从队列里删歌、清空队列。切歌这些要在它放歌的语音频道里。
 /dsowner …  只注册在 CONTROL_GUILD_ID 里的服务器（可以填几个），并且只认 OWNER_ID：预算、思考强度、联网搜索、删人设卡、服务器组、发更新公告等。
@@ -59,7 +59,7 @@ from .groups import (
 from . import announce as an
 from .memory import SHARED
 from .store import SyncError
-from .prompts import DEFAULT_PERSONA, PERSONA_MAX_CHARS
+from .prompts import DEFAULT_PERSONA, DM_PROMPT_MAX_CHARS, PERSONA_MAX_CHARS
 from .reminders import KEEP_SECONDS, Reminder, when_text, whom_text
 from .render import now_text
 from .textutil import one_line
@@ -473,6 +473,53 @@ class CardModal(discord.ui.Modal):
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         log.exception("保存人设卡失败", exc_info=error)
         await _reply(interaction, f"保存失败：{error}")
+
+
+class DMPromptModal(discord.ui.Modal):
+    """只编辑本人在私信所挂服务器的补充提示词，服务器人设不放进编辑框。"""
+
+    def __init__(self, bot: "DSBot", user_id: int, guild: discord.Guild):
+        super().__init__(title=f"私信提示词 · {one_line(guild.name, 18)}", timeout=900)
+        self.bot = bot
+        self.user_id = user_id
+        self.guild_id = guild.id
+        self.text = discord.ui.TextInput(
+            style=discord.TextStyle.long,
+            default=bot.store.dm_prompt(user_id, guild.id) or None,
+            required=False,
+            max_length=DM_PROMPT_MAX_CHARS,
+            placeholder="比如：平时聊得轻松些，讨论技术时先给结论，再举例子。",
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="补充服务器人设（留空提交可清除）",
+                description="只影响你和它的私信，每个服务器单独保存。私信记忆和人设卡仍按原设置更新。",
+                component=self.text,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await _reply(interaction, "只能修改自己的私信提示词。")
+            return
+        home = self.bot.store.dm_home(self.user_id)
+        if home is None or home[0] != self.guild_id:
+            await _reply(interaction, "私信用的服务器变了，这次没保存。请重新打开 `/ds-dm 提示词`。")
+            return
+        text = self.text.value.strip()
+        if len(text) > DM_PROMPT_MAX_CHARS:
+            await _reply(interaction, f"私信提示词最多 {DM_PROMPT_MAX_CHARS} 字，这次没保存。")
+            return
+        self.bot.store.set_dm_prompt(self.user_id, self.guild_id, text)
+        done = "已保存" if text else "已清除"
+        await _reply(
+            interaction,
+            f"{done}你在{server_label(self.bot, self.guild_id)}的私信提示词，下次私信生效。服务器人设、私信记忆和人设卡不受影响。",
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        log.error("处理私信提示词失败（%s）", type(error).__name__)
+        await _reply(interaction, "处理私信提示词时出错了，请重新打开 `/ds-dm 提示词` 检查。")
 
 
 class ConfirmClear(discord.ui.View):
@@ -2104,7 +2151,17 @@ def register_dm_commands(bot: "DSBot") -> None:
         cleared = "，私信记录会清空" if home[1] is not None else ""
         return f"下次私信时会改用「{discord_safe(others[0].name)}」{cleared}（也可以用 `/ds-dm 服务器` 自己选）。"
 
-    @dm.command(name="状态", description="私信现在用哪个服务器、今天私信花了多少")
+    @dm.command(name="提示词", description="在服务器人设上补充你的私信偏好，只影响你和它的私信。留空提交可清除")
+    async def dm_prompt(interaction: discord.Interaction) -> None:
+        user_id = interaction.user.id
+        home = bot.store.dm_home(user_id)
+        guild = bot.get_guild(home[0]) if home is not None else None
+        if guild is None:
+            await _reply(interaction, "先用 `/ds-dm 服务器` 选定私信用哪个服务器，再来补充提示词。")
+            return
+        await interaction.response.send_modal(DMPromptModal(bot, user_id, guild))
+
+    @dm.command(name="状态", description="私信现在用哪个服务器、有没有补充提示词、今天私信花了多少")
     async def dm_status(interaction: discord.Interaction) -> None:
         user_id = interaction.user.id
         await interaction.response.defer(ephemeral=True)  # 可能要去问 Discord 他还在不在那个服务器
@@ -2133,6 +2190,8 @@ def register_dm_commands(bot: "DSBot") -> None:
         group_note = dm_group_note(bot, guild.id)
         if group_note:
             lines.insert(1, group_note)
+        prompt_state = "已设置" if bot.store.dm_prompt(user_id, guild.id) else "未设置"
+        lines.append(f"私信提示词：{prompt_state}（用 `/ds-dm 提示词` 编辑或清除）")
         memory = getattr(bot, "memory", None)
         if memory is not None:
             entries = memory.dm_entries(user_id)
@@ -2327,7 +2386,7 @@ def register_dm_commands(bot: "DSBot") -> None:
         bot.engine.reset_channel(channel_id)
         await _reply(
             interaction,
-            "私信记录清空了，它从头开始（服务器的长期记忆、你的人设卡和私信记忆不受影响；私信记忆用 `/ds-dm 记忆` 管）。",
+            "私信记录清空了，它从头开始（服务器的长期记忆、你的人设卡、私信记忆和私信提示词不受影响；私信记忆用 `/ds-dm 记忆` 管）。",
         )
 
     bot.tree.add_command(dm)

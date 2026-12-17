@@ -91,6 +91,7 @@ from .prompts import (
     DESKTOP_RESULT,
     DESKTOP_URL_NOT_HIS,
     DM_LIMIT_TEXT,
+    DM_PROMPT_MAX_CHARS,
     EDIT_NOTE,
     EDIT_NOTE_LOST,
     PASSIVE_REJECTED,
@@ -2897,8 +2898,8 @@ class Engine:
                 self._bubble_done(st, view, decided_reply, actions)
             self.store.set_outcome(row, "recited" if row in self._recited_rows else outcome)
             self._recited_rows.discard(row)
-            # 对话里附着人设卡时不给管理员看模型的“想法”（里面可能引用了别人的卡）
-            private_bits = bool(st.cards_shown or card_lines or seen or dm_lines or st.dm_memory_shown or self._dm_memory_in_prompt(st, view))
+            # 想法可能引用人设卡、私信记忆或私信提示词，状态和日志都不展示。
+            private_bits = bool(st.cards_shown or card_lines or seen or dm_lines or st.dm_memory_shown or self._dm_context_in_prompt(st))
             st.last_decision = self._describe(kind, outcome, actions, completion, hide_reason=private_bits)
         if reminds and st.generation == generation:
             try:
@@ -2926,6 +2927,10 @@ class Engine:
             self._reach_off(st)  # 主动私信连着发不出去（他关了私信、屏蔽了它）：替他关掉，免得一直白花钱
 
         u = completion.usage
+        if private_bits:
+            thought = "（私信，想法略）" if st.private else "（附着人设卡或私信记忆，想法略）"
+        else:
+            thought = one_line(completion.reasoning or "", 160)
         log.info(
             "[%s #%s] %s → %s | 输入 %d（命中 %d）输出 %d | $%.5f | %s",
             info.guild_name,
@@ -2936,9 +2941,7 @@ class Engine:
             u.hit,
             u.output,
             cost,
-            "（附着人设卡或私信记忆，想法略）"
-            if st.cards_shown or card_lines or seen or dm_lines or st.dm_memory_shown or self._dm_memory_in_prompt(st, view)
-            else one_line(completion.reasoning or "", 160),
+            thought,
         )
         if u.prompt_tokens > view.context_budget_tokens and st.generation == generation:
             # 平时等旧记录攒够一半再压（少让缓存失效）。实在太长（比如连着读了好几个大文件）就不等了：
@@ -4445,11 +4448,10 @@ class Engine:
     def _dm_memory_on(self, view: View) -> bool:
         return self.memory is not None and bool(view.dm_memory)
 
-    def _dm_memory_in_prompt(self, st: ChannelState, view: View) -> bool:
-        """这一轮的请求里有私信记忆：私信里（system prompt 里有，敏感的也在），或者频道的记录里附着某人的
-        （从记录里认：重启之后也算）。"""
+    def _dm_context_in_prompt(self, st: ChannelState) -> bool:
+        """私信即使没开记忆也可能带有个人提示词。频道里从记录识别附带的私信记忆，重启后也算。"""
         if st.private:
-            return self._dm_memory_on(view)
+            return True
         conv = st.conversation
         return conv is not None and any(t.role == "user" and has_dm_memory(t.content) for t in conv.turns)
 
@@ -5631,6 +5633,10 @@ class Engine:
         st.memory_shown = frozenset(no for no, _ in memories or [])
         group = [self._server_label(g) for g in self._group_guilds(st.guild_id)[1:]] or None
         dm_memories, dm_more = self._dm_memory_entries(st, view, info)
+        dm_prompt = ""
+        if st.private and info.dm_user is not None:
+            # 只在本轮私信用。即使人设卡或记忆跨服共享，聊天偏好也跟着实际挂靠的服务器。
+            dm_prompt = neutralize_record(self.store.dm_prompt(info.dm_user, st.guild_id)[:DM_PROMPT_MAX_CHARS])
         sync = sync_here = past = None
         if self._synced(st):
             sync = [self._sync_label(c) for c in self.store.sync_members(st.conv.key) if c != st.channel_id]
@@ -5664,6 +5670,7 @@ class Engine:
             music=self.music is not None and not st.private,
             remind=bool(view.reminders),
             dm_with=neutralize(one_line(info.dm_with, 32)) if info.dm_with is not None else None,
+            dm_prompt=dm_prompt,
             desktop=[neutralize(one_line(n, 40)) for n in self.desktop.app_names()] if self._desktop_here(st, view, info) else None,
             dm_memories=dm_memories,
             dm_memory_max=self.ec.dm_memory_max_entries,

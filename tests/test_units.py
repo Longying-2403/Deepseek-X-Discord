@@ -2,6 +2,7 @@ import json
 import random
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from helpers import T0, msg
@@ -197,6 +198,23 @@ class ConfigAndSettings(unittest.TestCase):
 
 
 class StoreTest(unittest.TestCase):
+    def test_dm_prompt_survives_restart_and_switching_servers(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "db.sqlite3"
+            with closing(Store(path)) as store:
+                store.set_dm_home(11, 1, 100)
+                store.set_dm_prompt(11, 1, "  先说结论\n再举例  ")
+                store.set_dm_home(11, 2, None)
+                store.set_dm_prompt(11, 2, "简短一点")
+            with closing(Store(path)) as store:
+                self.assertEqual(store.dm_prompt(11, 2), "简短一点")
+                store.set_dm_home(11, 1, None)
+                self.assertEqual(store.dm_prompt(11, 1), "先说结论\n再举例")
+                store.set_dm_prompt(11, 1, "  \n")
+                self.assertEqual(store.dm_prompt(11, 1), "")
+                self.assertEqual(store.dm_prompt(11, 2), "简短一点")
+                self.assertEqual(store.dm_home(11), (1, 100))
+
     def test_round_trip_and_compact(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "x" / "db.sqlite3"
@@ -281,6 +299,16 @@ class Render(unittest.TestCase):
         self.assertIn("大家在聊考试", custom)
         # 固定规则在前：不同频道共享同一段前缀
         self.assertTrue(custom.startswith(text.split("## 你是谁")[0]))
+
+    def test_dm_prompt_stays_outside_server_persona(self):
+        base = dict(guild="G", channel="c", name="小D", persona="小队长", summary=None)
+        prefs = "叫我队友\n用短句"
+        channel = build_system_prompt(**base)
+        self.assertEqual(build_system_prompt(**base, dm_prompt=prefs), channel)
+        private = build_system_prompt(**base, dm_with="阿明", dm_prompt=prefs)
+        self.assertIn("<人设>\n小队长\n</人设>", private)
+        self.assertIn("> 叫我队友\n> 用短句", private)
+        self.assertNotIn("## 对方的私信偏好", build_system_prompt(**base, dm_with="阿明"))
 
 
 class LLMPayload(unittest.TestCase):
