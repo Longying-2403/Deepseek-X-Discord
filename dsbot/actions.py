@@ -8,10 +8,13 @@ from typing import Any
 
 from .memory import parse_memory_op
 from .models import Action
+from .textutil import DISCORD_LIMIT, split_for_discord
 
 MAX_ACTIONS = 8
-MAX_MESSAGES_PER_REPLY = 3
-MAX_MESSAGE_CHARS = 1900
+MAX_MESSAGES_PER_REPLY = 5
+MAX_MESSAGE_CHARS = DISCORD_LIMIT
+MAX_MESSAGES_PER_ROUND = MAX_MESSAGES_PER_REPLY  # 多个回复、超长文字分段和图片共用
+SEND_KINDS = ("sticker", "meme", "pick")
 MAX_QUERY_CHARS = 200
 MAX_PERSONA_PARSE_CHARS = 8000  # 解析时先留这么多；超过人设上限（4000 字）的由引擎拒绝并告诉模型
 MAX_CARD_PARSE_CHARS = 4000  # 人设卡同理（上限由引擎按配置检查）
@@ -149,35 +152,55 @@ def _load(text: str) -> Any:
     return None
 
 
+def reply_messages(raw: list[Any]) -> list[str]:
+    """一段话放得下就原样发，超长时按 Discord 上限分段。纯文本回退也走这里。"""
+    messages: list[str] = []
+    for value in raw:
+        if not isinstance(value, str):
+            continue
+        left = MAX_MESSAGES_PER_REPLY - len(messages)
+        if not left:
+            break
+        messages.extend(split_for_discord(value.strip()[:MAX_MESSAGE_CHARS * left])[:left])
+    return messages
+
+
 def parse_actions(content: str) -> tuple[list[Action], bool]:
     """返回 (动作列表, 是否成功解析)。空列表 + True 表示模型决定不说话。"""
+    actions, stored = parse_response(content)
+    return actions, stored is not None
+
+
+def parse_response(content: str) -> tuple[list[Action], str | None]:
+    """返回动作和要写进历史的内容。没解析出来是 None，没分段或裁剪时保留原文以便命中缓存。"""
     if not content or not content.strip():
-        return [], False
+        return [], None
     data = _load(content)
     if data is None:
-        return [], False
+        return [], None
 
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
         if str(data.get("action", "")).lower() == "pass" or str(data.get("type", "")).lower() == "pass":
-            return [], True
+            return [], content
         if "actions" in data:
             items = data["actions"]
             if items is None or (isinstance(items, str) and items.strip().lower() in ("pass", "none", "")):
-                return [], True
+                return [], content
             if isinstance(items, dict):
                 items = [items]
             if not isinstance(items, list):
-                return [], False
+                return [], None
         elif "type" in data:
             items = [data]
         else:
-            return [], False
+            return [], None
     else:
-        return [], False
+        return [], None
 
     actions: list[Action] = []
+    changed = False
     reacted: set[int | None] = set()
     for item in items[:MAX_ACTIONS]:
         if not isinstance(item, dict):
@@ -193,9 +216,11 @@ def parse_actions(content: str) -> tuple[list[Action], bool]:
                 raw = [raw]
             if not isinstance(raw, list):
                 continue
-            msgs = [m.strip()[:MAX_MESSAGE_CHARS] for m in raw if isinstance(m, str) and m.strip()]
+            msgs = reply_messages(raw)
+            if msgs != raw:
+                changed = True
             if msgs:
-                actions.append(Action("reply", to, msgs[:MAX_MESSAGES_PER_REPLY], quote=quote))
+                actions.append(Action("reply", to, msgs, quote=quote))
         elif kind in ("react", "reaction", "emoji"):
             emoji = item.get("emoji")
             if isinstance(emoji, str) and 0 < len(emoji.strip()) <= 64 and to not in reacted:
@@ -320,7 +345,22 @@ def parse_actions(content: str) -> tuple[list[Action], bool]:
                 actions.append(Action("recall", channel=channel, query=about))
         elif kind in ("pass", "none", "silence"):
             continue
-    return actions, True
+    # 到了上限只跳过多出的文字和图片，仍要处理表情、记忆等动作。
+    remaining = MAX_MESSAGES_PER_ROUND
+    kept: list[Action] = []
+    for action in actions:
+        if not remaining and (action.kind == "reply" or action.kind in SEND_KINDS):
+            changed = True
+            continue
+        if action.kind == "reply":
+            if len(action.messages) > remaining:
+                action.messages = action.messages[:remaining]
+                changed = True
+            remaining -= len(action.messages)
+        elif action.kind in SEND_KINDS:
+            remaining -= 1
+        kept.append(action)
+    return kept, dump_actions(kept) if changed else content
 
 
 def mentions_kinds(raw: str, kinds: Any) -> bool:

@@ -77,7 +77,7 @@ def split_for_discord(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
     if len(text) <= limit:
         return [text]
 
-    budget = limit - 4  # 给闭合的 "\n```" 留位置
+    budget = limit - 4 if "```" in text else limit  # 有代码块才给闭合的 "\n```" 留位置
     chunks: list[str] = []
     lines: list[str] = []
     size = 0  # len("\n".join(lines))
@@ -104,7 +104,9 @@ def split_for_discord(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
             size += added
         m = _FENCE.match(raw)
         if m:
-            fence = None if fence is not None else "```" + m.group(1)
+            # 避免把超长的代码正文误作语言名，导致续段仅开头就超过消息上限。
+            language = m.group(1)
+            fence = None if fence is not None else "```" + (language if len(language) <= 32 else "")
     if lines and lines != [fence]:
         chunks.append("\n".join(lines))
     return [c for c in chunks if c.strip()]

@@ -85,11 +85,33 @@ class Actions(unittest.TestCase):
 
     def test_limits(self):
         actions, _ = parse_actions(json.dumps({"actions": [{"type": "reply", "messages": ["x"] * 9}]}))
-        self.assertEqual(len(actions[0].messages), 3)
+        self.assertEqual(len(actions[0].messages), 5)
         actions, _ = parse_actions(
             json.dumps({"actions": [{"type": "react", "to": 1, "emoji": "a"}, {"type": "react", "to": 1, "emoji": "b"}]})
         )
         self.assertEqual(len(actions), 1)
+
+    def test_long_reply_uses_all_five_slots_without_losing_following_actions(self):
+        body = "甲" * 2000 + "乙" * 8000
+        actions, ok = parse_actions(json.dumps({"actions": [
+            {"type": "reply", "to": 3, "messages": [" ", body, "超额"]},
+            {"type": "react", "to": 3, "emoji": "👍"},
+            {"type": "memory", "add": "周五拍照"},
+        ]}))
+        self.assertTrue(ok)
+        self.assertEqual([a.kind for a in actions], ["reply", "react", "memory"])
+        self.assertEqual([len(part) for part in actions[0].messages], [2000] * 5)
+        self.assertEqual("".join(actions[0].messages), body)
+        self.assertEqual(parse_actions(dump_actions(actions))[0], actions)
+
+    def test_long_code_reopens_without_exceeding_message_limit(self):
+        for language in ("python", "x" * 2100):
+            code = "```" + language + "\n" + "print(123)\n" * 210 + "```"
+            actions, _ = parse_actions(json.dumps({"type": "reply", "messages": [code]}))
+            parts = actions[0].messages
+            self.assertGreater(len(parts), 1)
+            self.assertTrue(all(len(part) <= 2000 for part in parts))
+            self.assertEqual(sum(p.count("print(123)") for p in parts), 210)
 
     def test_dump_roundtrip(self):
         actions, _ = parse_actions('{"actions": [{"type": "reply", "to": 2, "messages": ["嗨"]}]}')

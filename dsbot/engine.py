@@ -25,7 +25,15 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any, AsyncContextManager, Awaitable, Callable, Iterable, Protocol, Sequence
 
-from .actions import dump_actions, mentions_kinds, parse_actions
+from .actions import (
+    MAX_MESSAGES_PER_ROUND,
+    SEND_KINDS,
+    dump_actions,
+    mentions_kinds,
+    parse_actions,
+    parse_response,
+    reply_messages,
+)
 from .config import AppConfig
 from .dstools import BilledCancellation
 from .files import classify, max_bytes_for, read_file
@@ -180,11 +188,10 @@ from .render import (
 )
 from .settings import Settings, View
 from .store import Conversation, Store, Turn
-from .textutil import DISCORD_LIMIT, Said, one_line, quoted_cards, quotes_card, split_for_discord, touches_card, typing_delay
+from .textutil import DISCORD_LIMIT, Said, one_line, quoted_cards, quotes_card, touches_card, typing_delay
 
 log = logging.getLogger(__name__)
 
-MAX_MESSAGES_PER_ROUND = 4  # 一轮最多发几条消息
 SID_MAP_LIMIT = 4000
 BAD_REQUEST = {400, 413, 422}  # 重试也没用的错误：这批消息本身有问题
 ERROR_BACKOFF = 60.0  # 普通错误后，这个频道多久内不主动判断
@@ -291,7 +298,6 @@ def _member_blocks(lines: list[str]) -> list[str]:
 
 
 _MUSIC_RESULT_HEAD = MUSIC_RESULT.split("{", 1)[0]  # “（点歌：”
-SEND_KINDS = ("sticker", "meme", "pick")  # 发出去的是一张图：和说话一样算“开口了”
 CHAT_KINDS = ("reply", "react", *SEND_KINDS)  # 群里看得到的动作（照念了人设卡、让它重说时，换掉的是这些）
 RECENT_LINKS_KEEP = 30  # 每个频道记住最近多少条带链接的消息（模型可以用 read 要求打开）
 MAX_RECALLS = 2
@@ -2990,19 +2996,19 @@ class Engine:
         cards_here: bool = False,
     ) -> tuple[list[Action], str]:
         """解析模型输出，返回 (动作, 写进历史的内容)。cards_here：这次请求里新附了人设卡（还没记进 cards_shown）。"""
-        actions, ok = parse_actions(completion.content)
-        if not ok:
+        actions, stored = parse_response(completion.content)
+        if stored is None:
             # 对话里有人设卡时不把输出写进日志（里面可能照抄了别人的卡）
             shown = "（附着人设卡或私信记忆，内容略）" if st.cards_shown or st.dm_memory_shown or st.private or cards_here else one_line(completion.content, 200)
             log.warning("频道 %s：模型输出不是合法 JSON：%s", st.channel_id, shown)
             text = completion.content.strip()
             # 不像 JSON 的才当成直接说的话发出去；用 ``` 框起来的是写坏了的 JSON，别把它发到频道里
             if kind == "mention" and text and not text.startswith(("{", "[", "```")):
-                actions = [Action("reply", targets[-1] if targets and not st.private else None, [text[:1800]])]
+                actions = [Action("reply", targets[-1] if targets and not st.private else None, reply_messages([text]))]
             return actions, dump_actions(actions)
         tools = [a for a in actions if a.kind in TOOL_KINDS]
         if not tools:
-            return actions, completion.content
+            return actions, stored
         if not allow_tools:
             tools = [a for a in tools if a.kind in extra_tools]
         if tools:
@@ -6524,20 +6530,20 @@ class Engine:
                 if moved():
                     return spoke, reacted, failed
                 people, channels = await self._directory(st, text, kind, directory)
-                for j, chunk in enumerate(split_for_discord(text)):
-                    reply_mid, ping = reference(action, to, target_mid) if i == 0 and j == 0 else (None, False)
-                    pings = []
-                    if people or channels:
-                        chunk, pings = self._link_mentions(st, chunk, people, channels, kind, directory)
-                    try:
-                        sent = await self.transport.send(
-                            st.channel_id, chunk, reply_to=reply_mid, ping=ping, mentions=pings
-                        )
-                    except Exception:
-                        log.exception("频道 %s：发消息出错", st.channel_id)
-                        sent = None
-                    if sent is not None:
-                        spoke = True
+                # 解析时已经按 Discord 上限分段，每段各占一个名额，只有首段挂引用。
+                reply_mid, ping = reference(action, to, target_mid) if i == 0 else (None, False)
+                pings = []
+                if people or channels:
+                    text, pings = self._link_mentions(st, text, people, channels, kind, directory)
+                try:
+                    sent = await self.transport.send(
+                        st.channel_id, text, reply_to=reply_mid, ping=ping, mentions=pings
+                    )
+                except Exception:
+                    log.exception("频道 %s：发消息出错", st.channel_id)
+                    sent = None
+                if sent is not None:
+                    spoke = True
                 sent_count += 1
         return spoke, reacted, failed
 
