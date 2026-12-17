@@ -535,7 +535,7 @@ class DmCommands(BotCase):
         bot.engine.resets = []
         register_dm_commands(bot)
         group = added[0]
-        return {name: group.get_command(name).callback for name in ("服务器", "提示词", "状态", "清空")}, group
+        return {name: group.get_command(name).callback for name in ("服务器", "个人提示词", "状态", "清空")}, group
 
     def interaction(self, *, in_guild=None):
         self.sent = []
@@ -564,7 +564,7 @@ class DmCommands(BotCase):
         bot = self.make([self.a])
         cmds, _ = self.commands(bot)
         ask = self.interaction(in_guild=GUILD)
-        await cmds["提示词"](ask)
+        await cmds["个人提示词"](ask)
         self.assertIsNone(ask.response.modal)
         self.assertIn("/ds-dm 服务器", self.sent[0][0])
         self.assertTrue(self.sent[0][1])
@@ -578,9 +578,9 @@ class DmCommands(BotCase):
         bot.store.set_dm_prompt(11, OTHER, "另一份")
         bot.store.set_dm_prompt(12, GUILD, "别人的")
         ask = self.interaction(in_guild=OTHER)
-        await cmds["提示词"](ask)
+        await cmds["个人提示词"](ask)
         modal = ask.response.modal
-        self.assertIn("A服", modal.title)
+        self.assertEqual(modal.title, "个人提示词 · A服")
         self.assertIsNone(modal.text.default)
         self.assertFalse(modal.text.required)
         words = "先给结论。\n再举个例子。"
@@ -591,11 +591,11 @@ class DmCommands(BotCase):
         self.assertEqual(bot.store.dm_prompt(11, GUILD), words)
         self.assertEqual(bot.settings.get("persona", guild_id=GUILD), "服务器的人设")
         await cmds["状态"](self.interaction(in_guild=OTHER))
-        self.assertIn("提示词：已设置", self.sent[0][0])
+        self.assertIn("个人提示词：已设置", self.sent[0][0])
         self.assertNotIn(words, self.sent[0][0])
         self.assertTrue(self.sent[0][1])
         ask = self.interaction()
-        await cmds["提示词"](ask)
+        await cmds["个人提示词"](ask)
         modal = ask.response.modal
         self.assertEqual(modal.text.default, words)
         modal.text._value = "  \n"
@@ -605,7 +605,7 @@ class DmCommands(BotCase):
         self.assertEqual(bot.store.dm_prompt(11, OTHER), "另一份")
         self.assertEqual(bot.store.dm_prompt(12, GUILD), "别人的")
         await cmds["状态"](self.interaction())
-        self.assertIn("提示词：未设置", self.sent[0][0])
+        self.assertIn("个人提示词：未设置", self.sent[0][0])
         self.assertEqual(bot.engine.resets, [])
 
     async def test_prompt_rechecks_user_and_home_on_submit(self):
@@ -614,7 +614,7 @@ class DmCommands(BotCase):
         bot.store.set_dm_home(11, GUILD, DM)
         bot.store.set_dm_home(12, GUILD, None)
         ask = self.interaction()
-        await cmds["提示词"](ask)
+        await cmds["个人提示词"](ask)
         modal = ask.response.modal
         modal.text._value = "不能写入"
         other = self.interaction()
@@ -624,7 +624,7 @@ class DmCommands(BotCase):
         self.assertEqual(bot.store.dm_prompt(12, GUILD), "")
         await bot.set_dm_home(11, self.b, DM)
         await modal.on_submit(self.interaction())
-        self.assertIn("/ds-dm 提示词", self.sent[0][0])
+        self.assertIn("/ds-dm 个人提示词", self.sent[0][0])
         self.assertTrue(self.sent[0][1])
         self.assertEqual(bot.store.dm_prompt(11, GUILD), "")
         self.assertEqual(bot.store.dm_prompt(11, OTHER), "")
@@ -635,7 +635,7 @@ class DmCommands(BotCase):
         bot.store.set_dm_home(11, GUILD, DM)
         bot.store.set_dm_prompt(11, GUILD, "语气轻松")
         ask = self.interaction()
-        await cmds["提示词"](ask)
+        await cmds["个人提示词"](ask)
         modal = ask.response.modal
         self.assertEqual(modal.text.max_length, DM_PROMPT_MAX_CHARS)
         modal.text._value = "字" * (DM_PROMPT_MAX_CHARS + 1)
