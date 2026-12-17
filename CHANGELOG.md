@@ -2,6 +2,22 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.5] - 2026-12-18
+
+### 中文
+
+- 新增 `/ds-dm 个人提示词`。每人可以为私信挂靠的每个服务器单独设置称呼、语气和聊天偏好，最多 1000 字。留空提交即可清除。`/ds-dm 状态` 只显示是否已设置。
+- 从下一轮私信开始生效，Bot 主动私信时也会使用。私信沿用服务器的最新人设，冲突时以服务器人设为准。群聊不附加个人提示词，私信记忆和人设卡仍按原设置更新。
+
+从 3.0.4 升级时，更新 `dsbot` 并重新构建即可。首次启动会自动创建保存个人提示词的表。
+
+### English
+
+- Use `/ds-dm 个人提示词` to customize how the bot addresses you and speaks in DMs. Each user can save up to 1,000 characters per home server. Submit an empty field to clear the preference. `/ds-dm 状态` shows only whether a preference is set.
+- Preferences apply from the next DM, including DMs the bot initiates. The current server persona takes precedence. Server chats do not receive this prompt. DM memories and character cards continue to update according to their existing settings.
+
+To upgrade from 3.0.4, update `dsbot` and rebuild the container. The bot creates the new preferences table on startup.
+
 ## [3.0.4] - 2026-12-10
 
 ### 中文
