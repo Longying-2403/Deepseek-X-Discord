@@ -2,6 +2,22 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.6] - 2026-12-18
+
+### 中文
+
+- 群聊和私信都可以按内容回 1～5 条。闲聊时可以一句说完，讲解问题和接剧情时可以写完整的长段落。仍然可以只加表情或保持沉默。
+- 单条文字上限从 1900 字提高到 2000 字，超长内容会自动分段。文字分段、贴图和图片合计每轮最多 5 条，表情反应不占名额。超过上限的部分不会发送，也不会记进这轮的回复历史。
+
+从 3.0.5 升级时，更新 `dsbot` 并重新构建即可，无需更改配置或数据库。
+
+### English
+
+- In server channels and DMs, the bot can send one to five messages depending on the conversation. It can keep casual replies brief and write longer explanations or roleplay scenes. It can still react or stay silent.
+- The character limit per message increased from 1,900 to 2,000. Longer text splits automatically. Text segments, stickers and images share a five-message limit per turn. Reactions do not count. The bot leaves excess content out of both the outgoing reply and the conversation history.
+
+To upgrade from 3.0.5, update `dsbot` and rebuild the container. No configuration or database changes are required.
+
 ## [3.0.5] - 2026-12-18
 
 ### 中文
