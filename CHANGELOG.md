@@ -2,6 +2,22 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## [3.0.7] - 2026-12-18
+
+### 中文
+
+- 回复太长、写到一半被截断时，不再整条丢掉。被叫到时，会关掉思考，用 `max_output_tokens` 和 `max_thinking_tokens` 里大的那个上限（默认 6000）重写一次。还是太长的话，先发已经写完的几条，写了一半的那条不发，聊天记录里也只记发出去的。
+- 提示词让它一轮的文字加起来别超过 6000 字左右。
+
+从 3.0.6 升级时，更新 `dsbot` 并重新构建即可，无需更改配置或数据库。
+
+### English
+
+- Replies that are cut off for being too long are no longer dropped. When the bot was called, it retries once without thinking, using the larger of `max_output_tokens` and `max_thinking_tokens` (6000 by default) as the output limit. If the reply is still too long, it sends the messages it finished and leaves out the incomplete one. Only what was sent goes into the chat history.
+- The prompt asks the bot to keep the text of a turn under about 6,000 characters.
+
+To upgrade from 3.0.6, update `dsbot` and rebuild. No configuration or database changes are required.
+
 ## [3.0.6] - 2026-12-18
 
 ### 中文
