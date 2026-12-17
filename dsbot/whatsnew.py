@@ -8,6 +8,12 @@
 from __future__ import annotations
 
 NOTES: dict[str, list[tuple[str, str]]] = {
+    "3.0.7": [
+        (
+            "both",
+            "我写得太长、被截断的时候，会放宽长度重写一次；还是太长就先把写完的几条发出来，不会一条都没有。",
+        ),
+    ],
     "3.0.6": [
         (
             "both",
