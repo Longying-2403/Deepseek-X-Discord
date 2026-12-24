@@ -1,0 +1,211 @@
+//! 重新登录、服务器暂时出故障、帖子归档时，已经收到的点名和写好的回复都不能丢。
+use super::*;
+
+const POSTS: &str = "/channels/100/messages";
+
+fn everywhere() -> Restrictions {
+    Restrictions {
+        channels: vec![],
+        ..policy()
+    }
+}
+fn thread() -> Value {
+    json!({"id":"150","guild_id":"1","type":11,"name":"旧帖子","parent_id":"100",
+        "thread_metadata":{"archived":true}})
+}
+fn in_thread(mid: u64, text: &str) -> Value {
+    let mut m = message(mid, text);
+    m["channel_id"] = "150".into();
+    m
+}
+fn contents(posts: &[Value]) -> Vec<&str> {
+    posts.iter().filter_map(|m| m["content"].as_str()).collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_session_keeps_the_reply_in_flight_and_the_question_behind_it() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("MESSAGE_CREATE", message(700, "<@999> 一问")), now())
+        .await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    bot.event(event("MESSAGE_CREATE", message(701, "<@999> 二问")), now())
+        .await?;
+    // 会话失效：重新登录，服务器的快照稍后才到。
+    bot.event(event("DISCONNECTED", Value::Null), now()).await?;
+    let ready = json!({"user":{"id":"999","username":"小D","bot":true},"guilds":[{"id":"1"},{"id":"2"}]});
+    bot.event(event("READY", ready), now()).await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    assert!(app.mock.sent(POSTS).is_empty());
+    bot.tick(now()).await?;
+    bot.event(event("GUILD_CREATE", guild(1)), now()).await?;
+    bot.drain().await?;
+    let sent = app.mock.sent(POSTS);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["message_reference"]["message_id"], "700");
+    assert_eq!(sent[1]["message_reference"]["message_id"], "701");
+    assert_eq!(app.mock.prompts.borrow().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_guild_outage_holds_its_replies_without_touching_other_guilds() -> Test {
+    for removed in [false, true] {
+        let app = App::new()?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        bot.event(event("MESSAGE_CREATE", message(710, "<@999> 在吗")), now())
+            .await?;
+        app.mock.paused.interrupt("model", bot.drain()).await?;
+        let gone = json!({"id":"1","unavailable":(!removed).then_some(true)});
+        bot.event(event("GUILD_DELETE", gone), now()).await?;
+        app.mock.paused.release.notify_one();
+        let mut other = message(711, "<@999> 这边呢");
+        other["guild_id"] = "2".into();
+        other["channel_id"] = "200".into();
+        bot.event(event("MESSAGE_CREATE", other), now()).await?;
+        bot.drain().await?;
+        assert!(app.mock.sent(POSTS).is_empty());
+        assert_eq!(app.mock.sent("/channels/200/messages").len(), 1);
+
+        bot.event(event("GUILD_CREATE", guild(1)), now()).await?;
+        bot.drain().await?;
+        // 被移出的服务器不再发，只是出故障的恢复后照常发。
+        assert_eq!(app.mock.sent(POSTS).len(), usize::from(!removed));
+        assert_eq!(app.mock.prompts.borrow().len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_long_outage_drops_the_old_reply_but_answers_new_questions() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("MESSAGE_CREATE", message(720, "<@999> 旧问题")), now())
+        .await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    let gone = json!({"id":"1","unavailable":true});
+    bot.event(event("GUILD_DELETE", gone), now()).await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    bot.tick(now() + 130.).await?;
+    bot.event(event("GUILD_CREATE", guild(1)), now() + 200.)
+        .await?;
+    bot.drain().await?;
+    assert!(app.mock.sent(POSTS).is_empty());
+    bot.event(event("MESSAGE_CREATE", message(721, "<@999> 新问题")), now())
+        .await?;
+    bot.drain().await?;
+    let sent = app.mock.sent(POSTS);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["message_reference"]["message_id"], "721");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_archived_thread_can_be_answered_commanded_and_cleaned() -> Test {
+    let app = App::new()?;
+    app.mock
+        .rooms
+        .borrow_mut()
+        .insert("/channels/150".into(), thread());
+    let svc = app.services();
+    let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+    // 归档后有人叫它：先查这是哪个帖子，再照常回。
+    bot.event(
+        event("MESSAGE_CREATE", in_thread(730, "<@999> 还记得吗")),
+        now(),
+    )
+    .await?;
+    bot.drain().await?;
+    let sent = app.mock.sent("/channels/150/messages");
+    assert_eq!(contents(&sent), ["收到啦"]);
+    let turns = app.db.record_turns(150)?;
+    assert!(turns[0].content.to_string().contains("还记得吗"));
+
+    // 重启以后又归档了：命令自带频道资料，删消息只看记录。
+    let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+    let gone = json!({"id":"730","channel_id":"150","guild_id":"1"});
+    bot.event(event("MESSAGE_DELETE", gone), now()).await?;
+    let turns = app.db.record_turns(150)?;
+    assert!(!turns[0].content.to_string().contains("还记得吗"));
+    let mut status = command(731);
+    status["channel_id"] = "150".into();
+    status["channel"] = thread();
+    bot.event(event("INTERACTION_CREATE", status), now()).await?;
+    let replies = app.mock.sent("/interactions/731/test-callback/callback");
+    assert_eq!(replies.len(), 1);
+    let asked = app.mock.calls.borrow();
+    let asked = asked.iter().filter(|c| c[1] == "/channels/150").count();
+    assert_eq!(asked, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reminder_set_in_an_archived_thread_still_arrives() -> Test {
+    let app = App::new()?;
+    app.mock
+        .rooms
+        .borrow_mut()
+        .insert("/channels/150".into(), thread());
+    let at = now();
+    let id = app.db.add_reminder(&Reminder {
+        channel_id: 150,
+        say: Some("该交表啦".into()),
+        ..due(at - 1.)
+    })?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+    bot.tick(now()).await?;
+    bot.drain().await?;
+    bot.tick(now() + 5.).await?;
+    bot.drain().await?;
+    let sent = app.mock.sent("/channels/150/messages");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["content"].to_string().contains("该交表啦"));
+    assert_eq!(app.db.reminder(id)?.unwrap().status, "done");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_nickname_is_used_from_the_next_round() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    let renamed = json!({"guild_id":"1","user":{"id":"999"},"nick":"团子","roles":[]});
+    bot.event(event("GUILD_MEMBER_UPDATE", renamed), now())
+        .await?;
+    bot.event(event("MESSAGE_CREATE", message(740, "<@999> 你叫什么")), now())
+        .await?;
+    bot.drain().await?;
+    assert!(app.mock.prompts.borrow()[0].to_string().contains("团子"));
+    Ok(())
+}
+
+/// 对方停下 3 秒就答，不等 5 秒一次的检查。
+#[tokio::test(flavor = "current_thread")]
+async fn a_private_question_is_answered_as_soon_as_the_other_side_pauses() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.mark_dm_noticed(11, "dm_memory", app.at)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let start = std::time::Instant::now();
+    tx.send(event("MESSAGE_CREATE", dm(750))).await?;
+    let answered = async {
+        while app.mock.prompts.borrow().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        done = bot.run_events(&mut rx) => panic!("事件循环提前结束 {done:?}"),
+        () = answered => {}
+    }
+    let waited = start.elapsed().as_secs_f64();
+    assert!((2.9..4.).contains(&waited), "等了 {waited} 秒");
+    Ok(())
+}

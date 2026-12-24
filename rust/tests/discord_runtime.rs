@@ -16,6 +16,7 @@ use dsbot::{
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::Duration,
 };
@@ -38,6 +39,8 @@ mod dm_delivery;
 mod dm_recent;
 #[path = "discord_runtime/idle_review.rs"]
 mod idle_review;
+#[path = "discord_runtime/interruptions.rs"]
+mod interruptions;
 #[path = "discord_runtime/membership.rs"]
 mod membership;
 #[path = "discord_runtime/named_mentions.rs"]
@@ -134,6 +137,8 @@ struct Mock {
     paused: Rc<Pause>,
     answer: Rc<RefCell<Option<Value>>>,
     response: Rc<RefCell<Option<(u16, Value)>>>,
+    /// 单独查得到的频道，路径到内容。
+    rooms: Rc<RefCell<HashMap<String, Value>>>,
 }
 
 /// 在替身收到请求后、调用方得到回执前插入停机信号。
@@ -227,6 +232,9 @@ impl Api for Mock {
             }
             ("POST", path) if path.ends_with("/typing") || path.ends_with("/callback") => {
                 Ok(Value::Null)
+            }
+            ("GET", path) if self.rooms.borrow().contains_key(path) => {
+                Ok(self.rooms.borrow()[path].clone())
             }
             ("PUT", path) if path.ends_with("/commands") => Ok(json!([])),
             ("PATCH", "/webhooks/999/test-callback/messages/@original") => Ok(json!({})),
@@ -327,9 +335,13 @@ struct App {
 }
 impl App {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        // 打字的停顿另有测试，这里不真的等。
+        let mut cfg = AppConfig::default();
+        cfg.engine.typing_min_seconds = 0.;
+        cfg.engine.typing_max_seconds = 0.;
         Ok(Self {
             db: Store::in_memory()?,
-            cfg: AppConfig::default(),
+            cfg,
             parser: Parser::default(),
             mock: Mock::default(),
             http: HttpClient::new()?,
