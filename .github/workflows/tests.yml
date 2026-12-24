@@ -1,9 +1,9 @@
-# 每次 push 到 main、以及每个 PR，都自动在几个 Python 版本上跑单元测试和离线自检。
+# 中文版、英文版和 Rust 迁移分支都保留 Python 回归测试。
 name: tests
 
 on:
   push:
-    branches: [main, english] # 中文版和英文版两个分支
+    branches: [main, english, rust]
   pull_request:
   workflow_dispatch: # 也可以在 Actions 页面手动运行
 
@@ -16,6 +16,84 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  rust:
+    name: Rust 与 Python 行为对照
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 准备 Rust 工具链
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+
+      - name: 格式和静态检查
+        run: |
+          cargo +stable fmt --manifest-path rust/Cargo.toml --check
+          cargo +stable clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: 安装解析和桌面协议互通测试依赖
+        run: |
+          python -m pip install 'Pillow>=10.0' 'pypdf[crypto]>=5.0' 'charset-normalizer>=3.0' 'aiohttp>=3.9'
+          echo "DSBOT_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+
+      - name: 离线检查启动、三库升级、快照及还原
+        run: |
+          cargo +stable build --locked --manifest-path rust/Cargo.toml --bin dsbot
+          bin="$PWD/rust/target/debug/dsbot"
+          "$bin" --check
+          work=$(mktemp -d)
+          cp -r dsbot config.toml "$work/"
+          migration="$PWD/tools/rust_migration.py"
+          cd "$work"
+          mkdir data
+          "$bin" --init-data
+          if "$bin" --init-data; then exit 1; fi
+          python "$migration" backup data snapshot
+          python "$migration" verify snapshot
+          "$bin" --migrate
+          python "$migration" restore snapshot rollback
+          if DSBOT_TEST_APP_ID=1 "$bin" --serve; then exit 1; fi
+
+      - name: 验证 Docker 构建上下文包含嵌套源码且排除凭据和数据
+        run: |
+          probe=$(mktemp -d)
+          cp .dockerignore "$probe/"
+          mkdir -p "$probe/rust" "$probe/data"
+          cp -r rust/src "$probe/rust/"
+          touch "$probe/.env" "$probe/data/example.sqlite3"
+          docker build --network none -t dsbot-context-check -f - "$probe" <<'EOF'
+          FROM scratch
+          COPY . /context
+          CMD ["unused"]
+          EOF
+          id=$(docker create dsbot-context-check)
+          trap 'docker rm "$id" >/dev/null' EXIT
+          docker cp "$id:/context" "$probe/export"
+          diff -r -x __pycache__ "$probe/rust/src" "$probe/export/rust/src"
+          test ! -e "$probe/export/.env"
+          test ! -e "$probe/export/data/example.sqlite3"
+
+      - name: 对照对话、记忆、工具、解析子进程与 SQLite 三库读写
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python -S tests/compare_rust.py
+
+      - name: 验证以 root 启动时解析子进程先降权再读取附件
+        run: |
+          worker=$(cargo +stable test --locked --manifest-path rust/Cargo.toml --test files_worker --no-run --message-format=json |
+            python -c 'import json,sys; print(next(x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and x["target"]["name"]=="files_worker"))')
+          test -n "$worker"
+          libs=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+          docker run --rm --read-only --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges --pids-limit 64 --memory 1g \
+            -v "$worker:/worker:ro" -v "$PWD/dsbot:/project/dsbot:ro" \
+            -v "$libs:/usr/local/lib/python3.12/site-packages:ro" \
+            -e DSBOT_TEST_PYTHON=/usr/local/bin/python -e DSBOT_TEST_PROJECT=/project -e DSBOT_TEST_ROOT=1 \
+            python:3.12-slim-trixie /worker --exact root_is_dropped_and_worker_can_import_parsers
+
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest

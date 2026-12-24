@@ -1,0 +1,595 @@
+//! 对照 tests/test_budget_compaction.py、test_memory.py 和 test_review_race.py。
+use dsbot::{
+    config::AppConfig,
+    engine::{
+        Engine, Failure, Step,
+        compact::{Mode, parse_review, plan_compaction, same_name},
+    },
+    memory::MemoryOp,
+    models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage, Usage},
+    render::{render_cards, render_dm_memory},
+    settings::Scope,
+    store::{
+        CardStore, MemoryStore, Store,
+        chat::{Assignment, Conversation},
+        usage::UsageRecord,
+    },
+};
+use serde_json::json;
+
+#[path = "engine_compact/idle.rs"]
+mod idle;
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+const T: f64 = 1_791_374_400.;
+const DAY: &str = "2026-10-07";
+
+fn info() -> ChannelInfo {
+    ChannelInfo {
+        bot_name: "小D".into(),
+        channel_name: "闲聊".into(),
+        guild_name: "测试服".into(),
+        ..Default::default()
+    }
+}
+
+fn open<'a>(
+    db: &'a Store,
+    cards: &'a CardStore,
+    mem: &'a MemoryStore,
+    cfg: &'a AppConfig,
+) -> rusqlite::Result<Engine<'a>> {
+    let mut e = Engine::new(db, cfg, None)?.with_memory(cards, mem, T)?;
+    e.set_place(
+        100,
+        ChannelPlace {
+            guild_id: 1,
+            name: "闲聊".into(),
+            public: true,
+            ..Default::default()
+        },
+        "测试服",
+    )?;
+    assert!(e.register(100, 1, None, None, None)?);
+    Ok(e)
+}
+
+fn append(
+    db: &Store,
+    c: &mut Conversation,
+    author: i64,
+    line: &str,
+    origin: Option<i64>,
+) -> rusqlite::Result<()> {
+    let sid = c.next_short_id;
+    c.next_short_id += 1;
+    db.append_round(
+        c,
+        json!(format!("#{sid} 阿明：{line}")),
+        r#"{"actions":[{"type":"reply","messages":["好呀"]}]}"#,
+        &[Assignment::new(sid, sid + 500).with_author(author, "阿明")],
+        T + sid as f64,
+        origin,
+    )
+}
+
+fn seed(db: &Store, n: i64) -> rusqlite::Result<Conversation> {
+    let mut c = db.load_conversation(100, 1)?;
+    for i in 1..=n {
+        append(db, &mut c, 11, &format!("第{i}句话"), None)?;
+    }
+    Ok(c)
+}
+
+fn completed(text: &str) -> Completion {
+    Completion {
+        content: text.into(),
+        usage: Usage {
+            output: 10,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn paired_plan_preserves_six_rounds_and_delays_recent_large_input() -> Test {
+    let db = Store::in_memory()?;
+    let mut c = seed(&db, 14)?;
+    // 后几轮的两位数编号较长，按 token 数删八轮才能达到一半。
+    assert_eq!(plan_compaction(&c.turns, false), 16);
+    assert_eq!(plan_compaction(&c.turns[..12], false), 0);
+    assert_eq!(plan_compaction(&c.turns[..3], true), 0);
+    c.turns[26].content = json!("大文件".repeat(5000));
+    assert_eq!(plan_compaction(&c.turns, false), 0);
+    assert_eq!(plan_compaction(&c.turns, true), 26);
+    Ok(())
+}
+
+#[test]
+fn accepts_review_variants_and_rejects_ambiguous_names() {
+    let r=parse_review("```JSON\n{\"cards\":{\"to\":\"#2\",\"text\":\"甲\",\"name\":\" 明 \"},\"memory\":[{}, {\"add\":\"记忆\"}],\"私信记忆\":{\"remove\":3}}\n```").unwrap();
+    assert_eq!(r.cards, [(2, "甲".into(), Some("明".into()))]);
+    assert!(matches!(r.memory.as_slice(), [MemoryOp::Add { .. }]));
+    assert!(matches!(r.dm_memory.as_slice(), [MemoryOp::Delete(3)]));
+    assert!(parse_review("[{}]").is_none());
+    assert!(parse_review("没有 JSON").is_none());
+    assert!(parse_review("结果：{\"memory\":[]}。").is_some());
+    assert!(!same_name("明（同名的第 1 位）", "明", Some(2)));
+    assert!(same_name("「明」 (同名的第 2 位)", "明", Some(2)));
+    assert!(same_name("超长…", "超长昵称", None));
+}
+
+#[test]
+fn changing_privacy_twice_during_summary_rejects_stale_output() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    seed(&db, 4)?;
+    let task = e.maintain(100, &info(), Mode::Force, T + 401.)?.unwrap();
+    for enabled in [false, true] {
+        e.settings
+            .set(Scope::Guild(1), "dm_memory", &json!(enabled))?;
+    }
+    assert!(
+        e.finish_maintenance(task, Ok(completed("过时的摘要")), T + 402.)?
+            .is_none()
+    );
+    assert_eq!(db.record_turns(100)?.len(), 8);
+    assert!(db.load_conversation(100, 1)?.summary.is_none());
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
+    Ok(())
+}
+
+#[test]
+fn idle_review_versions_and_names_are_checked_and_progress_survives_restart() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut c = seed(&db, 1)?;
+    append(&db, &mut c, 12, "第二个人", None)?;
+    append(&db, &mut c, 11, "继续", None)?;
+    assert!(e.maintain(100, &info(), Mode::Due, T + 602.)?.is_none());
+    let pending = e.maintain(100, &info(), Mode::Due, T + 603.)?.unwrap();
+    assert_eq!(pending.kind(), "review");
+    assert_eq!(pending.timeout_scale(), 2.);
+    let payload = json!(pending.payload());
+    assert_eq!(payload["max_tokens"], 6000);
+    let body = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(body.contains("阿明（同名的第 1 位）（消息：#1、#3）"));
+    assert!(body.contains("阿明（同名的第 2 位）（消息：#2）"));
+    assert!(e.maintain(100, &info(), Mode::Review, T + 603.)?.is_none());
+    cards.put(1, 11, "阿明", "本人改过", "user", T + 604.)?;
+    let result = json!({"cards":[{"to":1,"text":"过时"},{"to":2,"name":"阿明（同名的第 1 位）","text":"同名误写"},
+        {"to":555,"text":"伪造"},{"to":2,"name":"阿明（同名的第 2 位）","text":"正确的卡"}],
+        "memory":[{"add":"共同的约定"},{"add":"共同的约定"}]});
+    assert!(
+        e.finish_maintenance(pending, Ok(completed(&result.to_string())), T + 605.)?
+            .is_none()
+    );
+    assert_eq!(cards.get(1, 11)?.unwrap().text, "本人改过");
+    assert_eq!(cards.get(1, 12)?.unwrap().text, "正确的卡");
+    assert_eq!(mem.entries(1)?.len(), 1);
+    assert_eq!(mem.entries(1)?[0].origin, Some(1));
+    assert_eq!(
+        db.load_conversation(100, 1)?.reviewed_upto,
+        c.turns.last().unwrap().id
+    );
+    drop(e);
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    assert!(e.maintain(100, &info(), Mode::Review, T + 900.)?.is_none());
+    assert_eq!(db.count_usage(DAY, 1, "review")?, 1);
+    Ok(())
+}
+
+#[test]
+fn private_room_requires_explicit_scope_and_does_not_revisit_disabled_turns() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    e.set_place(
+        100,
+        ChannelPlace {
+            guild_id: 1,
+            public: false,
+            private_thread: true,
+            parent_id: Some(50),
+            ..Default::default()
+        },
+        "测试服",
+    )?;
+    e.settings.set(Scope::Channel(50), "cards", &json!(true))?;
+    let mut c = seed(&db, 3)?;
+    assert!(e.maintain(100, &info(), Mode::Review, T + 600.)?.is_none());
+    e.settings.set(Scope::Channel(100), "cards", &json!(true))?;
+    append(&db, &mut c, 11, "新消息", None)?;
+    let task = e.maintain(100, &info(), Mode::Review, T + 1300.)?.unwrap();
+    let body = json!(task.payload())["messages"][1]["content"].to_string();
+    assert!(body.contains("新消息") && !body.contains("第1句话") && !body.contains("【长期记忆】"));
+    e.settings
+        .set(Scope::Channel(100), "cards", &json!(false))?;
+    drop(e.finish_maintenance(
+        task,
+        Ok(completed(r#"{"cards":{"to":4,"text":"撤回后不可写"}}"#)),
+        T + 1301.,
+    )?);
+    assert!(cards.get(1, 11)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn summary_filters_cards_and_dm_and_reviews_only_removed_words() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let c = seed(&db, 14)?;
+    let mut protected = render_cards(&[("阿明".into(), Some("不复述的人设卡".into()))]);
+    protected.extend(render_dm_memory("阿明", &["不复述的私信".into()]));
+    protected.push("#1 阿明：第1句话".into());
+    db.update_turn(c.turns[0].id, &json!(protected.join("\n")))?;
+    let task = e.maintain(100, &info(), Mode::Compact, T + 600.)?.unwrap();
+    assert_eq!(task.kind(), "summary");
+    let payload = json!(task.payload());
+    assert!(payload.get("response_format").is_none());
+    let text = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(text.contains("第1句话") && !text.contains("第14句话") && !text.contains("不复述"));
+    let next = e
+        .finish_maintenance(task, Ok(completed(&"好".repeat(1600))), T + 601.)?
+        .unwrap();
+    let saved = db.load_conversation(100, 1)?;
+    assert!(saved.turns.len() >= 12 && saved.turns.len() < 28);
+    assert_eq!(
+        saved.summary.unwrap().chars().count(),
+        cfg.engine.summary_max_chars * 2
+    );
+    assert_eq!(next.kind(), "review");
+    let body = json!(next.payload())["messages"][1]["content"].to_string();
+    assert!(body.contains("第1句话") && !body.contains("第14句话") && !body.contains("不复述"));
+    drop(e.finish_maintenance(
+        next,
+        Ok(completed(r#"{"memory":{"add":"原话里挑出来的"}}"#)),
+        T + 602.,
+    )?);
+    assert_eq!(mem.entries(1)?[0].text, "原话里挑出来的");
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
+    Ok(())
+}
+
+#[test]
+fn no_compaction_on_error_cancel_or_superseded_history() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let c = seed(&db, 4)?;
+    let task = e.maintain(100, &info(), Mode::Force, T + 400.)?.unwrap();
+    assert!(
+        e.finish_maintenance(task, Err(Failure::Cancelled(None)), T + 401.)?
+            .is_none()
+    );
+    let task = e.maintain(100, &info(), Mode::Force, T + 402.)?.unwrap();
+    assert!(
+        e.finish_maintenance(task, Ok(completed(" ")), T + 403.)?
+            .is_none()
+    );
+    let task = e.maintain(100, &info(), Mode::Force, T + 404.)?.unwrap();
+    db.update_turn(c.turns[0].id, &json!("撤回后"))?;
+    assert!(
+        e.finish_maintenance(task, Ok(completed("过时的摘要")), T + 405.)?
+            .is_none()
+    );
+    assert_eq!(db.record_turns(100)?.len(), 8);
+    assert!(db.load_conversation(100, 1)?.summary.is_none());
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 2);
+    Ok(())
+}
+
+#[test]
+fn mention_during_review_proceeds_but_reset_invalidates_old_result() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    seed(&db, 3)?;
+    let task = e.maintain(100, &info(), Mode::Review, T + 600.)?.unwrap();
+    e.handle_message(
+        IncomingMessage {
+            message_id: 600,
+            guild_id: 1,
+            channel_id: 100,
+            author_id: 11,
+            author_name: "阿明".into(),
+            text: "在吗".into(),
+            mentions_bot: true,
+            ..Default::default()
+        },
+        T + 601.,
+    )?;
+    let Step::Request(chat) = e.start(100, &info(), T + 601.)? else {
+        panic!("复查不应阻塞点名")
+    };
+    drop(e.finish(chat, Ok(completed("在的")), T + 602.)?);
+    e.reset_channel(100)?;
+    assert!(
+        e.finish_maintenance(
+            task,
+            Ok(completed(r#"{"memory":{"add":"已撤回"}}"#)),
+            T + 603.
+        )?
+        .is_none()
+    );
+    assert!(mem.entries(1)?.is_empty());
+    assert!(db.record_turns(100)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn transient_outages_back_off_and_three_timeouts_abandon_a_batch() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let c = seed(&db, 3)?;
+    let first = e.maintain(100, &info(), Mode::Due, T + 605.)?.unwrap();
+    drop(e.finish_maintenance(
+        first,
+        Err(Failure::Rejected {
+            status: Some(503),
+            usage: None,
+        }),
+        T + 606.,
+    )?);
+    assert!(e.maintain(100, &info(), Mode::Due, T + 1805.)?.is_none());
+    let mut now = T + 1806.;
+    for wait in [2400., 4800., 9600.] {
+        let task = e.maintain(100, &info(), Mode::Due, now)?.unwrap();
+        drop(e.finish_maintenance(task, Err(Failure::Timeout), now + 1.)?);
+        now += wait + 1.;
+    }
+    assert_eq!(
+        db.load_conversation(100, 1)?.reviewed_upto,
+        c.turns.last().unwrap().id
+    );
+    assert_eq!(db.count_usage(DAY, 1, "review")?, 4);
+    Ok(())
+}
+
+fn spent(db: &Store, cost: f64) -> rusqlite::Result<i64> {
+    db.record_usage(&UsageRecord {
+        ts: T,
+        day: DAY,
+        guild_id: 1,
+        channel_id: 100,
+        kind: "mention",
+        outcome: "reply",
+        tokens: Usage::default(),
+        cost,
+    })
+}
+
+#[test]
+fn compacted_words_wait_for_tomorrows_budget_without_replaying_summary() -> Test {
+    let (db, cards, mem, mut cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    cfg.pricing.output = 1.;
+    cfg.pricing.cache_hit = 0.;
+    cfg.pricing.cache_miss = 0.;
+    cfg.pricing.offpeak_factor = 1.;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(1.))?;
+    seed(&db, 4)?;
+    spent(&db, 1.9985)?;
+    assert!(e.maintain(100, &info(), Mode::Review, T + 601.)?.is_none());
+    let summary = e.maintain(100, &info(), Mode::Force, T + 602.)?.unwrap();
+    let mut response = completed("旧摘要");
+    response.usage.output = 2000;
+    assert!(
+        e.finish_maintenance(summary, Ok(response), T + 603.)?
+            .is_none()
+    );
+    assert!(e.maintain(100, &info(), Mode::Force, T + 604.)?.is_none());
+    let next = e.maintain(100, &info(), Mode::Due, T + 86400.)?.unwrap();
+    assert_eq!(next.kind(), "review");
+    assert!(json!(next.payload()).to_string().contains("第1句话"));
+    drop(e.finish_maintenance(
+        next,
+        Ok(completed(r#"{"memory":{"add":"补记"}}"#)),
+        T + 86401.,
+    )?);
+    assert_eq!(mem.entries(1)?.len(), 1);
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
+    assert_eq!(db.count_usage(DAY, 1, "review")?, 0);
+    Ok(())
+}
+
+#[test]
+fn due_uses_the_actual_prompt_tokens_and_never_sends_twice() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    seed(&db, 3)?;
+    e.handle_message(
+        IncomingMessage {
+            message_id: 900,
+            guild_id: 1,
+            channel_id: 100,
+            author_id: 11,
+            author_name: "阿明".into(),
+            text: "还在吗".into(),
+            mentions_bot: true,
+            ..Default::default()
+        },
+        T + 601.,
+    )?;
+    let Step::Request(chat) = e.start(100, &info(), T + 601.)? else {
+        panic!()
+    };
+    let mut answer = completed("在的");
+    answer.usage.prompt_tokens = 120_000;
+    drop(e.finish(chat, Ok(answer), T + 602.)?);
+    let task = e.maintain(100, &info(), Mode::Due, T + 602.)?.unwrap();
+    assert_eq!(task.kind(), "summary");
+    assert!(e.maintain(100, &info(), Mode::Due, T + 602.)?.is_none());
+    let next = e
+        .finish_maintenance(task, Ok(completed("压缩过")), T + 604.)?
+        .unwrap();
+    assert_eq!(next.kind(), "review");
+    drop(e.finish_maintenance(next, Ok(completed("{}")), T + 607.)?);
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
+    assert_eq!(db.count_usage(DAY, 1, "review")?, 1);
+    assert!(e.maintain(100, &info(), Mode::Due, T + 608.)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn group_memories_are_read_only_when_owned_elsewhere_and_regrouping_cancels_pending_writes() -> Test
+{
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    db.join_group(1, -1, T)?;
+    db.join_group(2, -1, T)?;
+    let other = mem.add(-1, "另一服的决定", "user", T, Some(2))?;
+    let ours = mem.add(-1, "本服的决定", "user", T, Some(1))?;
+    let mut c = seed(&db, 3)?;
+    let task = e.maintain(100, &info(), Mode::Review, T + 605.)?.unwrap();
+    let merge = json!({"memory":[{"edit":other,"text":"合并"},{"delete":ours}]});
+    drop(e.finish_maintenance(task, Ok(completed(&merge.to_string())), T + 606.)?);
+    assert_eq!(mem.get(-1, other)?.unwrap().text, "另一服的决定");
+    assert_eq!(mem.get(-1, ours)?.unwrap().text, "本服的决定");
+    append(&db, &mut c, 11, "组变更", None)?;
+    let task = e.maintain(100, &info(), Mode::Review, T + 700.)?.unwrap();
+    db.join_group(1, -2, T + 701.)?;
+    db.join_group(1, -1, T + 702.)?;
+    drop(e.finish_maintenance(
+        task,
+        Ok(completed(r#"{"memory":{"add":"旧编号"}}"#)),
+        T + 703.,
+    )?);
+    assert_eq!(mem.entries(-1)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn dm_review_keeps_sensitive_facts_out_of_cards_and_public_memory() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut dm_info = info();
+    dm_info.dm_user = Some(11);
+    e.move_dm(200, 11, 1)?;
+    assert!(e.register(200, 1, None, None, Some(11))?);
+    let mut c = db.load_conversation(200, 1)?;
+    append(&db, &mut c, 11, "这是一个私密约定", None)?;
+    let task = e.maintain(200, &dm_info, Mode::Review, T + 605.)?.unwrap();
+    let result = json!({"cards":{"to":1,"text":"这是一个私密约定"},"memory":[{"add":"这是一个私密约定"}],
+    "dm_memory":{"add":"这是一个私密约定","sensitive":true}});
+    drop(e.finish_maintenance(task, Ok(completed(&result.to_string())), T + 606.)?);
+    assert!(cards.get(1, 11)?.is_none());
+    assert!(mem.entries(1)?.is_empty());
+    assert!(mem.dm_entries(11)?[0].sensitive);
+    append(&db, &mut c, 11, "清除前", None)?;
+    let task = e.maintain(200, &dm_info, Mode::Review, T + 607.)?.unwrap();
+    e.clear_dm_memory(11, T + 608.)?;
+    drop(e.finish_maintenance(task, Ok(completed(&result.to_string())), T + 609.)?);
+    assert!(mem.dm_entries(11)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn linked_channels_keep_independent_budgets_and_progress_by_origin() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let (key, _) = db.link_channels((100, 1, "闲聊"), (200, 2, "大厅"), T)?;
+    e.set_place(
+        200,
+        ChannelPlace {
+            guild_id: 2,
+            name: "大厅".into(),
+            public: true,
+            ..Default::default()
+        },
+        "另一服",
+    )?;
+    assert!(e.register(200, 2, None, None, None)?);
+    let mut c = db.load_conversation(key, 0)?;
+    append(&db, &mut c, 11, "甲服", Some(100))?;
+    append(&db, &mut c, 21, "乙服", Some(200))?;
+    append(&db, &mut c, 11, "甲服继续", Some(100))?;
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(0.))?;
+    let task = e.maintain(100, &info(), Mode::Review, T + 605.)?.unwrap();
+    let user = json!(task.payload())["messages"][1]["content"].to_string();
+    assert_eq!(task.channel(), 200);
+    assert!(user.contains("乙服") && !user.contains("甲服"));
+    drop(e.finish_maintenance(
+        task,
+        Ok(completed(r#"{"memory":{"add":"乙的记忆"}}"#)),
+        T + 606.,
+    )?);
+    assert_eq!(db.load_conversation(key, 0)?.reviewed_upto, 0);
+    assert_eq!(mem.entries(2)?[0].text, "乙的记忆");
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(1.))?;
+    let task = e.maintain(100, &info(), Mode::Review, T + 607.)?.unwrap();
+    let user = json!(task.payload())["messages"][1]["content"].to_string();
+    assert!(user.contains("甲服继续") && !user.contains("乙服"));
+    assert!(
+        e.finish_maintenance(task, Ok(completed("{}")), T + 608.)?
+            .is_none()
+    );
+    assert_eq!(
+        db.load_conversation(key, 0)?.reviewed_upto,
+        c.turns.last().unwrap().id
+    );
+    assert_eq!(db.count_usage(DAY, 1, "review")?, 1);
+    assert_eq!(db.count_usage(DAY, 2, "review")?, 1);
+    Ok(())
+}

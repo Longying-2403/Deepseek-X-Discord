@@ -1,0 +1,522 @@
+//! 在打字等待之后才决定是否引用和提醒用户。模型不能直接指定 Discord 消息 ID。
+use super::{
+    Engine,
+    channel::{Lease, sql_id},
+    proactive::{Mode, Policy},
+    reminders::Card,
+    round::Round,
+};
+use crate::{
+    actions::{Action, MAX_MESSAGES_PER_ROUND, Target},
+    config::EngineConfig,
+    prompts::DM_LIMIT_TEXT,
+    textutil::typing_delay,
+};
+use rusqlite::{Error, Result};
+use std::collections::{HashSet, VecDeque};
+
+#[derive(Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase", tag = "kind")]
+pub enum Outgoing {
+    Text {
+        text: String,
+        reply_to: Option<u64>,
+        ping: bool,
+    },
+    React {
+        message_id: u64,
+        emoji: String,
+    },
+    Sticker {
+        name: String,
+        reply_to: Option<u64>,
+        ping: bool,
+    },
+    File {
+        filename: String,
+        #[serde(skip_serializing)]
+        data: Vec<u8>,
+        reply_to: Option<u64>,
+        ping: bool,
+    },
+    Card {
+        text: String,
+        confirm: Option<i64>,
+    },
+}
+
+enum Sent {
+    Text,
+    Sticker,
+    File,
+    React,
+    Notice(u64),
+    Card(Option<i64>),
+}
+
+struct Item {
+    message: Outgoing,
+    sent: Sent,
+    // 多段回复只引用第一条，但后续各段仍然依赖同一个未被删除的目标。
+    depends_on: Option<u64>,
+    auto_dm: bool,
+    delay: f64,
+}
+
+struct Attempt {
+    ping: Option<u64>,
+}
+
+pub struct Outbox {
+    lease: Box<Lease>,
+    mode: Mode,
+    queue: VecDeque<Item>,
+    // 收到回执才移走队首。被 REST 提交前校验拦下时可以原样重新检查。
+    pending: Option<Attempt>,
+    pinged: HashSet<u64>,
+    // 多条消息共享同一轮的按名提醒额度，引用提醒仍单独计算。
+    pub(crate) name_pings_left: usize,
+    // REST 排队时名字已变，不可将这条消息重新指向同名的另一个人。
+    pub(crate) skip_links: bool,
+    attempted: bool,
+    spoke: bool,
+    reacted: bool,
+    failed_sticker: bool,
+    upload_failure: Option<bool>,
+    prepared_at: f64,
+    fallback: Option<u64>,
+}
+
+impl Outbox {
+    pub(crate) fn guard(&self) -> super::DispatchGuard {
+        self.lease.guard()
+    }
+
+    pub(super) fn new(lease: Lease, mode: Mode) -> Self {
+        Self {
+            lease: Box::new(lease),
+            mode,
+            queue: VecDeque::new(),
+            pending: None,
+            pinged: HashSet::new(),
+            name_pings_left: if mode == Mode::Mention { 3 } else { 0 },
+            skip_links: false,
+            attempted: false,
+            spoke: false,
+            reacted: false,
+            failed_sticker: false,
+            upload_failure: None,
+            prepared_at: 0.,
+            fallback: None,
+        }
+    }
+    pub fn channel(&self) -> u64 {
+        self.lease.room.id
+    }
+
+    /// 适配器先等待该时长，再请求下一项。等待期间仍然可以向引擎投递事件。
+    pub fn delay(&self) -> Option<f64> {
+        self.queue
+            .get(usize::from(self.pending.is_some()))
+            .map(|item| item.delay)
+    }
+
+    /// 每段只模拟一次打字。完成等待后断线重连时直接复核授权。
+    pub(crate) fn take_delay(&mut self) -> Option<f64> {
+        self.queue
+            .front_mut()
+            .map(|item| std::mem::take(&mut item.delay))
+    }
+
+    /// 仅当 REST 提交前的校验明确拦下请求时调用。保留原目标和引用规则。
+    pub(crate) fn unsubmitted(&mut self) -> Result<()> {
+        self.pending.take().ok_or(Error::InvalidQuery)?;
+        Ok(())
+    }
+
+    pub(super) fn react(&mut self, mid: u64, emoji: &str) {
+        self.queue.push_back(Item {
+            message: Outgoing::React {
+                message_id: mid,
+                emoji: emoji.to_owned(),
+            },
+            sent: Sent::React,
+            depends_on: Some(mid),
+            auto_dm: false,
+            delay: 0.,
+        });
+    }
+
+    pub(super) fn notice(&mut self, mid: u64) {
+        self.queue.push_back(Item {
+            message: Outgoing::Text {
+                text: DM_LIMIT_TEXT.into(),
+                reply_to: None,
+                ping: false,
+            },
+            sent: Sent::Notice(mid),
+            depends_on: Some(mid),
+            auto_dm: false,
+            delay: 0.,
+        });
+    }
+
+    pub(super) fn responses(
+        round: Round,
+        ec: &EngineConfig,
+        actions: Vec<Action>,
+        cards: Vec<Card>,
+        at: f64,
+    ) -> Self {
+        enum Body {
+            Text(String),
+            Sticker(String),
+            File(Vec<u8>, String),
+        }
+        let mut out = Self::new(round.lease, round.mode);
+        out.prepared_at = at;
+        let mut files = round.tools.outgoing;
+        let mid = |sid: i32| {
+            round
+                .messages
+                .get(&i64::from(sid))
+                .and_then(|n| u64::try_from(*n).ok())
+        };
+        let last = round.targets.last().copied();
+        out.fallback = last.and_then(mid);
+        let mut count = 0;
+        let mut push = |out: &mut Self, target: Target, first: bool, body: Body| {
+            if count >= MAX_MESSAGES_PER_ROUND {
+                return;
+            }
+            let to = target.to.or(last);
+            let depends_on = to.and_then(mid);
+            let reply_to = if first { depends_on } else { None };
+            let ping = first && to.is_some_and(|sid| round.targets.contains(&sid));
+            let auto_dm =
+                out.lease.room.dm.is_some() && !target.quote && (target.to.is_none() || to == last);
+            let mut delay = match &body {
+                Body::Text(text) => typing_delay(
+                    text,
+                    ec.typing_chars_per_second,
+                    ec.typing_min_seconds,
+                    ec.typing_max_seconds,
+                ),
+                Body::Sticker(_) | Body::File(..) => ec.typing_min_seconds,
+            };
+            if count == 0 {
+                delay = (delay - (at - round.started).max(0.)).max(0.5);
+            }
+            count += 1;
+            let (message, sent) = match body {
+                Body::Text(text) => (
+                    Outgoing::Text {
+                        text,
+                        reply_to,
+                        ping,
+                    },
+                    Sent::Text,
+                ),
+                Body::Sticker(name) => (
+                    Outgoing::Sticker {
+                        name,
+                        reply_to,
+                        ping,
+                    },
+                    Sent::Sticker,
+                ),
+                Body::File(data, filename) => (
+                    Outgoing::File {
+                        filename,
+                        data,
+                        reply_to,
+                        ping,
+                    },
+                    Sent::File,
+                ),
+            };
+            out.queue.push_back(Item {
+                message,
+                sent,
+                depends_on,
+                auto_dm,
+                delay,
+            });
+        };
+        for action in actions {
+            match action {
+                Action::React {
+                    to: Some(sid),
+                    emoji,
+                } => {
+                    if let Some(id) = mid(sid) {
+                        out.react(id, &emoji);
+                    }
+                }
+                Action::Reply { target, messages } => {
+                    for (i, text) in messages.into_iter().enumerate() {
+                        push(&mut out, target, i == 0, Body::Text(text));
+                    }
+                }
+                Action::Sticker { target, name } => {
+                    push(&mut out, target, true, Body::Sticker(name))
+                }
+                Action::Meme { target, .. } | Action::Pick { target, .. } => {
+                    // 仅消费本轮已校验成功的文件，模型提供的名称不作为发送文件名。
+                    if let Some((data, filename)) = files.pop_front() {
+                        push(&mut out, target, true, Body::File(data, filename));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for card in cards {
+            out.queue.push_back(Item {
+                message: Outgoing::Card {
+                    text: card.text,
+                    confirm: card.confirm,
+                },
+                sent: Sent::Card(card.confirm),
+                depends_on: None,
+                auto_dm: false,
+                delay: 0.,
+            });
+        }
+        out
+    }
+}
+
+impl Engine<'_> {
+    /// 正常停机时移除尚未提交的确认卡，避免重启后让用户等待从未发出的确认按钮。
+    pub(crate) fn cancel_outbox(&self, out: &mut Outbox) -> Result<()> {
+        out.pending = None;
+        for item in out.queue.drain(..) {
+            if let Sent::Card(Some(id)) = item.sent {
+                self.reminders.card_failed(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 取出一条待发消息。调用方必须先确认上一条的发送结果。普通正文不开放任意 @ 提及。
+    pub fn next_send(&self, out: &mut Outbox) -> Result<Option<Outgoing>> {
+        if out.pending.is_some() {
+            return Err(Error::InvalidQuery);
+        }
+        if !self.live(&out.lease)? {
+            self.cancel_outbox(out)?;
+            return Ok(None);
+        }
+        let st = &self.channels[&out.channel()];
+        while let Some(item) = out.queue.front() {
+            if item.depends_on.is_some_and(|mid| st.deleted.contains(&mid)) {
+                out.queue.pop_front();
+                continue;
+            }
+            let mut message = item.message.clone();
+            let mut attempt = Attempt { ping: None };
+            if let Outgoing::Text { reply_to, ping, .. }
+            | Outgoing::File { reply_to, ping, .. }
+            | Outgoing::Sticker { reply_to, ping, .. } = &mut message
+            {
+                if item.auto_dm && !st.queue.messages.iter().any(|m| !m.is_bot) {
+                    *reply_to = None;
+                }
+                *ping = *ping && reply_to.is_some_and(|mid| !out.pinged.contains(&mid));
+                if *ping {
+                    attempt.ping = *reply_to;
+                }
+            }
+            out.pending = Some(attempt);
+            return Ok(Some(message));
+        }
+        Ok(None)
+    }
+
+    pub fn acknowledge(&mut self, out: &mut Outbox, success: bool) -> Result<()> {
+        let attempt = out.pending.take().ok_or(Error::InvalidQuery)?;
+        out.skip_links = false;
+        if let Some(mid) = attempt.ping {
+            out.pinged.insert(mid);
+        }
+        match out.queue.pop_front().ok_or(Error::InvalidQuery)?.sent {
+            Sent::Text => {
+                out.attempted = true;
+                out.spoke |= success;
+            }
+            Sent::React => out.reacted |= success,
+            media @ (Sent::Sticker | Sent::File) => {
+                if matches!(media, Sent::File) {
+                    *out.upload_failure.get_or_insert(false) |= !success;
+                }
+                out.failed_sticker |= !success;
+                out.spoke |= success;
+            }
+            Sent::Card(Some(id)) if !success => self.reminders.card_failed(id)?,
+            Sent::Notice(mid) if !success => out.react(mid, "💤"),
+            _ => {}
+        }
+        if out.queue.is_empty() && self.live(&out.lease)? {
+            // 一轮只计一次。连着两轮传图失败时，暂停半小时，避免重复消耗找图次数。
+            if let Some(failed) = out.upload_failure.take() {
+                let st = self.channels.get_mut(&out.channel()).unwrap();
+                if failed && st.last_upload_failed {
+                    st.media_blocked_until = out.prepared_at + 1800.;
+                    st.last_upload_failed = false;
+                } else {
+                    st.last_upload_failed = failed;
+                }
+            }
+            if out.failed_sticker
+                && !out.spoke
+                && !out.reacted
+                && let Some(mid) = out.fallback.take()
+            {
+                out.react(mid, "👍");
+            }
+            if out.attempted || out.spoke {
+                let room = out.lease.room;
+                let view = self.settings.view(room.context());
+                let policy = Policy::new(
+                    self.store,
+                    self.cfg,
+                    &view,
+                    sql_id(room.id)?,
+                    room.dm.is_some(),
+                )?;
+                self.channels
+                    .get_mut(&room.id)
+                    .unwrap()
+                    .schedule
+                    .sent(&policy, out.mode, out.spoke)?;
+                out.attempted = false;
+            }
+            if out.queue.is_empty() {
+                self.channels.get_mut(&out.channel()).unwrap().busy = std::rc::Weak::new();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::AppConfig,
+        engine::Step,
+        models::{ChannelInfo, IncomingMessage},
+        store::Store,
+    };
+
+    const NOW: f64 = 1_791_374_400.;
+
+    fn round(engine: &mut Engine<'_>, private: bool) -> Result<Round> {
+        engine.handle_message(
+            IncomingMessage {
+                message_id: 70,
+                channel_id: 100,
+                guild_id: 1,
+                author_id: 11,
+                author_name: "甲".into(),
+                text: "发张图片".into(),
+                private,
+                mentions_bot: !private,
+                ..Default::default()
+            },
+            NOW,
+        )?;
+        let info = ChannelInfo {
+            dm_user: private.then_some(11),
+            dm_with: private.then(|| "甲".into()),
+            ..Default::default()
+        };
+        let Step::Request(req) = engine.start(100, &info, NOW + 5.)? else {
+            panic!("预期一次对话请求");
+        };
+        // 直接构造发送队列时也要像 Engine::commit 一样消费本轮消息。
+        engine
+            .channels
+            .get_mut(&100)
+            .unwrap()
+            .queue
+            .messages
+            .clear();
+        Ok(req.round)
+    }
+
+    #[test]
+    fn files_keep_order_skip_binary_serialization_and_share_ping_and_limit() -> Result<()> {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = Engine::new(&db, &cfg, None)?;
+        let mut round = round(&mut e, false)?;
+        round.tools.outgoing.extend([
+            (vec![11], "meme.gif".into()),
+            (vec![22], "image.jpg".into()),
+        ]);
+        let target = Target::default();
+        let actions = vec![
+            Action::Meme {
+                target,
+                name: "本地名".into(),
+            },
+            Action::Pick { target, image: 1 },
+            Action::Reply {
+                target,
+                messages: vec!["文字".into(); MAX_MESSAGES_PER_ROUND],
+            },
+        ];
+        let mut out = Outbox::responses(round, &cfg.engine, actions, Vec::new(), NOW + 6.);
+        for (bytes, name, notify) in [(11, "meme.gif", true), (22, "image.jpg", false)] {
+            let file = e.next_send(&mut out)?.unwrap();
+            assert!(serde_json::json!(file).get("data").is_none());
+            assert!(
+                matches!(file, Outgoing::File { data, filename, reply_to: Some(70), ping }
+                if data == [bytes] && filename == name && ping == notify)
+            );
+            e.acknowledge(&mut out, true)?;
+        }
+        for _ in 2..MAX_MESSAGES_PER_ROUND {
+            assert!(matches!(
+                e.next_send(&mut out)?,
+                Some(Outgoing::Text { ping: false, .. })
+            ));
+            e.acknowledge(&mut out, true)?;
+        }
+        assert!(e.next_send(&mut out)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_file_in_dm_avoids_quote_and_reacts_once() -> Result<()> {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = Engine::new(&db, &cfg, None)?;
+        let mut round = round(&mut e, true)?;
+        round
+            .tools
+            .outgoing
+            .push_back((vec![11], "image.jpg".into()));
+        let actions = vec![Action::Pick {
+            target: Target::default(),
+            image: 1,
+        }];
+        let mut out = Outbox::responses(round, &cfg.engine, actions, Vec::new(), NOW + 6.);
+        assert!(matches!(
+            e.next_send(&mut out)?,
+            Some(Outgoing::File {
+                reply_to: None,
+                ping: false,
+                ..
+            })
+        ));
+        e.acknowledge(&mut out, false)?;
+        assert!(
+            matches!(e.next_send(&mut out)?, Some(Outgoing::React { message_id: 70, emoji }) if emoji == "👍")
+        );
+        e.acknowledge(&mut out, false)?;
+        assert!(e.next_send(&mut out)?.is_none());
+        Ok(())
+    }
+}

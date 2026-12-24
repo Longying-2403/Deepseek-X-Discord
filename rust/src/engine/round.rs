@@ -1,0 +1,503 @@
+//! 构造一个频道的一次请求。等待响应时不持有数据库事务或引擎的可变借用。
+use super::{
+    Engine, Outbox, Request, Step,
+    budget::{Call, Limits},
+    channel::{Lease, Room, same_home, sql_id},
+    memory::{self, MemoryRound},
+    proactive::{Mode, Policy},
+    sharing::Shared,
+    sync::SyncContext,
+};
+use crate::{
+    config::AppConfig,
+    llm::{RequestOptions, Thinking, build_messages},
+    models::{ChannelInfo, ChatMessage, IncomingMessage, Role},
+    prompts::{DM_PROMPT_MAX_CHARS, SystemPrompt, build_system_prompt},
+    render::{RoundOptions, neutralize, neutralize_record, render_round},
+    store::{Store, chat::Conversation},
+    textutil::one_line,
+};
+use rusqlite::{Error, Result};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub(super) struct Round {
+    pub tools: super::tools::RoundTools,
+    pub lease: Lease,
+    pub mode: Mode,
+    pub conv: Conversation,
+    pub numbered: Vec<(i32, IncomingMessage)>,
+    pub targets: Vec<i32>,
+    pub messages: BTreeMap<i64, i64>,
+    pub stickers: Vec<String>,
+    pub notes: Vec<i64>,
+    pub reminder_notes: usize,
+    pub edits: Vec<(u64, String)>,
+    pub started: f64,
+    pub owner: bool,
+    pub retried: bool,
+    pub sync: SyncContext,
+    pub memory: MemoryRound,
+    pub shared: Shared,
+    pub bot_name: String,
+    pub rewrite: Option<Vec<crate::actions::Action>>,
+    pub lookup: Option<(Value, String)>,
+    pub thinking: Thinking,
+}
+
+impl Round {
+    pub fn kind(&self) -> &'static str {
+        if self.mode == Mode::Mention {
+            "mention"
+        } else {
+            "proactive"
+        }
+    }
+    pub fn options(&self, cfg: &AppConfig, thinking: Thinking) -> RequestOptions {
+        let mut options = RequestOptions::for_chat(self.lease.room.guild, thinking, &cfg.engine);
+        if self.owner {
+            options.max_tokens = options.max_tokens.map(|n| n.saturating_add(4000).min(8000));
+        }
+        options
+    }
+}
+
+fn prompt(
+    store: &Store,
+    cfg: &AppConfig,
+    room: Room,
+    info: &ChannelInfo,
+    view: &crate::settings::View<'_, &Store>,
+    summary: Option<String>,
+) -> Result<SystemPrompt> {
+    let ec = &cfg.engine;
+    let (dm_with, dm_prompt) = if let Some(uid) = room.dm {
+        let name = neutralize(&one_line(info.dm_with.as_deref().unwrap_or("对方"), 32));
+        let pref = store.dm_prompt(sql_id(uid)?, sql_id(room.guild)?)?;
+        (
+            Some(name),
+            neutralize_record(&pref.chars().take(DM_PROMPT_MAX_CHARS).collect::<String>()),
+        )
+    } else {
+        (None, String::new())
+    };
+    let stickers = info
+        .stickers
+        .iter()
+        .take(ec.sticker_list_limit)
+        .map(|s| neutralize(&one_line(s, 30)))
+        .collect();
+    Ok(SystemPrompt {
+        name: neutralize(&one_line(&info.bot_name, 40)),
+        channel: neutralize(&one_line(&info.channel_name, 60)),
+        guild: neutralize(&one_line(&info.guild_name, 60)),
+        persona: view
+            .get("persona")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        summary,
+        dm_with,
+        dm_prompt,
+        emojis: info
+            .emojis
+            .iter()
+            .take(ec.emoji_list_limit)
+            .cloned()
+            .collect(),
+        more_emojis: info.emojis.len().saturating_sub(ec.emoji_list_limit),
+        stickers,
+        more_stickers: info.stickers.len().saturating_sub(ec.sticker_list_limit),
+        memory_max: ec.memory_max_entries,
+        entry_max: ec.memory_entry_chars,
+        card_max: ec.card_max_chars,
+        dm_memory_max: ec.dm_memory_max_entries,
+        dm_entry_max: ec.dm_memory_entry_chars,
+        remind: view.get("reminders").and_then(Value::as_bool) == Some(true),
+        ..Default::default()
+    })
+}
+
+impl<'a> Engine<'a> {
+    pub(super) fn memory_env<'b>(
+        &'b self,
+        room: Room,
+        sync: &SyncContext,
+        view: &'b crate::settings::View<'_, &Store>,
+        at: f64,
+    ) -> memory::Env<'b> {
+        memory::Env {
+            store: self.store,
+            cards: self.cards,
+            memory: self.memory,
+            cfg: self.cfg,
+            view,
+            guild: room.guild as i64,
+            channel: room.id as i64,
+            dm: room.dm.map(|uid| uid as i64),
+            synced: sync.origin.is_some(),
+            foreign: sync.foreign,
+            guild_names: &self.guild_names,
+            now: at,
+        }
+    }
+
+    /// 每次收到消息或 tick 时可调用。未到时间、同频道仍在处理或没有新消息时不预留模型费用。
+    pub fn start(&mut self, channel: u64, info: &ChannelInfo, at: f64) -> Result<Step<'a>> {
+        let Some(room) = self.channels.get(&channel).map(|st| st.room) else {
+            return Ok(Step::Idle);
+        };
+        if !self.allowed(room)?
+            || !same_home(self.store, room)?
+            || (info.dm_user.is_some() && info.dm_user != room.dm)
+        {
+            self.channels.get_mut(&channel).unwrap().clear();
+            return Ok(Step::Idle);
+        }
+        let cid = sql_id(channel)?;
+        let gid = sql_id(room.guild)?;
+        self.refresh_privacy(at)?;
+        let access = self.access(room)?;
+        if self.maintenance.busy(access.key)
+            || access.key < 0
+                && self.store.sync_members(access.key)?.iter().any(|&id| {
+                    self.channels
+                        .get(&(id as u64))
+                        .is_some_and(|st| st.busy.strong_count() > 0)
+                })
+        {
+            return Ok(Step::Idle);
+        }
+        if !info.guild_name.is_empty() {
+            self.guild_names
+                .entry(gid)
+                .or_insert_with(|| info.guild_name.clone());
+        }
+        let private = room.dm.is_some();
+        let ec = &self.cfg.engine;
+        let view = self.settings.view(room.context());
+        let st = self.channels.get_mut(&channel).unwrap();
+        if st.busy.strong_count() > 0 {
+            return Ok(Step::Idle);
+        }
+        st.queue
+            .prune(at - ec.pending_max_age_seconds, ec.max_pending_messages);
+        let policy = Policy::new(self.store, self.cfg, &view, cid, private)?;
+        let mode = if st.queue.messages.iter().any(|m| m.trigger) {
+            if let Some(until) = st.queue.wait_until(private, st.typing).filter(|&t| t > at) {
+                return Ok(Step::WaitUntil(until));
+            }
+            Mode::Mention
+        } else {
+            if at < st.error_until || at < self.paused_until {
+                return Ok(Step::Idle);
+            }
+            let Some(mode) = st
+                .schedule
+                .ready(&policy, &st.queue.messages, at, (self.roll)())?
+            else {
+                return Ok(Step::Idle);
+            };
+            mode
+        };
+        let limits = Limits::from_settings(&self.settings, room.context())?;
+        let (over, hard) = self.budget.over(gid, limits, at)?;
+        let owner = st.queue.messages.iter().any(|m| m.from_owner && m.trigger);
+        if hard
+            || at < self.paused_until
+            || (mode != Mode::Mention && over)
+            || (private && !owner && (over || self.budget.dm_over(cid, limits, at)?))
+        {
+            let lease = st.reserve(access);
+            return self.blocked(lease, mode, owner, at, hard || at < self.paused_until);
+        }
+
+        let mut sync = self.sync_context(room)?;
+        if sync.origin.is_some() {
+            if mode == Mode::Mention {
+                self.absorb_others(channel, at)?;
+            }
+            self.past_digest(&mut sync, &info.bot_name)?;
+        }
+        let view = self.settings.view(room.context());
+        let policy = Policy::new(self.store, self.cfg, &view, cid, private)?;
+        let st = &self.channels[&channel];
+        let mut conv = self.store.load_conversation(sync.key, sync.guild)?;
+        let mut messages = self.store.load_msgmap(sync.key)?;
+        if let Some(origin) = sync.origin {
+            let origins = self.store.load_msg_origins(sync.key)?;
+            messages.retain(|sid, _| origins.get(sid) == Some(&origin));
+        }
+        let batch = &st.queue.messages;
+        let skip = batch.len().saturating_sub(ec.max_batch_messages.max(1));
+        let mut numbered = Vec::new();
+        let mut targets = Vec::new();
+        for (i, m) in batch.iter().enumerate() {
+            if i < skip && !m.trigger {
+                continue;
+            }
+            let sid = i32::try_from(conv.next_short_id).map_err(|_| Error::InvalidQuery)?;
+            if m.trigger {
+                targets.push(sid);
+            }
+            numbered.push((sid, m.clone()));
+            messages.insert(conv.next_short_id, sql_id(m.message_id)?);
+            conv.next_short_id += 1;
+        }
+        let sid_by_msg = messages
+            .iter()
+            .filter_map(|(&sid, &mid)| Some((mid.try_into().ok()?, sid.try_into().ok()?)))
+            .collect();
+        let notes = self.store.channel_notes(cid)?;
+        let mut context = self
+            .reminders
+            .notes_for(cid, gid, room.dm.map(sql_id).transpose()?);
+        let reminder_notes = context.len();
+        context.extend(notes.iter().map(|(_, note)| note.clone()));
+        context.extend(st.edit_notes.values().cloned());
+        let mut shared = if mode == Mode::Mention && !sync.foreign {
+            self.shared_context(st, &sync, &numbered, at)?
+        } else {
+            Shared::default()
+        };
+        if let Some(dm) = shared.dm_context.strip_suffix('\n') {
+            context.insert(0, dm.to_owned());
+        }
+        context.extend(shared.lines.iter().cloned());
+        let mut system = prompt(
+            self.store,
+            self.cfg,
+            room,
+            info,
+            &view,
+            conv.summary.clone(),
+        )?;
+        system.share =
+            !sync.foreign && view.get("share_memory").and_then(Value::as_bool) == Some(true);
+        if sync.origin.is_some() {
+            system.sync = Some(sync.others.clone());
+            system.sync_here = sync.here.clone();
+            system.sync_past = sync.past.clone();
+            system.sync_foreign = sync.foreign;
+            system.sync_cards = self.cards.map(|c| c.shared()).transpose()?.unwrap_or(true)
+                || view.get("cards").and_then(Value::as_bool) != Some(true);
+        }
+        let memory = memory::prepare(
+            self.memory_env(room, &sync, &view, at),
+            &st.shown,
+            &conv,
+            info,
+            &numbered,
+            &mut system,
+        )?;
+        context.extend(memory.context.iter().cloned());
+        let following = mode == Mode::Proactive && st.schedule.following;
+        let mut tools =
+            super::tools::RoundTools::prepare(self, st, &view, &mut system, &conv, mode, at);
+        if room.dm.is_some() && info.dm_user != room.dm {
+            system.desktop = None;
+            tools.disable_desktop();
+        }
+        if system.music && mode == Mode::Mention {
+            let playing = self
+                .tools
+                .as_ref()
+                .and_then(|f| f.voice.as_ref())
+                .and_then(|v| v.status(room.guild));
+            let previous = crate::render::previous_music(
+                conv.turns
+                    .iter()
+                    .rev()
+                    .filter(|t| t.role == "user" && (!sync.foreign || t.origin == Some(cid)))
+                    .map(|t| &t.content),
+            );
+            let prefix = if sync.foreign {
+                format!("「{}」的", self.server_label(gid))
+            } else {
+                String::new()
+            };
+            let current =
+                playing.map(|s| format!("（现在{prefix}{}）", neutralize(&one_line(&s, 300))));
+            if current != previous {
+                context
+                    .push(current.unwrap_or_else(|| format!("（现在{prefix}语音频道没在放歌。）")));
+            }
+        }
+        let news =
+            mode == Mode::Bubble && tools.search && policy.wants_news(gid, at, (self.roll)())?;
+        let render = RoundOptions {
+            kind: if mode == Mode::Mention {
+                "mention"
+            } else {
+                "proactive"
+            }
+            .into(),
+            targets: targets.clone(),
+            now: at,
+            tz: self.cfg.bot.timezone.clone(),
+            max_chars: ec.max_chars_per_message,
+            sid_by_msg,
+            context,
+            cards: memory.cards.clone(),
+            where_: sync.here.clone(),
+            omitted: st.queue.omitted + batch.len() - numbered.len(),
+            following,
+            fresh_since: (mode != Mode::Mention && !following)
+                .then_some(at - super::proactive::FRESH_SECONDS),
+            hint: (mode == Mode::Bubble)
+                .then(|| st.schedule.greeting(&policy, info.dm_with.as_deref(), at)),
+            ..Default::default()
+        };
+        let content = render_round(&numbered, &render).map_err(|_| Error::InvalidQuery)?;
+        let st = self.channels.get_mut(&channel).unwrap();
+        let discover = if news && st.schedule.needs_topics(&policy)? {
+            st.schedule
+                .scout_prompt(&policy, &conv, &info.bot_name, &st.queue.messages, at)?
+        } else {
+            None
+        };
+        let system = if system.music {
+            super::tools::local_prompt(build_system_prompt(&system))
+        } else {
+            build_system_prompt(&system)
+        };
+        let history = std::mem::take(&mut conv.turns)
+            .into_iter()
+            .map(|t| {
+                let role = match t.role.as_str() {
+                    "user" => Role::User,
+                    "assistant" => Role::Assistant,
+                    _ => return Err(Error::InvalidQuery),
+                };
+                Ok(ChatMessage::new(role, t.content))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let input = build_messages(system, history, content);
+        let key = if mode == Mode::Mention {
+            "mention_thinking"
+        } else {
+            "proactive_thinking"
+        };
+        let thinking = match view.get(key).and_then(Value::as_str) {
+            Some("low") => Thinking::Low,
+            Some("high") => Thinking::High,
+            _ => Thinking::Off,
+        };
+        let mut lease = st.reserve(access);
+        lease.sources = std::mem::take(&mut shared.sources);
+        let round = Round {
+            tools,
+            lease,
+            sync,
+            memory,
+            shared,
+            bot_name: info.bot_name.clone(),
+            rewrite: None,
+            lookup: None,
+            thinking,
+            mode,
+            conv,
+            numbered,
+            targets,
+            messages,
+            owner,
+            stickers: info.stickers.clone(),
+            started: at,
+            retried: false,
+            notes: notes.into_iter().map(|(id, _)| id).collect(),
+            reminder_notes,
+            edits: st
+                .edit_notes
+                .iter()
+                .map(|(&mid, s)| (mid, s.clone()))
+                .collect(),
+        };
+        if news {
+            return self.start_news(
+                round,
+                super::tools::Discovery {
+                    input,
+                    render,
+                    dm_with: info.dm_with.clone(),
+                },
+                discover,
+                at,
+            );
+        }
+        self.prepare_tools(round, input, render, None, None, at)
+    }
+
+    pub(super) fn request(
+        &mut self,
+        round: Round,
+        input: Vec<ChatMessage>,
+        thinking: Thinking,
+        at: f64,
+    ) -> Result<Step<'a>> {
+        let options = round.options(self.cfg, thinking);
+        let room = round.lease.room;
+        let limits = Limits::from_settings(&self.settings, room.context())?;
+        let call = Call {
+            guild_id: sql_id(room.guild)?,
+            channel_id: sql_id(room.id)?,
+            kind: round.kind(),
+            private: room.dm.is_some(),
+            owner: round.owner,
+            hard: None,
+        };
+        let Some(hold) = self
+            .budget
+            .reserve(call, limits, &input, options.max_tokens, at)?
+        else {
+            return self.blocked(round.lease, round.mode, round.owner, at, false);
+        };
+        Ok(Step::Request(Box::new(Request {
+            model: &self.cfg.deepseek.model,
+            round,
+            hold,
+            input,
+            options,
+        })))
+    }
+
+    fn blocked(
+        &mut self,
+        lease: Lease,
+        mode: Mode,
+        owner: bool,
+        at: f64,
+        hard: bool,
+    ) -> Result<Step<'a>> {
+        let room = lease.room;
+        let view = self.settings.view(room.context());
+        let policy = Policy::new(
+            self.store,
+            self.cfg,
+            &view,
+            sql_id(room.id)?,
+            room.dm.is_some(),
+        )?;
+        let st = self.channels.get_mut(&room.id).unwrap();
+        st.schedule.defer(&policy, mode, at, (self.roll)());
+        let targets = st.queue.take_triggers(&lease.ids);
+        if targets.is_empty() {
+            return Ok(Step::Idle);
+        }
+        let mut out = Outbox::new(lease, mode);
+        if room.dm.is_some() && !owner && !hard {
+            let day = self.budget.day(at)?;
+            let mid = *targets.last().unwrap();
+            if st.notice_day.as_ref() != Some(&day) {
+                st.notice_day = Some(day);
+                out.notice(mid);
+            } else {
+                out.react(mid, "💤");
+            }
+        } else {
+            for mid in targets {
+                out.react(mid, "⚠️");
+            }
+        }
+        Ok(Step::Send(out))
+    }
+}

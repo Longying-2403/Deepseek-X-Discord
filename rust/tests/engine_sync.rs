@@ -1,0 +1,518 @@
+//! 对应 tests/test_chatsync*.py 中的会话隔离、历史、来源、拒绝和重启场景。
+use dsbot::{
+    config::AppConfig,
+    engine::{Engine, Failure, Outgoing, Request, Step},
+    models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage},
+    prompts::PASSIVE_REJECTED,
+    store::{Store, sync::SyncError},
+};
+use serde_json::{Value, json};
+type Test = Result<(), Box<dyn std::error::Error>>;
+const T: f64 = 1_791_374_400.;
+const A: u64 = 100;
+const B: u64 = 200;
+const C: u64 = 300;
+
+fn place(guild: u64, name: &str) -> ChannelPlace {
+    ChannelPlace {
+        guild_id: guild,
+        name: name.into(),
+        public: true,
+        ..Default::default()
+    }
+}
+fn msg(id: u64, channel: u64, text: &str, call: bool) -> IncomingMessage {
+    IncomingMessage {
+        message_id: id,
+        channel_id: channel,
+        guild_id: if channel == B { 2 } else { 1 },
+        author_id: channel + 11,
+        author_name: if channel == B { "小红" } else { "阿明" }.into(),
+        mentions_bot: call,
+        text: text.into(),
+        ..Default::default()
+    }
+}
+fn info() -> ChannelInfo {
+    ChannelInfo {
+        bot_name: "小D".into(),
+        ..Default::default()
+    }
+}
+fn request(step: Step<'_>) -> Box<Request<'_>> {
+    let Step::Request(req) = step else {
+        panic!("没有模型请求")
+    };
+    req
+}
+fn reply(text: &str) -> Completion {
+    Completion {
+        content: json!({"actions":[{"type":"reply","messages":[text]}]}).to_string(),
+        ..Default::default()
+    }
+}
+fn world<'a>(db: &'a Store, cfg: &'a AppConfig) -> rusqlite::Result<Engine<'a>> {
+    let mut e = Engine::new(db, cfg, None)?;
+    e.set_place(A, place(1, "闲聊"), "主服")?;
+    e.set_place(B, place(2, "大厅"), "别的服")?;
+    e.set_place(C, place(1, "游戏"), "主服")?;
+    Ok(e)
+}
+fn say(e: &mut Engine<'_>, id: u64, channel: u64, text: &str, at: f64) -> rusqlite::Result<Value> {
+    assert!(e.handle_message(msg(id, channel, text, true), at)?);
+    let req = request(e.start(channel, &info(), at)?);
+    let payload = json!(req.payload());
+    drop(e.finish(req, Ok(reply("好呀")), at + 1.)?);
+    Ok(payload)
+}
+fn history(db: &Store, key: i64) -> rusqlite::Result<String> {
+    Ok(db
+        .record_turns(key)?
+        .into_iter()
+        .map(|t| t.content.to_string())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+#[test]
+fn public_text_channels_only_and_no_implicit_permission_on_restart() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    for invalid in [
+        ChannelPlace {
+            public: false,
+            ..place(2, "隐藏")
+        },
+        ChannelPlace {
+            dm: true,
+            ..place(2, "私信")
+        },
+        ChannelPlace {
+            private_thread: true,
+            ..place(2, "私密帖子")
+        },
+        ChannelPlace {
+            parent_id: Some(A),
+            ..place(2, "帖子")
+        },
+    ] {
+        e.set_place(B, invalid, "别的服")?;
+        assert!(matches!(
+            e.link_channels(A, B, T),
+            Err(SyncError::Unavailable)
+        ));
+    }
+    e.set_place(B, place(2, "大厅"), "别的服")?;
+    e.link_channels(A, B, T)?;
+    drop(e);
+    let mut cold = Engine::new(&db, &cfg, None)?;
+    assert!(!cold.handle_message(msg(1, B, "未经确认", true), T)?);
+    cold.set_place(B, place(2, "大厅"), "别的服")?;
+    assert!(cold.handle_message(msg(2, B, "公开的消息", true), T)?);
+    let req = request(cold.start(B, &info(), T)?);
+    assert!(!json!(req.payload()).to_string().contains("未经确认"));
+    Ok(())
+}
+
+#[test]
+fn passive_head_precedes_current_round_and_cannot_receive_foreign_pings() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let key = e.link_channels(A, B, T)?;
+    for (id, text, call) in [
+        (10, "先聊游戏", false),
+        (11, "叫你", true),
+        (12, "接着聊", false),
+    ] {
+        assert_eq!(e.handle_message(msg(id, B, text, call), T)?, call);
+    }
+    e.handle_message(msg(20, A, "主服在问", true), T)?;
+    let req = request(e.start(A, &info(), T)?);
+    let p = json!(req.payload());
+    let system = p["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("#大厅（「别的服」服务器）") && system.contains("#闲聊（「主服」服务器）")
+    );
+    let passive = p["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        passive.contains("#1 小红：先聊游戏")
+            && !passive.contains("小红：叫你")
+            && !passive.contains("接着聊")
+    );
+    assert!(
+        p["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("#2 阿明")
+    );
+    assert_eq!(e.pending(B).len(), 2);
+    assert!(matches!(e.start(B, &info(), T)?, Step::Idle));
+    assert!(matches!(e.unlink_channel(B, T), Err(SyncError::Busy)));
+    let result = Completion {
+        content: json!({"actions":[
+            {"type":"reply","to":1,"messages":["回那边"]},
+            {"type":"react","to":1,"emoji":"👋"},
+            {"type":"reply","to":2,"messages":["回这里"]},
+            {"type":"react","to":2,"emoji":"😀"}
+        ]})
+        .to_string(),
+        ..Default::default()
+    };
+    let Step::Send(mut out) = e.finish(req, Ok(result), T + 1.)? else {
+        panic!()
+    };
+    assert_eq!(out.channel(), A);
+    assert!(matches!(
+        e.next_send(&mut out)?,
+        Some(Outgoing::Text {
+            reply_to: None,
+            ping: false,
+            ..
+        })
+    ));
+    e.acknowledge(&mut out, true)?;
+    assert!(matches!(
+        e.next_send(&mut out)?,
+        Some(Outgoing::Text {
+            reply_to: Some(20),
+            ping: true,
+            ..
+        })
+    ));
+    e.acknowledge(&mut out, true)?;
+    assert!(matches!(
+        e.next_send(&mut out)?,
+        Some(Outgoing::React { message_id: 20, .. })
+    ));
+    e.acknowledge(&mut out, true)?;
+    assert!(e.next_send(&mut out)?.is_none());
+    let req = request(e.start(B, &info(), T + 2.)?);
+    let content = json!(req.payload())["messages"][5]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.contains("叫你") && content.contains("接着聊"));
+    assert_eq!(
+        db.load_msg_origins(key)?.into_values().collect::<Vec<_>>(),
+        [B as i64, A as i64]
+    );
+    assert_eq!(db.load_unvetted(key)?, Default::default());
+    Ok(())
+}
+
+#[test]
+fn prelink_chatter_stays_local_and_disconnect_takes_back_only_own_part() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    say(&mut e, 1, A, "昨天火锅", T)?;
+    e.handle_message(msg(2, A, "连通前闲聊", false), T + 2.)?;
+    e.handle_message(msg(3, A, "等点名", true), T + 3.)?;
+    let key = e.link_channels(A, B, T + 4.)?;
+    assert_eq!(e.pending(A).len(), 1);
+    assert_eq!(db.next_short_id(key)?, 3);
+    assert!(!db.load_unvetted(A as i64)?.0.is_empty());
+    let req = request(e.start(A, &info(), T + 5.)?);
+    let p = json!(req.payload());
+    let system = p["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("昨天火锅")
+            && system.contains("连通前闲聊")
+            && system.contains("小D：好呀")
+    );
+    assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+    drop(e.finish(req, Ok(reply("知道啦")), T + 6.)?);
+    assert_eq!(db.load_unvetted(A as i64)?, Default::default());
+    let there = say(&mut e, 4, B, "别的服自己的部分", T + 7.)?.to_string();
+    assert!(!there.contains("昨天火锅") && !there.contains("连通前闲聊"));
+    assert!(there.contains("等点名") && there.contains("知道啦"));
+    assert_eq!(e.unlink_channel(B, T + 8.)?.1, [B as i64, A as i64]);
+    let own = history(&db, A as i64)?;
+    assert!(
+        own.contains("昨天火锅") && own.contains("等点名") && !own.contains("别的服自己的部分")
+    );
+    let other = history(&db, B as i64)?;
+    assert!(other.contains("别的服自己的部分") && !other.contains("等点名"));
+    assert_eq!(db.next_short_id(A as i64)?, 5);
+    assert!(db.record_turns(key)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn private_change_hides_new_name_and_cancels_the_previous_response() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let key = e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, "公开原话", T)?;
+    e.handle_message(msg(2, B, "等响应", true), T + 2.)?;
+    let req = request(e.start(B, &info(), T + 2.)?);
+    e.set_place(
+        B,
+        ChannelPlace {
+            public: false,
+            ..place(2, "隐藏管理区")
+        },
+        "别的服",
+    )?;
+    assert!(matches!(
+        e.finish(req, Ok(reply("不应写入")), T + 3.)?,
+        Step::Idle
+    ));
+    e.handle_edit(msg(1, B, "改后私密正文", true), true, T + 4.)?;
+    assert!(!e.handle_message(msg(3, B, "不要带走", false), T + 5.)?);
+    let p = say(&mut e, 4, A, "最近聊的", T + 6.)?.to_string();
+    assert!(p.contains("#大厅") && !p.contains("隐藏管理区") && !p.contains("不要带走"));
+    let body = history(&db, key)?;
+    assert!(
+        body.contains("已删除")
+            && !body.contains("公开原话")
+            && !body.contains("改后私密正文")
+            && !body.contains("不应写入")
+    );
+    Ok(())
+}
+
+#[test]
+fn edits_and_implicit_turns_survive_restart_until_accepted_or_rejected() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("chat");
+    let cfg = AppConfig::default();
+    let key;
+    {
+        let db = Store::open(&path)?;
+        let mut e = world(&db, &cfg)?;
+        key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, "原文", T)?;
+        e.handle_edit(msg(1, B, "待审核编辑", true), true, T + 2.)?;
+        e.handle_message(msg(2, B, "尚未通过的闲聊", false), T + 3.)?;
+        e.handle_message(msg(3, A, "新问题", true), T + 4.)?;
+        let req = request(e.start(A, &info(), T + 4.)?);
+        drop(e.finish(
+            req,
+            Err(Failure::Rejected {
+                status: Some(503),
+                usage: None,
+            }),
+            T + 5.,
+        )?);
+        let (turns, edits) = db.load_unvetted(key)?;
+        assert_eq!(turns.len(), 1);
+        assert!(edits.contains(&1));
+    }
+    let db = Store::open(&path)?;
+    let mut e = world(&db, &cfg)?;
+    e.handle_message(msg(4, A, "其他问题", true), T + 100.)?;
+    let req = request(e.start(A, &info(), T + 100.)?);
+    let input = json!(req.payload()).to_string();
+    assert!(input.contains("待审核编辑") && input.contains("尚未通过的闲聊"));
+    drop(e.finish(
+        req,
+        Err(Failure::Rejected {
+            status: Some(400),
+            usage: None,
+        }),
+        T + 101.,
+    )?);
+    let body = history(&db, key)?;
+    assert!(body.contains("已删除") && body.contains(PASSIVE_REJECTED));
+    assert!(!body.contains("待审核编辑") && !body.contains("尚未通过的闲聊"));
+    assert_eq!(db.load_unvetted(key)?, Default::default());
+    Ok(())
+}
+
+#[test]
+fn adding_a_foreign_channel_scrubs_private_context_and_rolls_back_on_marker_failure() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let key = e.link_channels(A, C, T)?;
+    let mut conv = db.load_conversation(key, 0)?;
+    let cards =
+        dsbot::render::render_cards(&[("小红".to_string(), Some("仅主服能看的卡".to_string()))]);
+    let request = format!("{}\n#1 小红：这句可以留", cards.join("\n"));
+    let result = json!({"actions":[{"type":"who","name":"只在这里查"}]}).to_string();
+    db.append_round(
+        &mut conv,
+        json!(request),
+        &result,
+        &[],
+        T + 1.,
+        Some(A as i64),
+    )?;
+    db.connection().execute_batch(
+        "CREATE TRIGGER reject_marker BEFORE INSERT ON chat_sync_scrub BEGIN SELECT RAISE(ABORT,'test'); END;"
+    )?;
+    assert!(e.link_channels(B, A, T + 2.).is_err());
+    assert_eq!(db.sync_of(B as i64)?, None);
+    db.connection()
+        .execute_batch("DROP TRIGGER reject_marker")?;
+    db.connection().execute_batch(
+        "CREATE TRIGGER reject_scrub BEFORE UPDATE ON turns BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )?;
+    assert!(e.link_channels(B, A, T + 3.).is_err());
+    assert!(db.pending_scrub(key)?.is_some());
+    assert!(!e.handle_message(msg(10, B, "不应该被接收", true), T + 4.)?);
+    db.connection().execute_batch("DROP TRIGGER reject_scrub")?;
+    assert!(e.scrub_syncs()? > 0);
+    assert_eq!(e.scrub_syncs()?, 0);
+    assert!(db.pending_scrub(key)?.is_none());
+    let input = say(&mut e, 11, B, "这次呢", T + 5.)?.to_string();
+    assert!(
+        input.contains("这句可以留")
+            && !input.contains("仅主服能看的卡")
+            && !input.contains("只在这里查")
+    );
+    Ok(())
+}
+
+#[test]
+fn linked_edits_and_deletes_abort_stale_compaction_and_preserve_later_mentions() -> Test {
+    use dsbot::engine::compact::Mode;
+    for edit in [false, true] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, "不该进入摘要", T)?;
+        say(&mut e, 2, A, "保留", T + 2.)?;
+        say(&mut e, 3, A, "再留", T + 4.)?;
+        let task = e
+            .maintain(A, &info(), Mode::Force, T + 6.)?
+            .expect("需要压缩");
+        assert!(e.handle_message(msg(4, B, "等回复", true), T + 7.)?);
+        assert!(matches!(e.start(B, &info(), T + 7.)?, Step::Idle));
+        if edit {
+            e.handle_edit(msg(1, B, "改后内容", true), true, T + 8.)?;
+        } else {
+            e.handle_delete(B, &[1])?;
+        }
+        let result = Completion {
+            content: "过时摘要".into(),
+            ..Default::default()
+        };
+        assert!(e.finish_maintenance(task, Ok(result), T + 9.)?.is_none());
+        let conv = db.load_conversation(key, 0)?;
+        assert!(conv.summary.is_none() && conv.turns.len() == 6);
+        let next = request(e.start(B, &info(), T + 10.)?);
+        let rendered = json!(next.payload()).to_string();
+        assert!(
+            rendered.contains("等回复")
+                && !rendered.contains("不该进入摘要")
+                && !rendered.contains("过时摘要")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn old_edit_reverted_before_the_next_mention_does_not_reveal_its_text() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, "周末聚会", T)?;
+    for i in 1..=5_u64 {
+        say(&mut e, i + 1, A, "闲聊", T + 65. * i as f64)?;
+    }
+    e.handle_edit(msg(1, B, "被撤回的地址", true), true, T + 330.)?;
+    e.handle_edit(msg(1, B, "周末聚会", true), true, T + 331.)?;
+    let p = say(&mut e, 8, A, "问问", T + 400.)?;
+    assert!(!p.to_string().contains("被撤回的地址"));
+    Ok(())
+}
+
+#[test]
+fn truncated_prelink_digest_is_not_full_approval_for_the_original_history() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.handle_message(msg(1, B, "这句话没带到", false), T)?;
+    for i in 2..=12 {
+        e.handle_message(msg(i, B, &format!("{i} {}", "闲聊".repeat(200)), false), T)?;
+    }
+    e.link_channels(A, B, T + 1.)?;
+    let payload = say(&mut e, 13, B, "继续", T + 2.)?.to_string();
+    assert!(!payload.contains("这句话没带到"));
+    assert_eq!(db.load_unvetted(B as i64)?.0.len(), 1);
+    drop(e);
+    let mut e = world(&db, &cfg)?;
+    e.unlink_channel(B, T + 4.)?;
+    e.handle_message(msg(14, B, "重新问", true), T + 5.)?;
+    let req = request(e.start(B, &info(), T + 5.)?);
+    assert!(json!(req.payload()).to_string().contains("这句话没带到"));
+    drop(e.finish(
+        req,
+        Err(Failure::Rejected {
+            status: Some(400),
+            usage: None,
+        }),
+        T + 6.,
+    )?);
+    let body = history(&db, B as i64)?;
+    assert!(body.contains(PASSIVE_REJECTED) && !body.contains("这句话没带到"));
+    assert_eq!(db.load_unvetted(B as i64)?, Default::default());
+    Ok(())
+}
+
+#[test]
+fn clearing_one_origin_keeps_the_others_pending_after_restart() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let key = e.link_channels(A, B, T)?;
+    e.link_channels(C, A, T)?;
+    e.handle_message(msg(1, B, "清理来源", false), T)?;
+    e.handle_message(msg(2, C, "保留来源", false), T)?;
+    e.handle_message(msg(3, A, "补进记录", true), T)?;
+    let req = request(e.start(A, &info(), T)?);
+    drop(e.finish(
+        req,
+        Err(Failure::Rejected {
+            status: Some(503),
+            usage: None,
+        }),
+        T + 1.,
+    )?);
+    assert_eq!(db.load_unvetted(key)?.0.len(), 2);
+    drop(e);
+    let mut e = world(&db, &cfg)?;
+    e.reset_channel(B)?;
+    assert_eq!(db.load_unvetted(key)?.0.len(), 1);
+    let body = history(&db, key)?;
+    assert!(body.contains("保留来源") && !body.contains("清理来源"));
+    let p = say(&mut e, 4, A, "这次能看到吗", T + 100.)?.to_string();
+    assert!(p.contains("保留来源") && !p.contains("清理来源"));
+    assert_eq!(db.load_unvetted(key)?, Default::default());
+    Ok(())
+}
+
+#[test]
+fn edits_reach_both_copies_and_clear_removes_a_former_origin() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let key = e.link_channels(A, B, T)?;
+    assert_eq!(e.link_channels(C, A, T + 1.)?, key);
+    say(&mut e, 1, B, "别的服的事", T + 2.)?;
+    say(&mut e, 2, A, "主服的事", T + 4.)?;
+    assert_eq!(e.unlink_channel(B, T + 6.)?.1, [B as i64]);
+    e.handle_edit(msg(1, B, "改过的句子", true), true, T + 7.)?;
+    for id in [key, B as i64] {
+        let body = history(&db, id)?;
+        assert!(body.contains("改过的句子") && !body.contains("别的服的事"));
+    }
+    e.reset_linked(B)?;
+    assert!(history(&db, B as i64)?.is_empty());
+    let remaining = history(&db, key)?;
+    assert!(!remaining.contains("改过的句子") && remaining.contains("主服的事"));
+    assert_eq!(e.link_channels(A, B, T + 9.)?, key);
+    assert!(
+        !say(&mut e, 3, B, "重新连通", T + 10.)?
+            .to_string()
+            .contains("改过的句子")
+    );
+    Ok(())
+}

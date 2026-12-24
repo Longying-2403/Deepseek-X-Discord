@@ -1,0 +1,505 @@
+//! 用虚构接口从收消息走到待发送，检查工具可见范围、用量和第二次请求。
+use dsbot::{
+    config::AppConfig,
+    engine::{
+        Engine, Outgoing, Request, Step,
+        tools::{Services, Task},
+    },
+    files::Parser,
+    models::{ChannelInfo, ChatMessage, Completion, FileAttachment, IncomingMessage, Usage},
+    net::{FetchError, Http},
+    settings::Scope,
+    store::{CardStore, MemoryStore, Store},
+};
+use serde_json::{Value, json};
+use std::{cell::RefCell, sync::Arc};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+const T: f64 = 1_791_374_400.;
+const DAY: &str = "2026-10-07";
+#[derive(Default)]
+struct Mock {
+    calls: RefCell<Vec<(String, Value)>>,
+    delayed_unusable_hits: bool,
+    delayed_reply: bool,
+}
+impl Http for Mock {
+    async fn api(
+        &self,
+        _: &str,
+        url: &str,
+        payload: Option<&Value>,
+        _: Option<&str>,
+        _: f64,
+    ) -> Result<(u16, Value), FetchError> {
+        self.calls
+            .borrow_mut()
+            .push((url.into(), payload.cloned().unwrap_or_default()));
+        let body = if url.ends_with("/search") && self.delayed_unusable_hits {
+            // 已发出并计费，但结果中没有可用网址，正常情况下会改用备用接口。
+            tokio::task::yield_now().await;
+            json!({"results":[{"title":"无网址"}]})
+        } else if url.ends_with("/search") {
+            json!({"results":[{"url":"https://example.org/guide","title":"交通","summary":"乘车安排"}]})
+        } else if url.ends_with("/fetch") {
+            json!({"content":"模拟网页的内容","title":"车站"})
+        } else if url.ends_with("/chat/completions") && self.delayed_reply {
+            tokio::task::yield_now().await;
+            let answer = completion(json!([{"type":"reply","messages":["收到"]}]));
+            json!({"choices":[{"message":{"content":answer.content}}],
+                   "usage":{"prompt_tokens":19,"completion_tokens":4}})
+        } else if url.ends_with("/chat/completions") {
+            let count = self
+                .calls
+                .borrow()
+                .iter()
+                .filter(|(u, _)| u.ends_with("/chat/completions"))
+                .count();
+            let actions = if count == 1 {
+                json!([{"type":"search","query":"班次"},{"type":"card","to":1,"text":"不准夹带写卡"},{"type":"dm_memory","op":"add","text":"不准夹带私信"}])
+            } else {
+                json!([{"type":"reply","messages":["看到了"]},{"type":"search","query":"禁止递归调用"}])
+            };
+            json!({"choices":[{"message":{"content":json!({"actions":actions}).to_string()}}]})
+        } else {
+            panic!("不应调用 {url}")
+        };
+        Ok((200, body))
+    }
+    async fn fetch(
+        &self,
+        _: &str,
+        _: usize,
+        _: Option<&[&str]>,
+    ) -> Result<(Vec<u8>, String), FetchError> {
+        panic!("不应下载附件")
+    }
+    async fn redirect_target(&self, _: &str) -> Result<Option<String>, FetchError> {
+        unreachable!()
+    }
+}
+fn msg(id: u64, text: &str) -> IncomingMessage {
+    IncomingMessage {
+        message_id: id,
+        guild_id: 1,
+        channel_id: 100,
+        author_id: 11,
+        author_name: "甲".into(),
+        mentions_bot: true,
+        text: text.into(),
+        ..Default::default()
+    }
+}
+fn info() -> ChannelInfo {
+    ChannelInfo {
+        channel_name: "大厅".into(),
+        bot_name: "小D".into(),
+        guild_name: "甲服".into(),
+        ..Default::default()
+    }
+}
+fn task(step: Step<'_>) -> Box<Task<'_>> {
+    let Step::Tools(task) = step else {
+        panic!("预期工具任务")
+    };
+    task
+}
+fn request(step: Step<'_>) -> Box<Request<'_>> {
+    let Step::Request(req) = step else {
+        panic!("预期模型请求")
+    };
+    req
+}
+fn completion(actions: Value) -> Completion {
+    Completion {
+        content: json!({"actions":actions}).to_string(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn drive_charges_a_submitted_request_once_with_estimated_or_actual_usage() -> Test {
+    for cancel in [true, false] {
+        let (db, cfg, parser) = (Store::in_memory()?, AppConfig::default(), Parser::default());
+        let http = Mock {
+            delayed_reply: true,
+            ..Default::default()
+        };
+        let svc = Services::new(&http, &cfg, &parser, "test", None);
+        let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+        e.handle_message(msg(1, "你好"), T)?;
+        let start = e.start(100, &info(), T)?;
+        let mut work = Box::pin(svc.drive(&mut e, start, || T + 1.));
+        assert!(futures_util::poll!(&mut work).is_pending());
+        // 替身已收到模型请求，尚未返回用量。
+        assert_eq!(http.calls.borrow().len(), 1);
+        let (outcome, usage) = if cancel {
+            drop(work);
+            assert!(db.record_turns(100)?.is_empty());
+            let calls = http.calls.borrow();
+            let payload = &calls[0].1;
+            let messages: Vec<ChatMessage> = serde_json::from_value(payload["messages"].clone())?;
+            let max_tokens = serde_json::from_value(payload["max_tokens"].clone())?;
+            (
+                "uncertain",
+                dsbot::llm::estimate_usage(&messages, max_tokens),
+            )
+        } else {
+            assert!(matches!(work.await?, Step::Send(_)));
+            (
+                "reply",
+                Usage {
+                    prompt_tokens: 19,
+                    miss: 19,
+                    output: 4,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(db.count_usage(DAY, 1, "mention")?, 1);
+        let row: (String, u64, u64, u64, f64) = db.connection().query_row(
+            "SELECT outcome,hit,miss,output,cost FROM usage WHERE channel_id=100",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(
+            row,
+            (
+                outcome.to_owned(),
+                usage.hit,
+                usage.miss,
+                usage.output,
+                cfg.pricing.cost(&usage, T + 1.)
+            )
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn second_chat_request_keeps_only_authorized_context_and_tool_actions() -> Test {
+    let (db, cards, mem) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+    );
+    db.switch_dm(900, 11, 1)?;
+    mem.dm_add(11, "公开偏好", false, "user", T)?;
+    mem.dm_add(11, "保密的地址", true, "user", T)?;
+    let (cfg, http, parser) = (AppConfig::default(), Mock::default(), Parser::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?
+        .with_memory(&cards, &mem, T)?
+        .with_tools(&svc);
+    e.handle_message(msg(1, "帮我查班次"), T)?;
+    let start = e.start(100, &info(), T)?;
+    let Step::Send(mut out) = svc.drive(&mut e, start, || T + 1.).await? else {
+        panic!()
+    };
+    assert!(matches!(e.next_send(&mut out)?,Some(Outgoing::Text{text,..}) if text=="看到了"));
+    let calls = http.calls.borrow();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].0.ends_with("/search"));
+    assert!(!calls[1].1.to_string().contains("公开偏好"));
+    let second = calls[2].1["messages"].to_string();
+    assert!(second.contains("公开偏好") && second.contains("乘车安排"));
+    assert!(!second.contains("保密的地址") && !second.contains("不准夹带"));
+    assert_eq!(db.count_usage(DAY, 1, "search")?, 1);
+    let turns = db.record_turns(100)?;
+    assert_eq!(turns.len(), 4);
+    assert!(!turns[1].content.to_string().contains("不准夹带"));
+    assert!(cards.get(1, 11)?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_changes_or_edited_source_prevent_second_request_but_not_tool_billing() -> Test {
+    check_revocation(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn revoked_before_tool_dispatch_skips_search_and_quota() -> Test {
+    check_revocation(true).await
+}
+
+async fn check_revocation(before_dispatch: bool) -> Test {
+    for change in 0..3 {
+        let (db, cards, mem) = (
+            Store::in_memory()?,
+            CardStore::in_memory()?,
+            MemoryStore::in_memory()?,
+        );
+        db.switch_dm(900, 11, 1)?;
+        mem.dm_add(11, "旧授权", false, "user", T)?;
+        let (cfg, http, parser) = (AppConfig::default(), Mock::default(), Parser::default());
+        let svc = Services::new(&http, &cfg, &parser, "test", None);
+        let mut e = Engine::new(&db, &cfg, None)?
+            .with_memory(&cards, &mem, T)?
+            .with_tools(&svc);
+        e.handle_message(msg(1, "搜一下"), T)?;
+        let req = request(e.start(100, &info(), T)?);
+        let step = e.finish(
+            req,
+            Ok(completion(json!([{"type":"search","query":"班次"}]))),
+            T + 1.,
+        )?;
+        let revoke = |e: &mut Engine<'_>| -> Test {
+            match change {
+                0 => assert!(e.edit_dm_memory(11, 1, None, Some(true), T + 2.)?),
+                1 => {
+                    e.settings
+                        .set(Scope::Guild(1), "web_search", &json!(false))?;
+                }
+                _ => {
+                    e.handle_delete(100, &[1])?;
+                }
+            }
+            Ok(())
+        };
+        if before_dispatch {
+            revoke(&mut e)?;
+        }
+        let ready = task(step).run(&svc, || T + 2.).await?;
+        if !before_dispatch {
+            revoke(&mut e)?;
+        }
+        assert!(matches!(e.finish_tools(ready, T + 3.)?, Step::Idle));
+        assert!(db.record_turns(100)?.is_empty());
+        if before_dispatch {
+            assert!(http.calls.borrow().is_empty(), "change={change}");
+            assert_eq!(db.count_usage(DAY, 1, "search")?, 0);
+            continue;
+        }
+        assert_eq!(db.count_usage(DAY, 1, "search")?, 1);
+        let cost: f64 = db.connection().query_row(
+            "SELECT cost FROM usage WHERE kind='search' AND outcome='search'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cost, cfg.pricing.search_cost(1));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn revoked_while_search_pending_keeps_charge_without_fallback_or_next_query() -> Test {
+    let (db, cfg, parser) = (Store::in_memory()?, AppConfig::default(), Parser::default());
+    let http = Mock {
+        delayed_unusable_hits: true,
+        ..Default::default()
+    };
+    let svc = Services::new(&http, &cfg, &parser, "test", Some("backup"));
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    e.handle_message(msg(1, "查班次和路线"), T)?;
+    let req = request(e.start(100, &info(), T)?);
+    let actions = json!([{"type":"search","query":"班次"},{"type":"search","query":"路线"}]);
+    let step = e.finish(req, Ok(completion(actions)), T + 1.)?;
+    let mut work = std::pin::pin!(task(step).run(&svc, || T + 2.));
+    assert!(futures_util::poll!(&mut work).is_pending());
+    assert_eq!(http.calls.borrow().len(), 1);
+    e.handle_delete(100, &[1])?;
+    let ready = work.await?;
+    assert_eq!(http.calls.borrow().len(), 1);
+    assert!(matches!(e.finish_tools(ready, T + 3.)?, Step::Idle));
+    assert_eq!(db.count_usage(DAY, 1, "search")?, 1);
+    let cost: f64 =
+        db.connection()
+            .query_row("SELECT cost FROM usage WHERE kind='search'", [], |row| {
+                row.get(0)
+            })?;
+    assert_eq!(cost, cfg.pricing.search_cost(1));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn revoked_initial_read_skips_attachment_and_link() -> Test {
+    let (db, cfg, parser, http) = (
+        Store::in_memory()?,
+        AppConfig::default(),
+        Parser::default(),
+        Mock::default(),
+    );
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    let mut m = msg(1, "https://example.org/");
+    m.files.push(FileAttachment {
+        filename: "message.txt".into(),
+        size: 8,
+        fetch: Some(Arc::new(|| panic!("撤回后不允许读附件"))),
+        ..Default::default()
+    });
+    e.handle_message(m, T)?;
+    let pending = task(e.start(100, &info(), T)?);
+    e.handle_delete(100, &[1])?;
+    let ready = pending.run(&svc, || T + 1.).await?;
+    assert!(http.calls.borrow().is_empty());
+    assert_eq!(db.count_usage(DAY, 1, "link")?, 0);
+    assert!(matches!(e.finish_tools(ready, T + 2.)?, Step::Idle));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn revoked_attachment_waiting_for_download_slot_is_not_resumed() -> Test {
+    let (db, cfg, parser, http) = (
+        Store::in_memory()?,
+        AppConfig::default(),
+        Parser::default(),
+        Mock::default(),
+    );
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    let mut m = msg(1, "读一下");
+    m.files.push(FileAttachment {
+        filename: "message.txt".into(),
+        size: 8,
+        fetch: Some(Arc::new(|| {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                panic!("下载槽位释放时原消息已撤回")
+            })
+        })),
+        ..Default::default()
+    });
+    e.handle_message(m, T)?;
+    let pending = task(e.start(100, &info(), T)?);
+    let mut work = std::pin::pin!(pending.run(&svc, || T + 1.));
+    assert!(futures_util::poll!(&mut work).is_pending());
+    e.handle_delete(100, &[1])?;
+    assert!(matches!(e.finish_tools(work.await?, T + 2.)?, Step::Idle));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn proactive_read_is_one_url_no_attachment_and_has_own_search_quota() -> Test {
+    let (cfg, db, http, parser) = (
+        AppConfig::default(),
+        Store::in_memory()?,
+        Mock::default(),
+        Parser::default(),
+    );
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?
+        .with_roll(|| 0.)
+        .with_tools(&svc);
+    e.settings.set(Scope::Guild(1), "proactive", &json!(true))?;
+    let mut m = msg(1, "https://example.org/first https://example.org/second");
+    m.mentions_bot = false;
+    m.files.push(FileAttachment {
+        filename: "message.txt".into(),
+        size: 8,
+        fetch: Some(Arc::new(|| panic!("主动回复不允许读附件"))),
+        ..Default::default()
+    });
+    e.handle_message(m, T)?;
+    let req = request(e.start(100, &info(), T + 60.)?);
+    assert!(http.calls.borrow().is_empty());
+    let step=e.finish(req,Ok(completion(json!([{"type":"read","to":1},{"type":"read","to":2},{"type":"search","query":"路线"},{"type":"search","query":"第二个搜索"}]))),T+61.)?;
+    let ready = task(step).run(&svc, || T + 62.).await?;
+    let next = request(e.finish_tools(ready, T + 63.)?);
+    let body = json!(next.payload())["messages"].to_string();
+    assert!(body.contains("模拟网页的内容") && body.contains("乘车安排"));
+    assert_eq!(db.count_usage(DAY, 1, "link")?, 1);
+    assert_eq!(db.count_usage(DAY, 1, "autosearch")?, 1);
+    assert_eq!(db.count_usage(DAY, 1, "search")?, 0);
+    let calls = http.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].1.to_string().contains("/first"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successful_reads_follow_history_and_edited_sources_are_read_again() -> Test {
+    let (cfg, db, http, parser) = (
+        AppConfig::default(),
+        Store::in_memory()?,
+        Mock::default(),
+        Parser::default(),
+    );
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    e.handle_message(msg(1, "https://example.org/start"), T)?;
+    let first = task(e.start(100, &info(), T)?);
+    let ready = first.run(&svc, || T + 1.).await?;
+    let req = request(e.finish_tools(ready, T + 2.)?);
+    assert!(json!(req.payload()).to_string().contains("模拟网页的内容"));
+    let reply = completion(json!([{"type":"reply","messages":["好"]}]));
+    drop(e.finish(req, Ok(reply.clone()), T + 3.)?);
+    e.handle_message(msg(2, "刚刚那条呢"), T + 8.)?;
+    let req = request(e.start(100, &info(), T + 8.)?);
+    drop(e.finish(req, Ok(reply), T + 9.)?);
+    e.handle_edit(msg(1, "https://example.org/edited"), true, T + 10.)?;
+    let mut follow = msg(3, "现在再读");
+    follow.reply_to_id = Some(1);
+    e.handle_message(follow, T + 180.)?;
+    let ready = task(e.start(100, &info(), T + 180.)?)
+        .run(&svc, || T + 181.)
+        .await?;
+    let _next = request(e.finish_tools(ready, T + 182.)?);
+    let calls = http.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].1.to_string().contains("/edited"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bubble_discovers_interests_from_chat_without_exposing_private_annotations() -> Test {
+    let (db, cards, mem) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+    );
+    db.switch_dm(900, 11, 1)?;
+    mem.dm_add(11, "只在聊天请求中附加", false, "user", T)?;
+    cards.put(1, 11, "甲", "不许进入兴趣提取的角色卡", "user", T)?;
+    let (mut cfg, http, parser) = (AppConfig::default(), Mock::default(), Parser::default());
+    cfg.bot.timezone = "UTC".into();
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?
+        .with_memory(&cards, &mem, T)?
+        .with_tools(&svc)
+        .with_roll(|| 0.);
+    e.handle_message(msg(1, "铁路旅行"), T)?;
+    let req = request(e.start(100, &info(), T)?);
+    assert!(
+        json!(req.payload())
+            .to_string()
+            .contains("只在聊天请求中附加")
+    );
+    drop(e.finish(
+        req,
+        Ok(completion(json!([{"type":"reply","messages":["好"]}]))),
+        T + 1.,
+    )?);
+    let mut e = Engine::new(&db, &cfg, None)?
+        .with_memory(&cards, &mem, T + 5.)?
+        .with_tools(&svc)
+        .with_roll(|| 0.);
+    e.settings
+        .set(Scope::Channel(100), "bubble", &json!("high"))?;
+    e.register(100, 1, None, None, None)?;
+    assert!(matches!(e.start(100, &info(), T + 5.)?, Step::Idle));
+    let at = T + 7210.;
+    let scout = request(e.start(100, &info(), at)?);
+    let body = json!(scout.payload());
+    assert_eq!(body["max_tokens"], 300);
+    assert!(body.to_string().contains("铁路旅行"));
+    assert!(!body.to_string().contains("只在聊天请求中附加"));
+    assert!(!body.to_string().contains("不许进入兴趣提取的角色卡"));
+    let topics = Completion {
+        content: json!({"topics":["铁路 site:other.example"]}).to_string(),
+        ..Default::default()
+    };
+    let plan = task(e.finish(scout, Ok(topics), at + 1.)?);
+    let ready = plan.run(&svc, || at + 2.).await?;
+    let req = request(e.finish_tools(ready, at + 3.)?);
+    assert!(json!(req.payload()).to_string().contains("乘车安排"));
+    let calls = http.calls.borrow();
+    assert!(
+        calls[0].1["query"]
+            .as_str()
+            .unwrap()
+            .starts_with("铁路 site:x.com after:")
+    );
+    assert_eq!(db.record_turns(100)?.len(), 2);
+    Ok(())
+}

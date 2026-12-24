@@ -1,0 +1,997 @@
+{
+  "global": [
+    {
+      "name": "dsadmin",
+      "description": "DeepSeek 群友：本服务器的设置（管理员用）",
+      "type": 1,
+      "options": [
+        {
+          "name": "区域",
+          "description": "限制它在哪些频道或类别里回应（不允许的地方完全不看消息）",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "看看它在这个服务器的哪些地方会回应、哪些地方开了主动发言",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "允许",
+              "description": "让它在这里回应",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "范围",
+                  "description": "本频道、本类别，还是全服务器（不选 = 本频道）",
+                  "required": false,
+                  "choices": [
+                    {
+                      "name": "本频道",
+                      "value": "channel"
+                    },
+                    {
+                      "name": "本类别",
+                      "value": "category"
+                    },
+                    {
+                      "name": "全服务器",
+                      "value": "guild"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "禁止",
+              "description": "不让它在这里回应（这里的消息它完全不看：不回 @、不主动说话）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "范围",
+                  "description": "本频道、本类别，还是全服务器（不选 = 本频道）",
+                  "required": false,
+                  "choices": [
+                    {
+                      "name": "本频道",
+                      "value": "channel"
+                    },
+                    {
+                      "name": "本类别",
+                      "value": "category"
+                    },
+                    {
+                      "name": "全服务器",
+                      "value": "guild"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "跟随上级",
+              "description": "删掉这一层的设置，跟着上一级走（频道跟类别，类别跟全服务器）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "范围",
+                  "description": "本频道、本类别，还是全服务器（不选 = 本频道）",
+                  "required": false,
+                  "choices": [
+                    {
+                      "name": "本频道",
+                      "value": "channel"
+                    },
+                    {
+                      "name": "本类别",
+                      "value": "category"
+                    },
+                    {
+                      "name": "全服务器",
+                      "value": "guild"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "设置",
+          "description": "调整单项参数：主动发言、冒泡、记忆共享、发图、别名等（值填“默认”恢复）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "参数",
+              "description": "要改哪个参数",
+              "required": true,
+              "choices": [
+                {
+                  "name": "主动发言",
+                  "value": "proactive"
+                },
+                {
+                  "name": "几分钟看一眼",
+                  "value": "check_minutes"
+                },
+                {
+                  "name": "聊起来就跟着",
+                  "value": "follow"
+                },
+                {
+                  "name": "冒泡",
+                  "value": "bubble"
+                },
+                {
+                  "name": "冷场秒数",
+                  "value": "quiet_seconds"
+                },
+                {
+                  "name": "最长等待秒",
+                  "value": "max_wait_seconds"
+                },
+                {
+                  "name": "每人每分钟点名",
+                  "value": "mention_rate_limit"
+                },
+                {
+                  "name": "别名",
+                  "value": "aliases"
+                },
+                {
+                  "name": "记忆共享",
+                  "value": "share_memory"
+                },
+                {
+                  "name": "发图",
+                  "value": "images"
+                },
+                {
+                  "name": "人设卡",
+                  "value": "cards"
+                },
+                {
+                  "name": "长期记忆",
+                  "value": "long_memory"
+                },
+                {
+                  "name": "私信",
+                  "value": "dm"
+                },
+                {
+                  "name": "私信记忆",
+                  "value": "dm_memory"
+                },
+                {
+                  "name": "跨服务器",
+                  "value": "cross_server"
+                },
+                {
+                  "name": "提醒",
+                  "value": "reminders"
+                }
+              ]
+            },
+            {
+              "type": 3,
+              "name": "值",
+              "description": "新的值（开关类的填 开 / 关，选好参数会弹出来）；填“默认”恢复成上一级的设置",
+              "required": true,
+              "autocomplete": true
+            },
+            {
+              "type": 3,
+              "name": "范围",
+              "description": "本频道、本类别，还是全服务器默认（不选 = 本频道）",
+              "required": false,
+              "choices": [
+                {
+                  "name": "本频道",
+                  "value": "channel"
+                },
+                {
+                  "name": "本类别",
+                  "value": "category"
+                },
+                {
+                  "name": "全服务器",
+                  "value": "guild"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "档位",
+          "description": "一键套用主动发言的节奏：安静 / 普通 / 话痨",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "档位",
+              "description": "选一个档位",
+              "required": true,
+              "choices": [
+                {
+                  "name": "安静：平时每 10～15 分钟看一眼，说完就回到平时，不跟着聊",
+                  "value": "安静"
+                },
+                {
+                  "name": "普通：平时每 5～8 分钟看一眼，聊起来就跟着",
+                  "value": "普通"
+                },
+                {
+                  "name": "话痨：平时每 3～5 分钟看一眼，聊起来就跟着",
+                  "value": "话痨"
+                }
+              ]
+            },
+            {
+              "type": 3,
+              "name": "范围",
+              "description": "本频道、本类别，还是全服务器默认（不选 = 本频道）",
+              "required": false,
+              "choices": [
+                {
+                  "name": "本频道",
+                  "value": "channel"
+                },
+                {
+                  "name": "本类别",
+                  "value": "category"
+                },
+                {
+                  "name": "全服务器",
+                  "value": "guild"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "人设",
+          "description": "修改人设（会弹出编辑框）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "范围",
+              "description": "全服务器、本类别，还是只改本频道（不选 = 全服务器）",
+              "required": false,
+              "choices": [
+                {
+                  "name": "本频道",
+                  "value": "channel"
+                },
+                {
+                  "name": "本类别",
+                  "value": "category"
+                },
+                {
+                  "name": "全服务器",
+                  "value": "guild"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "表情包",
+          "description": "这个服务器的表情包库：查看、上传、删除（它会按名字挑着发）",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "列出这个服务器的表情包，还有通用库里的",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "上传",
+              "description": "往这个服务器的表情包库里加一张图",
+              "type": 1,
+              "options": [
+                {
+                  "type": 11,
+                  "name": "图片",
+                  "description": "PNG、JPG、GIF、WebP，8 MB 以内",
+                  "required": true
+                },
+                {
+                  "type": 3,
+                  "name": "名字",
+                  "description": "表情包的名字，写清楚是什么意思，比如“熊猫头-无语”（它按名字挑图）；不填就用文件名",
+                  "required": false
+                }
+              ]
+            },
+            {
+              "name": "删除",
+              "description": "从这个服务器的表情包库里删掉一张",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "名字",
+                  "description": "要删哪一张（从弹出的列表里选，输入几个字能筛选；也可以直接打名字）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "长期记忆",
+          "description": "这个服务器的长期记忆（它记下的约定、大事、梗和剧情）：查看、添加、删除、清空",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "列出这个服务器的长期记忆；选了编号就只看那一条的全文",
+              "type": 1,
+              "options": [
+                {
+                  "type": 4,
+                  "name": "编号",
+                  "description": "只看第几条的全文（列表里有内容；输入几个字可以筛选）；不选 = 全部列出来",
+                  "required": false,
+                  "autocomplete": true
+                }
+              ]
+            },
+            {
+              "name": "添加",
+              "description": "让它记下一件事（一条只记一件事）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "内容",
+                  "description": "要记的事（一条只记一件事）",
+                  "required": true
+                }
+              ]
+            },
+            {
+              "name": "删除",
+              "description": "删掉长期记忆里的一条",
+              "type": 1,
+              "options": [
+                {
+                  "type": 4,
+                  "name": "编号",
+                  "description": "要删第几条（列表里有内容；输入几个字可以筛选）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            },
+            {
+              "name": "清空",
+              "description": "清空这个服务器的全部长期记忆（会再确认一次）",
+              "type": 1,
+              "options": []
+            }
+          ]
+        },
+        {
+          "name": "兴趣",
+          "description": "这个频道的人感兴趣的话题：它冒泡时拿去搜最近的新鲜事",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "这个频道记着哪些感兴趣的话题、哪些不让搜",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "添加",
+              "description": "给这个频道加一个感兴趣的话题",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "话题",
+                  "description": "几个词就够，比如“原神 新版本”“显卡价格”（它搜的时候会自己限定最近几天）",
+                  "required": true
+                }
+              ]
+            },
+            {
+              "name": "删除",
+              "description": "删掉一个话题：它自己看出来的会记成“不让搜”，以后不再搜",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "话题",
+                  "description": "要删哪个（从弹出的列表里选，输入几个字能筛选）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "提醒",
+          "description": "群友让它到点在频道里提醒的事：查看、取消",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "这个服务器里设着的、到点在频道里说的提醒",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "取消",
+              "description": "取消这个服务器里的一条提醒",
+              "type": 1,
+              "options": [
+                {
+                  "type": 4,
+                  "name": "编号",
+                  "description": "取消哪一条（会列出这个服务器里设着的；输入几个字可以筛选）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "公告频道",
+          "description": "bot 主人发更新公告时发到这个服务器的哪个频道（没设 = 不收）",
+          "type": 2,
+          "options": [
+            {
+              "name": "设为",
+              "description": "让更新公告发到一个频道（不填 = 就是这个频道）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 7,
+                  "name": "频道",
+                  "description": "发到哪个文字频道；不填 = 现在这个频道",
+                  "required": false,
+                  "channel_types": [
+                    0,
+                    5
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "取消",
+              "description": "这个服务器不再收更新公告",
+              "type": 1,
+              "options": []
+            }
+          ]
+        },
+        {
+          "name": "状态",
+          "description": "查看本频道的设置、主动发言的节奏和今天的花费",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "清空记忆",
+          "description": "清空本频道的对话记录和摘要，让它从头开始",
+          "type": 1,
+          "options": []
+        }
+      ],
+      "nsfw": false,
+      "dm_permission": false,
+      "default_member_permissions": 32,
+      "contexts": null,
+      "integration_types": null
+    },
+    {
+      "name": "ds-rp",
+      "description": "查看、修改你在这个服务器的人设卡（只有你自己看得到）",
+      "type": 1,
+      "options": [
+        {
+          "type": 3,
+          "name": "操作",
+          "description": "编辑（不选就是编辑）/ 改回上一版 / 清空",
+          "required": false,
+          "choices": [
+            {
+              "name": "编辑",
+              "value": "edit"
+            },
+            {
+              "name": "改回上一版",
+              "value": "undo"
+            },
+            {
+              "name": "清空",
+              "value": "clear"
+            }
+          ]
+        }
+      ],
+      "nsfw": false,
+      "dm_permission": true,
+      "default_member_permissions": null,
+      "contexts": [
+        0,
+        1
+      ],
+      "integration_types": null
+    },
+    {
+      "name": "ds-music",
+      "description": "点歌：在语音频道里放 B站视频的声音",
+      "type": 1,
+      "options": [
+        {
+          "name": "播放",
+          "description": "点一首歌：写歌名（加上歌手更准），或者贴 B站视频链接",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "歌",
+              "description": "比如“周杰伦 晴天”，或者 B站视频链接、BV 号（只能放 B站的，不放直播）",
+              "required": true,
+              "min_length": 1,
+              "max_length": 200
+            }
+          ]
+        },
+        {
+          "name": "切歌",
+          "description": "跳过正在放的这首（要在它放歌的语音频道里）",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "暂停",
+          "description": "暂停正在放的歌（要在它放歌的语音频道里）",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "继续",
+          "description": "接着放暂停的歌（要在它放歌的语音频道里）",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "停止",
+          "description": "停止放歌、清空队列，让它离开语音频道（要在它放歌的语音频道里）",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "队列",
+          "description": "看看正在放什么、后面还有哪些",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "删除",
+          "description": "从队列里删掉一首：输入时会列出队列里的歌；不填就删你自己最近点的那首",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "歌",
+              "description": "选一首，或者填队列里的编号（看“队列”）、歌名；不填 = 你自己最近点的那首",
+              "required": false,
+              "autocomplete": true,
+              "min_length": 1,
+              "max_length": 100
+            }
+          ]
+        },
+        {
+          "name": "清空",
+          "description": "清掉后面排着的歌，正在放的这首接着放完（要在它放歌的语音频道里）",
+          "type": 1,
+          "options": []
+        }
+      ],
+      "nsfw": false,
+      "dm_permission": false,
+      "default_member_permissions": null,
+      "contexts": null,
+      "integration_types": null
+    },
+    {
+      "name": "ds-dm",
+      "description": "私信它：私信里用哪个服务器的人设和记忆、今天的额度（服务器里、私信里都能用）",
+      "type": 1,
+      "options": [
+        {
+          "name": "服务器",
+          "description": "私信里用哪个服务器的人设、长期记忆和人设卡（换了会清空私信记录）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "服务器",
+              "description": "你和它都在的服务器（输入几个字可以筛选）；在服务器里用、不填 = 这个服务器",
+              "required": false,
+              "autocomplete": true
+            }
+          ]
+        },
+        {
+          "name": "个人提示词",
+          "description": "在服务器人设上补充你的私信偏好，只影响你和它的私信。留空提交可清除",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "状态",
+          "description": "私信现在用哪个服务器、有没有个人提示词、今天私信花了多少",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "主动",
+          "description": "让它隔一阵主动私信你：关 / 低 / 中 / 高，还可以定只在几点到几点之间发（只管你自己的）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "档位",
+              "description": "关 = 不主动找你；低 / 中 / 高 = 你一阵子没找它，它来找你的勤快程度（不选 = 只看现在的设置）",
+              "required": false,
+              "choices": [
+                {
+                  "name": "关",
+                  "value": "off"
+                },
+                {
+                  "name": "低：6～10 小时没聊，一天最多 1～2 次",
+                  "value": "low"
+                },
+                {
+                  "name": "中：3～5 小时没聊，一天最多 3～4 次",
+                  "value": "mid"
+                },
+                {
+                  "name": "高：1.5～3 小时没聊，一天最多 5～7 次",
+                  "value": "high"
+                }
+              ]
+            },
+            {
+              "type": 4,
+              "name": "从几点",
+              "description": "只在几点以后发（0～23）；和「到几点」一起填，可以跨夜（22 到 2）。两个都不填 = 不改；都填 0 = 全天",
+              "required": false,
+              "min_value": 0,
+              "max_value": 23
+            },
+            {
+              "type": 4,
+              "name": "到几点",
+              "description": "到几点为止（0～23，不含这个钟点）",
+              "required": false,
+              "min_value": 0,
+              "max_value": 23
+            }
+          ]
+        },
+        {
+          "name": "记忆",
+          "description": "你的私信记忆（它和你之间记下的事）：查看、删掉某条、改成敏感 / 可共享，或者全部清空",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "操作",
+              "description": "不选 = 查看",
+              "required": false,
+              "choices": [
+                {
+                  "name": "查看",
+                  "value": "view"
+                },
+                {
+                  "name": "删除",
+                  "value": "delete"
+                },
+                {
+                  "name": "设为敏感（只在私信里用）",
+                  "value": "private"
+                },
+                {
+                  "name": "设为不敏感",
+                  "value": "public"
+                },
+                {
+                  "name": "设为可共享（它在服务器里可以自己提起）",
+                  "value": "share"
+                },
+                {
+                  "name": "取消共享",
+                  "value": "unshare"
+                },
+                {
+                  "name": "清空",
+                  "value": "clear"
+                }
+              ]
+            },
+            {
+              "type": 4,
+              "name": "编号",
+              "description": "选第几条（输入几个字可以筛选）：查看时只看这一条的全文；删除、改标记时必填",
+              "required": false,
+              "autocomplete": true
+            }
+          ]
+        },
+        {
+          "name": "提醒",
+          "description": "你让它到点提醒的事：查看、取消",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "你让它到点提醒的事（私信里设的、各个服务器里设的都在这里）",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "取消",
+              "description": "取消一条你设的提醒",
+              "type": 1,
+              "options": [
+                {
+                  "type": 4,
+                  "name": "编号",
+                  "description": "取消哪一条（会列出你设着的提醒；输入几个字可以筛选）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "更新公告",
+          "description": "bot 主人发的更新公告要不要私信给你：开 / 关（只管你自己的；不选 = 看现在的设置）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "值",
+              "description": "关 = 以后不私信你更新公告；开 = 照常收（不选 = 只看现在的设置）",
+              "required": false,
+              "choices": [
+                {
+                  "name": "开",
+                  "value": "on"
+                },
+                {
+                  "name": "关",
+                  "value": "off"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "清空",
+          "description": "清空私信里的聊天记录（服务器的长期记忆和你的人设卡不受影响）",
+          "type": 1,
+          "options": []
+        }
+      ],
+      "nsfw": false,
+      "dm_permission": true,
+      "default_member_permissions": null,
+      "contexts": [
+        0,
+        1
+      ],
+      "integration_types": [
+        0
+      ]
+    }
+  ],
+  "control": [
+    {
+      "name": "dsowner",
+      "description": "DeepSeek 群友：主人专用",
+      "type": 1,
+      "options": [
+        {
+          "name": "设置",
+          "description": "调整参数：全局默认，或者指定某个服务器",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "参数",
+              "description": "要改哪个参数（输入几个字可以筛选）",
+              "required": true,
+              "autocomplete": true
+            },
+            {
+              "type": 3,
+              "name": "值",
+              "description": "新的值；填“默认”恢复",
+              "required": true
+            },
+            {
+              "type": 3,
+              "name": "服务器id",
+              "description": "只改某个服务器就填它的 ID；不填 = 全局默认",
+              "required": false
+            }
+          ]
+        },
+        {
+          "name": "总览",
+          "description": "今天各服务器的花费和调用情况",
+          "type": 1,
+          "options": []
+        },
+        {
+          "name": "删除人设卡",
+          "description": "按用户 ID 删掉一个人在所有服务器的人设卡和他的私信记忆（看不到内容）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "用户id",
+              "description": "那个人的用户 ID（开发者模式下右键他的头像 → 复制用户 ID）",
+              "required": true
+            }
+          ]
+        },
+        {
+          "name": "公告",
+          "description": "发一条更新公告：先弹出编辑框，看过预览、点了“发送”才发（原样发，不经过模型）",
+          "type": 1,
+          "options": [
+            {
+              "type": 3,
+              "name": "范围",
+              "description": "发给谁",
+              "required": true,
+              "choices": [
+                {
+                  "name": "服务器：发到设了公告频道的服务器",
+                  "value": "server"
+                },
+                {
+                  "name": "私信：发给最近 30 天私信过它、没拒收的人",
+                  "value": "dm"
+                },
+                {
+                  "name": "全部：两边都发（同一份内容）",
+                  "value": "all"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "服务器组",
+          "description": "（Beta）把几个服务器连成一组：共用人设卡和长期记忆，开了记忆共享的频道能互相翻记录",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "现在有哪些服务器组",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "连起来",
+              "description": "把两个服务器连成一组（连到的那个已经在组里，就加进那个组）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "服务器",
+                  "description": "哪个服务器（从弹出的列表里选，输入几个字能筛选）",
+                  "required": true,
+                  "autocomplete": true
+                },
+                {
+                  "type": 3,
+                  "name": "连到",
+                  "description": "连到哪个服务器（它已经在组里，就加进那个组）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            },
+            {
+              "name": "退出",
+              "description": "让一个服务器退出它的组（它带走一份组里的人设卡和长期记忆）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "服务器",
+                  "description": "哪个服务器（从弹出的列表里选，输入几个字能筛选）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "chatsync",
+          "description": "（Beta）把几个服务器的频道连通：共用一份聊天记录，在哪个频道叫它都知道别处在聊什么",
+          "type": 2,
+          "options": [
+            {
+              "name": "查看",
+              "description": "现在有哪些连通组",
+              "type": 1,
+              "options": []
+            },
+            {
+              "name": "连通",
+              "description": "把两个频道连通（连到的那个已经连通了，就加进它那一组）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "频道",
+                  "description": "哪个频道（从弹出的列表里选，能按服务器名、频道名筛选；也可以用 # 选，或者打频道名）",
+                  "required": true,
+                  "autocomplete": true
+                },
+                {
+                  "type": 3,
+                  "name": "连到",
+                  "description": "连到哪个频道（它已经连通了，就加进它那一组）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            },
+            {
+              "name": "断开",
+              "description": "让一个频道断开连通（它带回自己这次连通期间的聊天）",
+              "type": 1,
+              "options": [
+                {
+                  "type": 3,
+                  "name": "频道",
+                  "description": "哪个频道（从弹出的列表里选，能按服务器名、频道名筛选；也可以用 # 选，或者打频道名）",
+                  "required": true,
+                  "autocomplete": true
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "nsfw": false,
+      "dm_permission": false,
+      "default_member_permissions": 32,
+      "contexts": null,
+      "integration_types": null
+    }
+  ],
+  "shared_descriptions": {
+    "ds-rp": "查看、修改你的人设卡（所有服务器共用一张，只有你自己看得到）",
+    "ds-dm 服务器": "私信里用哪个服务器的人设和长期记忆（换了会清空私信记录）",
+    "dsowner 服务器组": "（Beta）把几个服务器连成一组：共用长期记忆，开了记忆共享的频道能互相翻记录（人设卡本来就共用）",
+    "dsowner 服务器组 退出": "让一个服务器退出它的组（它带走一份组里的长期记忆）"
+  }
+}

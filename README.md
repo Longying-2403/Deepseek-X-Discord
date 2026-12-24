@@ -2,6 +2,8 @@
 
 **中文** | [English](https://github.com/Longying-2403/Deepseek-X-Discord/tree/english)
 
+> **Rust 分支**　切换前请先阅读 [NAS 部署、备份和回退](RUST_DEPLOYMENT.md)。单独运行原有 Compose 文件仍会启动 Python。Rust 需要显式加载第二份配置，点歌仅支持已授权的本地音频。
+
 [![tests](https://github.com/Longying-2403/Deepseek-X-Discord/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Longying-2403/Deepseek-X-Discord/actions/workflows/tests.yml)
 
 一个用 DeepSeek V4.1 Flash（`deepseek-flash`）驱动、像普通群友一样待在 Discord 服务器里的 bot：
@@ -519,6 +521,9 @@ python -m dsbot
 **加表情就够的时候不硬回**：被叫到时，如果对方的话不需要它说什么（道谢、晚安、收到、哈哈哈、只是给它看个东西），它会只加个表情；好几个人同时叫它，也不一定每条都回话。
 
 **@ 人和频道**：它话里写 `@名字 `、`#频道名 `（名字后面空一格），发出去之前会换成真的 @ 和频道链接。
+
+> **Rust 版的范围**　只匹配最近 512 条网关消息中、24 小时内在当前频道发言的真人，不通过人设卡或服务器搜索补全。频道链接仅限本服公开且 Bot 可见的频道和帖子。私信不自动展开名字。详见[迁移记录](RUST_MIGRATION.md)。
+
 - **能 @ 的人**：最近在这个频道说过话的、最近消息里被 @ 过的、这个服务器有人设卡的；都对不上的话，再按名字的开头在服务器成员里找一次（Discord 按用户名和服务器昵称找）。同名分不清的、它自己、别的 bot，保持普通文字。@everyone、@here、身份组永远不会变成真的 @。
 - **名字后面要隔开**（空格、标点或者结尾）才会换：“@阿明 快上线”会换，“@阿明快上线”不换。这样“@大家”不会被当成 @ 一个叫“大”的人。代码块和网址里的 @（比如 `youtube.com/@xxx`）也不换。
 - **什么时候真的提醒**：只在有人叫它的时候；它这一次回话（分几条发也算一次）最多提醒 3 个人；同一个人 5 分钟内最多被它提醒一次；整个服务器 10 分钟内最多提醒 10 次。其他时候 @ 只显示成蓝字，不发通知。它主动插话时也只显示、不提醒。

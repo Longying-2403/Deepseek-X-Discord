@@ -1,0 +1,387 @@
+//! 交互令牌只用于这一次回调或编辑原回复，不进聊天记录、确认状态或日志。
+use super::*;
+use crate::discord::{
+    admin::AdminInput,
+    announce::{self, Plan},
+    commands::{Interaction, reply},
+    state::GuildQuery,
+};
+use serde_json::json;
+
+#[derive(Default)]
+pub(super) struct Notices {
+    current: Option<Notice>,
+}
+struct Notice {
+    token: String,
+    guild: Option<u64>,
+    channel: u64,
+    expires: f64,
+    scope: String,
+    content: Option<(String, String, Plan)>,
+}
+fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() < 512
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
+    async fn interaction_write(
+        &mut self,
+        method: &'static str,
+        iid: u64,
+        path: String,
+        body: Value,
+    ) -> bool {
+        let api = self.api.clone();
+        self.write_now(
+            async move { Ok(api.call(method, &path, Some(body)).await.ok().map(|_| iid)) },
+        )
+        .await
+        .is_ok_and(|id| id.is_some())
+    }
+    async fn callback(&mut self, iid: u64, token: &str, body: Value) -> bool {
+        let path = format!("/interactions/{iid}/{token}/callback");
+        let result = self.interaction_write("POST", iid, path, body).await;
+        eprintln!("Discord 交互回调{}", if result { "成功" } else { "失败" });
+        result
+    }
+    fn plan(&self, scope: &str, at: f64) -> Result<Plan> {
+        let mut plan = Plan::new(scope, self.db, &self.engine, &self.state.guilds, at)?;
+        plan.restrict(&self.policy.channels, self.policy.direct_messages);
+        Ok(plan)
+    }
+    async fn announce(&mut self, i: &Interaction, token: &str, at: f64) -> Result<Option<Value>> {
+        let invalid = || Some(reply("这次公告确认已经过期，请重新使用 /dsowner 公告。"));
+        if i.command == "dsowner" {
+            let Some(scope) = i.options["范围"]
+                .as_str()
+                .filter(|s| matches!(*s, "server" | "dm" | "all"))
+            else {
+                return Ok(invalid());
+            };
+            let key = format!("{:016x}", rand::random::<u64>());
+            self.notices.current = Some(Notice {
+                token: key.clone(),
+                guild: i.guild,
+                channel: i.channel,
+                scope: scope.to_owned(),
+                expires: at + 600.,
+                content: None,
+            });
+            return Ok(Some(
+                json!({"type":9,"data":{"title":"编辑更新公告","custom_id":format!("news:compose:{key}"),
+                "components":[
+                    {"type":18,"label":"标题","component":{"type":4,"style":1,"custom_id":"title","max_length":80,"value":announce::default_title(),"required":false}},
+                    {"type":18,"label":"正文","component":{"type":4,"style":2,"custom_id":"body","max_length":1700,"value":announce::draft(scope),"required":true}}
+                ]}}),
+            ));
+        }
+        let Some(mut notice) = self.notices.current.take() else {
+            return Ok(invalid());
+        };
+        let key = notice.token.clone();
+        if i.channel != notice.channel
+            || i.guild != notice.guild
+            || !i.custom_id.ends_with(&format!(":{key}"))
+        {
+            self.notices.current = Some(notice);
+            return Ok(invalid());
+        }
+        if notice.expires < at {
+            return Ok(invalid());
+        }
+        if i.kind == 5 && i.custom_id == format!("news:compose:{key}") && notice.content.is_none() {
+            let (Some(title), Some(body)) =
+                (i.options["title"].as_str(), i.options["body"].as_str())
+            else {
+                return Ok(invalid());
+            };
+            if body.trim().is_empty() || body.chars().count() > 1700 || title.chars().count() > 80 {
+                return Ok(invalid());
+            }
+            let plan = self.plan(&notice.scope, at)?;
+            if plan.empty() {
+                return Ok(Some(reply(format!(
+                    "没有可用的收件人。\n{}",
+                    plan.preview()
+                ))));
+            }
+            let mut response = reply(plan.preview());
+            response["data"]["embeds"] =
+                json!([{"description":announce::compose(title,body,false)}]);
+            response["data"]["components"] = json!([{"type":1,"components":[
+                {"type":2,"style":4,"label":"确认发送","custom_id":format!("news:send:{key}")},
+                {"type":2,"style":2,"label":"取消","custom_id":format!("news:cancel:{key}")}
+            ]}]);
+            notice.content = Some((title.into(), body.into(), plan));
+            self.notices.current = Some(notice);
+            return Ok(Some(response));
+        }
+        if i.kind != 3 {
+            return Ok(invalid());
+        }
+        if i.custom_id == format!("news:cancel:{key}") {
+            return Ok(Some(
+                json!({"type":7,"data":{"content":"已取消公告。","components":[],"embeds":[]}}),
+            ));
+        }
+        if i.custom_id != format!("news:send:{key}") {
+            return Ok(invalid());
+        }
+        let Some((title, body, plan)) = notice.content else {
+            return Ok(invalid());
+        };
+        if self.announcing {
+            return Ok(Some(reply("已有公告正在发送。")));
+        }
+        if plan != self.plan(&notice.scope, at)? {
+            return Ok(Some(reply("收件范围已改变，请重新预览公告。")));
+        }
+        if !self
+            .callback(
+                i.id,
+                token,
+                json!({"type":7,"data":{"content":"正在发送公告…","components":[],"embeds":[]}}),
+            )
+            .await
+        {
+            return Ok(None);
+        }
+        self.announcing = true;
+        let (db, api) = (self.db, self.api.clone());
+        let path = format!(
+            "/webhooks/{}/{token}/messages/@original",
+            self.policy.application
+        );
+        let stop = self.stopping.subscribe();
+        self.jobs.push(Box::pin(async move {
+            if *stop.borrow() {
+                return Ok(Done::Announced);
+            }
+            let text = plan
+                .send_until(&title, &body, db, &api, at, || *stop.borrow())
+                .await
+                .unwrap_or_else(|_| "公告未全部完成，请先核对已发送的内容。".into());
+            if *stop.borrow() {
+                return Ok(Done::Announced);
+            }
+            let mut body = reply(text)["data"].take();
+            body.as_object_mut().unwrap().remove("flags");
+            let _ = api.call("PATCH", &path, Some(body)).await;
+            Ok(Done::Announced)
+        }));
+        Ok(None)
+    }
+
+    async fn personal_guilds(
+        &mut self,
+        i: &Interaction,
+        at: f64,
+    ) -> Result<Option<Vec<(u64, String)>>> {
+        // 只验证本次操作依赖的服务器。列候选和按名称消歧时才需要查多服。
+        let query = if i.command == "ds-dm" && i.path == "服务器" {
+            let name = i.options["服务器"].as_str().unwrap_or_default().trim();
+            if i.kind == 4 {
+                GuildQuery::Suggest {
+                    words: name,
+                    home: self.db.dm_home(i.user as i64)?.map(|(gid, _)| gid as u64),
+                }
+            } else if name.is_empty() {
+                let Some(gid) = i.guild else {
+                    return Ok(Some(Vec::new()));
+                };
+                GuildQuery::ById(gid)
+            } else if let Ok(gid) = name.parse() {
+                GuildQuery::ById(gid)
+            } else {
+                GuildQuery::ByName(name)
+            }
+        } else if (i.command == "ds-dm" && matches!(i.path.as_str(), "状态" | "个人提示词"))
+            || i.custom_id.starts_with("ds:prompt:")
+            || (i.guild.is_none() && (i.command == "ds-rp" || i.custom_id.starts_with("ds:card:")))
+        {
+            let Some((gid, _)) = self.db.dm_home(i.user as i64)? else {
+                return Ok(Some(Vec::new()));
+            };
+            if self.state.unavailable.contains(&(gid as u64)) {
+                return Ok(None);
+            }
+            GuildQuery::ById(gid as u64)
+        } else {
+            return Ok(Some(Vec::new()));
+        };
+        Ok(self
+            .state
+            .candidates(&self.api, &mut self.engine, i.user, at, query)
+            .await)
+    }
+
+    async fn respond(
+        &mut self,
+        i: &Interaction,
+        event: &Value,
+        token: &str,
+        at: f64,
+    ) -> Result<Option<Value>> {
+        let owner = i.command == "dsowner"
+            || i.custom_id.starts_with("p8owner:")
+            || i.custom_id.starts_with("news:");
+        if owner {
+            if self.policy.owner != i.user
+                || !i.guild.is_some_and(|g| self.policy.controls.contains(&g))
+            {
+                return Ok(Some(reply("需要控制服务器的 Bot 主人操作。")));
+            }
+            if i.path == "公告" || i.custom_id.starts_with("news:") {
+                return self.announce(i, token, at).await;
+            }
+        }
+        if i.command == "ds-music"
+            && self.cfg.bot.music
+            && let Some(v) = &self.services.voice
+        {
+            if !self.channel_enabled(i.channel)? && !v.can_stop_here(i) {
+                return Ok(Some(if i.kind == 4 {
+                    commands::choices(vec![])
+                } else {
+                    reply("这个频道不在它回应的区域里，换个频道点歌。")
+                }));
+            }
+            return Ok(Some(v.slash(i, at)));
+        }
+        let Some(candidates) = self.personal_guilds(i, at).await? else {
+            return Ok(Some(reply(if i.path == "服务器" {
+                "暂时无法确认服务器成员资格，未切换私信服务器。请稍后重试或从列表中选择。"
+            } else {
+                "暂时无法确认服务器成员资格，本次未作更改。请稍后重试。"
+            })));
+        };
+        let ctx = commands::Context {
+            db: self.db,
+            cfg: self.cfg,
+            owner: Some(self.policy.owner),
+            guilds: &candidates,
+            now: at,
+        };
+        if owner {
+            let filtered;
+            let guilds = if self.policy.channels.is_empty() {
+                &self.state.guilds
+            } else {
+                filtered = self
+                    .state
+                    .guilds
+                    .iter()
+                    .map(|(&id, g)| (id, self.policy.command_guild(g).into_owned()))
+                    .collect();
+                &filtered
+            };
+            let v = self.owner.handle(i, &mut self.engine, &ctx, guilds)?;
+            for (cid, note) in self.owner.take_notices() {
+                if self.permitted(cid) && self.state.channels.get(&cid).is_some_and(|p| p.public) {
+                    self.note(cid, note);
+                }
+            }
+            return Ok(Some(v));
+        }
+        if i.command == "dsadmin" || i.custom_id.starts_with("p8admin:") {
+            if !commands::manages(event) {
+                return Ok(Some(reply("需要管理服务器权限。")));
+            }
+            let Some(guild) = i.guild.and_then(|gid| self.state.guilds.get(&gid)) else {
+                return Ok(Some(reply("找不到这个服务器。")));
+            };
+            if i.path == "公告频道 设为"
+                && id(&i.options["频道"]).is_some_and(|n| !self.accepts_channel(n))
+            {
+                return Ok(Some(reply("该频道不在允许的测试范围内。")));
+            }
+            let visible = self.policy.command_guild(guild);
+            let input = AdminInput {
+                guild: &visible,
+                event,
+                http: self.http,
+                parser: self.services.parser,
+            };
+            let answer = self.admin.handle(i, &mut self.engine, &ctx, input).await?;
+            self.restore()?;
+            return Ok(Some(answer));
+        }
+        let result = commands::personal(i, &mut self.engine, &ctx)?;
+        if i.command == "ds-dm" && i.kind == 2 {
+            self.state.refresh_homes(self.db)?;
+            self.restore()?;
+        }
+        Ok(result.or_else(|| Some(reply("此按钮已失效，请重新运行命令。"))))
+    }
+
+    pub(super) async fn interaction(&mut self, event: Value, at: f64) -> Result<()> {
+        if !self.state.online || id(&event["application_id"]) != Some(self.policy.application) {
+            return Ok(());
+        }
+        let (Some(iid), Some(token)) = (
+            id(&event["id"]),
+            event["token"].as_str().filter(|s| valid_token(s)),
+        ) else {
+            return Ok(());
+        };
+        let guild = id(&event["guild_id"]);
+        let Some(cid) = id(&event["channel_id"]).or_else(|| id(&event["channel"]["id"])) else {
+            return Ok(());
+        };
+        let allowed = match guild {
+            Some(g) => {
+                self.accepts_guild(g)
+                    && self.accepts_channel(cid)
+                    && self.state.location(cid) == Some((g, None))
+            }
+            None => {
+                let user = id(&event["user"]["id"]);
+                user.is_some()
+                    && self.accepts_dm(user)
+                    && !self.state.channels.contains_key(&cid)
+                    && self.state.homes.get(&cid).is_none_or(|h| Some(h.0) == user)
+                    && (event["channel"]["type"].is_null() || event["channel"]["type"] == 1)
+            }
+        };
+        if !allowed || !self.state.interactions.insert(iid) {
+            return Ok(());
+        }
+        let control = guild.filter(|g| self.policy.controls.contains(g));
+        let parsed = commands::parse(&event, Some(self.policy.owner), control);
+        let i = match parsed {
+            Ok(i) => i,
+            Err(body) => {
+                self.callback(iid, token, body).await;
+                return Ok(());
+            }
+        };
+        if i.command == "dsadmin"
+            && i.kind == 2
+            && matches!(i.path.as_str(), "表情包 上传" | "表情包 删除")
+        {
+            if let Some(error) = self.queue_upload(&i, &event, token) {
+                self.callback(iid, token, error).await;
+            }
+            return Ok(());
+        }
+        let res = self
+            .respond(&i, &event, token, at)
+            .await
+            .unwrap_or_else(|_| {
+                Some(if i.kind == 4 {
+                    commands::choices(vec![])
+                } else {
+                    reply("操作未完成，请先检查当前状态。")
+                })
+            });
+        if let Some(response) = res {
+            self.callback(iid, token, response).await;
+        }
+        Ok(())
+    }
+}

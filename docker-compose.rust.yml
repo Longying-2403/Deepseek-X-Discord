@@ -1,0 +1,18 @@
+# 与 docker-compose.yml 一起使用。保留 .env、只读配置、data 和 45 秒停机窗口。
+services:
+  dsbot:
+    image: dsbot-rust:local
+    build:
+      context: .
+      dockerfile: rust/Dockerfile
+      target: deployment
+    command: ["--serve"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    # 开启本地点歌时，在 .env 中指定三个频道相关 ID 和 DSBOT_MUSIC_DIR=/music。
+    # volumes:
+    #   - ./music:/music:ro
