@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS dm_homes (
 );
 CREATE INDEX IF NOT EXISTS idx_dm_homes_channel ON dm_homes (channel_id);
 CREATE INDEX IF NOT EXISTS idx_dm_homes_guild ON dm_homes (guild_id);
+CREATE TABLE IF NOT EXISTS dm_prompts (
+    user_id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,  -- 各服务器的人设不同，私信补充也分开存
+    prompt TEXT NOT NULL,
+    PRIMARY KEY (user_id, guild_id)
+);
 CREATE TABLE IF NOT EXISTS dm_reach (
     user_id INTEGER PRIMARY KEY,  -- 让它主动私信自己的人（/ds-dm 主动；每个人只管自己的）
     level TEXT NOT NULL,          -- low / mid / high（关掉就删掉这一行）
@@ -941,6 +947,25 @@ class Store:
                 "channel_id = COALESCE(excluded.channel_id, dm_homes.channel_id), updated_at = excluded.updated_at",
                 (user_id, guild_id, channel_id, time.time()),
             )
+
+    def dm_prompt(self, user_id: int, guild_id: int) -> str:
+        """本人在这个服务器的人设上加的私信提示词，没设时只用原人设。"""
+        row = self.db.execute(
+            "SELECT prompt FROM dm_prompts WHERE user_id = ? AND guild_id = ?", (user_id, guild_id)
+        ).fetchone()
+        return row["prompt"] if row is not None else ""
+
+    def set_dm_prompt(self, user_id: int, guild_id: int, text: str) -> None:
+        text = text.strip()
+        with self.db:
+            if not text:
+                self.db.execute("DELETE FROM dm_prompts WHERE user_id = ? AND guild_id = ?", (user_id, guild_id))
+            else:
+                self.db.execute(
+                    "INSERT INTO dm_prompts (user_id, guild_id, prompt) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, guild_id) DO UPDATE SET prompt = excluded.prompt",
+                    (user_id, guild_id, text),
+                )
 
     def dm_reach(self, user_id: int) -> tuple[str, int | None, int | None] | None:
         """他让它主动私信自己的设置：(档位, 从几点, 到几点)；没开是 None。"""

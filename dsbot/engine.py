@@ -25,7 +25,15 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any, AsyncContextManager, Awaitable, Callable, Iterable, Protocol, Sequence
 
-from .actions import dump_actions, mentions_kinds, parse_actions
+from .actions import (
+    MAX_MESSAGES_PER_ROUND,
+    SEND_KINDS,
+    dump_actions,
+    mentions_kinds,
+    parse_actions,
+    parse_response,
+    reply_messages,
+)
 from .config import AppConfig
 from .dstools import BilledCancellation
 from .files import classify, max_bytes_for, read_file
@@ -91,6 +99,7 @@ from .prompts import (
     DESKTOP_RESULT,
     DESKTOP_URL_NOT_HIS,
     DM_LIMIT_TEXT,
+    DM_PROMPT_MAX_CHARS,
     EDIT_NOTE,
     EDIT_NOTE_LOST,
     PASSIVE_REJECTED,
@@ -179,11 +188,10 @@ from .render import (
 )
 from .settings import Settings, View
 from .store import Conversation, Store, Turn
-from .textutil import DISCORD_LIMIT, Said, one_line, quoted_cards, quotes_card, split_for_discord, touches_card, typing_delay
+from .textutil import DISCORD_LIMIT, Said, one_line, quoted_cards, quotes_card, touches_card, typing_delay
 
 log = logging.getLogger(__name__)
 
-MAX_MESSAGES_PER_ROUND = 4  # 一轮最多发几条消息
 SID_MAP_LIMIT = 4000
 BAD_REQUEST = {400, 413, 422}  # 重试也没用的错误：这批消息本身有问题
 ERROR_BACKOFF = 60.0  # 普通错误后，这个频道多久内不主动判断
@@ -290,7 +298,6 @@ def _member_blocks(lines: list[str]) -> list[str]:
 
 
 _MUSIC_RESULT_HEAD = MUSIC_RESULT.split("{", 1)[0]  # “（点歌：”
-SEND_KINDS = ("sticker", "meme", "pick")  # 发出去的是一张图：和说话一样算“开口了”
 CHAT_KINDS = ("reply", "react", *SEND_KINDS)  # 群里看得到的动作（照念了人设卡、让它重说时，换掉的是这些）
 RECENT_LINKS_KEEP = 30  # 每个频道记住最近多少条带链接的消息（模型可以用 read 要求打开）
 MAX_RECALLS = 2
@@ -2903,8 +2910,8 @@ class Engine:
                 self._bubble_done(st, view, decided_reply, actions)
             self.store.set_outcome(row, "recited" if row in self._recited_rows else outcome)
             self._recited_rows.discard(row)
-            # 对话里附着人设卡时不给管理员看模型的“想法”（里面可能引用了别人的卡）
-            private_bits = bool(st.cards_shown or card_lines or seen or dm_lines or st.dm_memory_shown or self._dm_memory_in_prompt(st, view))
+            # 想法可能引用人设卡、私信记忆或私信提示词，状态和日志都不展示。
+            private_bits = bool(st.cards_shown or card_lines or seen or dm_lines or st.dm_memory_shown or self._dm_context_in_prompt(st))
             st.last_decision = self._describe(kind, outcome, actions, completion, hide_reason=private_bits)
         if reminds and st.generation == generation:
             try:
@@ -2932,6 +2939,10 @@ class Engine:
             self._reach_off(st)  # 主动私信连着发不出去（他关了私信、屏蔽了它）：替他关掉，免得一直白花钱
 
         u = completion.usage
+        if private_bits:
+            thought = "（私信，想法略）" if st.private else "（附着人设卡或私信记忆，想法略）"
+        else:
+            thought = one_line(completion.reasoning or "", 160)
         log.info(
             "[%s #%s] %s → %s | 输入 %d（命中 %d）输出 %d | $%.5f | %s",
             info.guild_name,
@@ -2942,9 +2953,7 @@ class Engine:
             u.hit,
             u.output,
             cost,
-            "（附着人设卡或私信记忆，想法略）"
-            if st.cards_shown or card_lines or seen or dm_lines or st.dm_memory_shown or self._dm_memory_in_prompt(st, view)
-            else one_line(completion.reasoning or "", 160),
+            thought,
         )
         if u.prompt_tokens > view.context_budget_tokens and st.generation == generation:
             # 平时等旧记录攒够一半再压（少让缓存失效）。实在太长（比如连着读了好几个大文件）就不等了：
@@ -2993,19 +3002,19 @@ class Engine:
         cards_here: bool = False,
     ) -> tuple[list[Action], str]:
         """解析模型输出，返回 (动作, 写进历史的内容)。cards_here：这次请求里新附了人设卡（还没记进 cards_shown）。"""
-        actions, ok = parse_actions(completion.content)
-        if not ok:
+        actions, stored = parse_response(completion.content)
+        if stored is None:
             # 对话里有人设卡时不把输出写进日志（里面可能照抄了别人的卡）
             shown = "（附着人设卡或私信记忆，内容略）" if st.cards_shown or st.dm_memory_shown or st.private or cards_here else one_line(completion.content, 200)
             log.warning("频道 %s：模型输出不是合法 JSON：%s", st.channel_id, shown)
             text = completion.content.strip()
             # 不像 JSON 的才当成直接说的话发出去；用 ``` 框起来的是写坏了的 JSON，别把它发到频道里
             if kind == "mention" and text and not text.startswith(("{", "[", "```")):
-                actions = [Action("reply", targets[-1] if targets and not st.private else None, [text[:1800]])]
+                actions = [Action("reply", targets[-1] if targets and not st.private else None, reply_messages([text]))]
             return actions, dump_actions(actions)
         tools = [a for a in actions if a.kind in TOOL_KINDS]
         if not tools:
-            return actions, completion.content
+            return actions, stored
         if not allow_tools:
             tools = [a for a in tools if a.kind in extra_tools]
         if tools:
@@ -4470,11 +4479,10 @@ class Engine:
     def _dm_memory_on(self, view: View) -> bool:
         return self.memory is not None and bool(view.dm_memory)
 
-    def _dm_memory_in_prompt(self, st: ChannelState, view: View) -> bool:
-        """这一轮的请求里有私信记忆：私信里（system prompt 里有，敏感的也在），或者频道的记录里附着某人的
-        （从记录里认：重启之后也算）。"""
+    def _dm_context_in_prompt(self, st: ChannelState) -> bool:
+        """私信即使没开记忆也可能带有个人提示词。频道里从记录识别附带的私信记忆，重启后也算。"""
         if st.private:
-            return self._dm_memory_on(view)
+            return True
         conv = st.conversation
         return conv is not None and any(t.role == "user" and has_dm_memory(t.content) for t in conv.turns)
 
@@ -5656,6 +5664,10 @@ class Engine:
         st.memory_shown = frozenset(no for no, _ in memories or [])
         group = [self._server_label(g) for g in self._group_guilds(st.guild_id)[1:]] or None
         dm_memories, dm_more = self._dm_memory_entries(st, view, info)
+        dm_prompt = ""
+        if st.private and info.dm_user is not None:
+            # 只在本轮私信用。即使人设卡或记忆跨服共享，聊天偏好也跟着实际挂靠的服务器。
+            dm_prompt = neutralize_record(self.store.dm_prompt(info.dm_user, st.guild_id)[:DM_PROMPT_MAX_CHARS])
         sync = sync_here = past = None
         if self._synced(st):
             sync = [self._sync_label(c) for c in self.store.sync_members(st.conv.key) if c != st.channel_id]
@@ -5690,6 +5702,7 @@ class Engine:
             music=self.music is not None and not st.private,
             remind=bool(view.reminders),
             dm_with=neutralize(one_line(info.dm_with, 32)) if info.dm_with is not None else None,
+            dm_prompt=dm_prompt,
             desktop=[neutralize(one_line(n, 40)) for n in self.desktop.app_names()] if self._desktop_here(st, view, info) else None,
             dm_memories=dm_memories,
             dm_memory_max=self.ec.dm_memory_max_entries,
@@ -6543,20 +6556,20 @@ class Engine:
                 if moved():
                     return spoke, reacted, failed
                 people, channels = await self._directory(st, text, kind, directory)
-                for j, chunk in enumerate(split_for_discord(text)):
-                    reply_mid, ping = reference(action, to, target_mid) if i == 0 and j == 0 else (None, False)
-                    pings = []
-                    if people or channels:
-                        chunk, pings = self._link_mentions(st, chunk, people, channels, kind, directory)
-                    try:
-                        sent = await self.transport.send(
-                            st.channel_id, chunk, reply_to=reply_mid, ping=ping, mentions=pings
-                        )
-                    except Exception:
-                        log.exception("频道 %s：发消息出错", st.channel_id)
-                        sent = None
-                    if sent is not None:
-                        spoke = True
+                # 解析时已经按 Discord 上限分段，每段各占一个名额，只有首段挂引用。
+                reply_mid, ping = reference(action, to, target_mid) if i == 0 else (None, False)
+                pings = []
+                if people or channels:
+                    text, pings = self._link_mentions(st, text, people, channels, kind, directory)
+                try:
+                    sent = await self.transport.send(
+                        st.channel_id, text, reply_to=reply_mid, ping=ping, mentions=pings
+                    )
+                except Exception:
+                    log.exception("频道 %s：发消息出错", st.channel_id)
+                    sent = None
+                if sent is not None:
+                    spoke = True
                 sent_count += 1
         return spoke, reacted, failed
 

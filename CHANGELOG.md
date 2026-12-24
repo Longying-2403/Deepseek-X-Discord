@@ -2,6 +2,11 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## 未发布 · Unreleased
+
+- 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词和 3.0.6 的 1～5 条回复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
+- This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5 and flexible replies from 3.0.6. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
+
 ## [3.1.0] - 2026-12-11
 
 > 英文版这次没有更新，还是 2.0.0。
@@ -66,6 +71,38 @@
 - `prompts.py`: `build_system_prompt(auto_links=…)`; the link line of the tools block adds "（没人叫你时也能打开）"; one sentence added to the link rules, and the `read` sentence of the action rules changed.
 - `commands.py`: the link line of `/dsadmin 状态`; `whatsnew.py`: the 3.1.0 announcement draft.
 - There are now 1683 tests (new `tests/test_auto_links.py`).
+
+## [3.0.6] - 2026-12-18
+
+### 中文
+
+- 群聊和私信都可以按内容回 1～5 条。闲聊时可以一句说完，讲解问题和接剧情时可以写完整的长段落。仍然可以只加表情或保持沉默。
+- 单条文字上限从 1900 字提高到 2000 字，超长内容会自动分段。文字分段、贴图和图片合计每轮最多 5 条，表情反应不占名额。超过上限的部分不会发送，也不会记进这轮的回复历史。
+
+从 3.0.5 升级时，更新 `dsbot` 并重新构建即可，无需更改配置或数据库。
+
+### English
+
+- In server channels and DMs, the bot can send one to five messages depending on the conversation. It can keep casual replies brief and write longer explanations or roleplay scenes. It can still react or stay silent.
+- The character limit per message increased from 1,900 to 2,000. Longer text splits automatically. Text segments, stickers and images share a five-message limit per turn. Reactions do not count. The bot leaves excess content out of both the outgoing reply and the conversation history.
+
+To upgrade from 3.0.5, update `dsbot` and rebuild the container. No configuration or database changes are required.
+
+## [3.0.5] - 2026-12-18
+
+### 中文
+
+- 新增 `/ds-dm 个人提示词`。每人可以为私信挂靠的每个服务器单独设置称呼、语气和聊天偏好，最多 1000 字。留空提交即可清除。`/ds-dm 状态` 只显示是否已设置。
+- 从下一轮私信开始生效，Bot 主动私信时也会使用。私信沿用服务器的最新人设，冲突时以服务器人设为准。群聊不附加个人提示词，私信记忆和人设卡仍按原设置更新。
+
+从 3.0.4 升级时，更新 `dsbot` 并重新构建即可。首次启动会自动创建保存个人提示词的表。
+
+### English
+
+- Use `/ds-dm 个人提示词` to customize how the bot addresses you and speaks in DMs. Each user can save up to 1,000 characters per home server. Submit an empty field to clear the preference. `/ds-dm 状态` shows only whether a preference is set.
+- Preferences apply from the next DM, including DMs the bot initiates. The current server persona takes precedence. Server chats do not receive this prompt. DM memories and character cards continue to update according to their existing settings.
+
+To upgrade from 3.0.4, update `dsbot` and rebuild the container. The bot creates the new preferences table on startup.
 
 ## [3.0.4] - 2026-12-10
 

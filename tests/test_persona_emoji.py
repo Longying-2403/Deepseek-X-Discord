@@ -75,6 +75,9 @@ class PromptRules(unittest.TestCase):
         self.assertNotIn("大多数时候一两句话", SYSTEM_RULES)
         self.assertIn("长短看场合", SYSTEM_RULES)
         self.assertNotIn("每条都要短", SYSTEM_RULES)
+        self.assertIn("1～5 条", SYSTEM_RULES)
+        self.assertNotIn("尽量控制在几行以内", SYSTEM_RULES)
+        self.assertNotIn("每条别太长", SYSTEM_RULES)
 
     def test_polite_interjection_instead_of_never(self):
         self.assertNotIn("跟你无关时，不要插话", SYSTEM_RULES)

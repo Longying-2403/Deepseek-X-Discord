@@ -13,7 +13,7 @@ from test_memory import ACTIONS, REPLY, chat, is_review, stores, system_text, us
 from dsbot.convert import convert_message
 from dsbot.engine import DM_MAX_WAIT, DM_SETTLE, DM_TYPING_HOLD
 from dsbot.models import ChannelPlace
-from dsbot.prompts import DM_LIMIT_TEXT, REVIEW_DM
+from dsbot.prompts import DM_LIMIT_TEXT, DM_PROMPT_MAX_CHARS, REVIEW_DM
 from dsbot.store import Store
 
 DM = 5000  # 和阿明的私信频道
@@ -502,6 +502,7 @@ class FakeResponse:
     def __init__(self, sent):
         self.sent = sent
         self.deferred = False
+        self.modal = None
 
     def is_done(self):
         return self.deferred
@@ -511,6 +512,9 @@ class FakeResponse:
 
     async def send_message(self, text, ephemeral=False):
         self.sent.append((text, ephemeral))
+
+    async def send_modal(self, modal):
+        self.modal = modal
 
 
 class DmCommands(BotCase):
@@ -531,7 +535,7 @@ class DmCommands(BotCase):
         bot.engine.resets = []
         register_dm_commands(bot)
         group = added[0]
-        return {name: group.get_command(name).callback for name in ("服务器", "状态", "清空")}, group
+        return {name: group.get_command(name).callback for name in ("服务器", "个人提示词", "状态", "清空")}, group
 
     def interaction(self, *, in_guild=None):
         self.sent = []
@@ -555,6 +559,89 @@ class DmCommands(BotCase):
         installs = group.allowed_installs  # 装在自己账号上不行：不然会出现在 bot 不在的服务器里
         self.assertTrue(installs.guild)
         self.assertFalse(installs.user)
+
+    async def test_prompt_requires_a_home_even_in_a_server(self):
+        bot = self.make([self.a])
+        cmds, _ = self.commands(bot)
+        ask = self.interaction(in_guild=GUILD)
+        await cmds["个人提示词"](ask)
+        self.assertIsNone(ask.response.modal)
+        self.assertIn("/ds-dm 服务器", self.sent[0][0])
+        self.assertTrue(self.sent[0][1])
+        self.assertIsNone(bot.store.dm_home(11))
+
+    async def test_prompt_edits_only_my_supplement_for_the_dm_home(self):
+        bot = self.make([self.a, self.b])
+        cmds, _ = self.commands(bot)
+        bot.store.set_dm_home(11, GUILD, None)  # 选过服务器，还没有私信记录
+        bot.settings.set("guild", GUILD, "persona", "服务器的人设")
+        bot.store.set_dm_prompt(11, OTHER, "另一份")
+        bot.store.set_dm_prompt(12, GUILD, "别人的")
+        ask = self.interaction(in_guild=OTHER)
+        await cmds["个人提示词"](ask)
+        modal = ask.response.modal
+        self.assertEqual(modal.title, "个人提示词 · A服")
+        self.assertIsNone(modal.text.default)
+        self.assertFalse(modal.text.required)
+        words = "先给结论。\n再举个例子。"
+        modal.text._value = words
+        await modal.on_submit(self.interaction(in_guild=OTHER))
+        self.assertTrue(self.sent[0][1])
+        self.assertNotIn(words, self.sent[0][0])
+        self.assertEqual(bot.store.dm_prompt(11, GUILD), words)
+        self.assertEqual(bot.settings.get("persona", guild_id=GUILD), "服务器的人设")
+        await cmds["状态"](self.interaction(in_guild=OTHER))
+        self.assertIn("个人提示词：已设置", self.sent[0][0])
+        self.assertNotIn(words, self.sent[0][0])
+        self.assertTrue(self.sent[0][1])
+        ask = self.interaction()
+        await cmds["个人提示词"](ask)
+        modal = ask.response.modal
+        self.assertEqual(modal.text.default, words)
+        modal.text._value = "  \n"
+        await modal.on_submit(self.interaction())
+        self.assertIn("清除", self.sent[0][0])
+        self.assertEqual(bot.store.dm_prompt(11, GUILD), "")
+        self.assertEqual(bot.store.dm_prompt(11, OTHER), "另一份")
+        self.assertEqual(bot.store.dm_prompt(12, GUILD), "别人的")
+        await cmds["状态"](self.interaction())
+        self.assertIn("个人提示词：未设置", self.sent[0][0])
+        self.assertEqual(bot.engine.resets, [])
+
+    async def test_prompt_rechecks_user_and_home_on_submit(self):
+        bot = self.make([self.a, self.b])
+        cmds, _ = self.commands(bot)
+        bot.store.set_dm_home(11, GUILD, DM)
+        bot.store.set_dm_home(12, GUILD, None)
+        ask = self.interaction()
+        await cmds["个人提示词"](ask)
+        modal = ask.response.modal
+        modal.text._value = "不能写入"
+        other = self.interaction()
+        other.user.id = 12
+        await modal.on_submit(other)
+        self.assertTrue(self.sent[0][1])
+        self.assertEqual(bot.store.dm_prompt(12, GUILD), "")
+        await bot.set_dm_home(11, self.b, DM)
+        await modal.on_submit(self.interaction())
+        self.assertIn("/ds-dm 个人提示词", self.sent[0][0])
+        self.assertTrue(self.sent[0][1])
+        self.assertEqual(bot.store.dm_prompt(11, GUILD), "")
+        self.assertEqual(bot.store.dm_prompt(11, OTHER), "")
+
+    async def test_oversized_prompt_does_not_replace_the_saved_one(self):
+        bot = self.make([self.a])
+        cmds, _ = self.commands(bot)
+        bot.store.set_dm_home(11, GUILD, DM)
+        bot.store.set_dm_prompt(11, GUILD, "语气轻松")
+        ask = self.interaction()
+        await cmds["个人提示词"](ask)
+        modal = ask.response.modal
+        self.assertEqual(modal.text.max_length, DM_PROMPT_MAX_CHARS)
+        modal.text._value = "字" * (DM_PROMPT_MAX_CHARS + 1)
+        await modal.on_submit(self.interaction())
+        self.assertIn(str(DM_PROMPT_MAX_CHARS), self.sent[0][0])
+        self.assertEqual(bot.store.dm_prompt(11, GUILD), "语气轻松")
 
     async def test_pick_this_server_from_a_channel(self):
         bot = self.make([self.a, self.b])
@@ -606,11 +693,13 @@ class DmCommands(BotCase):
         await cmds["清空"](self.interaction(in_guild=GUILD))
         self.assertIn("还没私信过", self.sent[0][0])
         bot.store.set_dm_home(11, GUILD, DM)
+        bot.store.set_dm_prompt(11, GUILD, "先说结论")
         await cmds["状态"](self.interaction(in_guild=GUILD))
         self.assertIn("「A服」", self.sent[0][0])
         self.assertIn("$0.0000 / $0.2", self.sent[0][0])
         await cmds["清空"](self.interaction(in_guild=GUILD))
         self.assertEqual(bot.engine.resets, [DM])  # 清的是私信，不是这个频道
+        self.assertEqual(bot.store.dm_prompt(11, GUILD), "先说结论")
 
 
     async def test_this_server_without_the_bot(self):
