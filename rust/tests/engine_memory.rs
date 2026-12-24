@@ -486,8 +486,11 @@ fn in_flight_card_modification_cannot_recreate_deleted_card() -> Test {
         content: json!({"actions":[{"type":"card","to":1,"text":"旧版本修改"}]}).to_string(),
         ..Default::default()
     };
+    // 这一轮照常结束，但照旧卡写的修改不能落库，也不留在记录里。
     assert!(matches!(e.finish(req, Ok(result), T + 2.)?, Step::Idle));
     assert!(d.cards.get(1, 11)?.is_none());
-    assert!(d.db.record_turns(100)?.is_empty());
+    let turns = d.db.record_turns(100)?;
+    assert_eq!(turns.len(), 2);
+    assert!(!turns[1].content.to_string().contains("旧版本修改"));
     Ok(())
 }

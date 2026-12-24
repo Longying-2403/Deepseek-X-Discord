@@ -26,6 +26,8 @@ const MAX_PERSONA_PARSE_CHARS: usize = 8000;
 const MAX_CARD_PARSE_CHARS: usize = 4000;
 const MAX_MEMORY_OPS: usize = 3;
 const MAX_DM_MEMORY_OPS: usize = 3;
+/// 输出被截断时，最多往回试几个“写完整的地方”。
+const MAX_SALVAGE_TRIES: usize = 200;
 
 fn canonical(kind: &str) -> &str {
     match kind {
@@ -66,6 +68,67 @@ fn load(content: &str) -> Option<Value> {
         let obj = text.get(text.find('{')?..=text.rfind('}')?)?;
         serde_json::from_str(obj).ok()
     })
+}
+
+/// 写到一半被截断的 JSON：退回到最后一个写完整的字符串或括号，补上没闭合的括号再解析。
+/// 写了一半的字符串（比如只写了一半的那条话）不要。
+fn load_cut(content: &str) -> Option<Value> {
+    let mut text = trim(content);
+    if let Some(inner) = text.strip_prefix("```") {
+        let tagged = inner
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"));
+        text = trim(if tagged { &inner[4..] } else { inner });
+    }
+    let text = &text[text.find(['{', '['])?..];
+    let mut closers = Vec::new();
+    // 写完整到哪里，那里还有几层括号要补。
+    let mut cuts = Vec::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in text.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+                cuts.push((i + 1, closers.clone()));
+            }
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '{' => closers.push('}'),
+            '[' => closers.push(']'),
+            '}' | ']' => {
+                if closers.pop().is_none() {
+                    break;
+                }
+                cuts.push((i + 1, closers.clone()));
+                if closers.is_empty() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    // 停在键名后面之类的不成立，再往前退。
+    cuts.iter()
+        .rev()
+        .take(MAX_SALVAGE_TRIES)
+        .find_map(|(end, open)| {
+            let tail: String = open.iter().rev().collect();
+            serde_json::from_str(&format!("{}{tail}", &text[..*end])).ok()
+        })
+}
+
+/// 输出太长被截断时，只留已经写完整的动作和话，写进历史的也是这些。一个能用的都没有就是 None。
+pub fn salvage_response(content: &str) -> Option<(Vec<Action>, String)> {
+    let data = load_cut(content)?;
+    let actions = parse_actions(&data.to_string()).0;
+    let stored = dump_actions(&actions);
+    Some((actions, stored))
 }
 
 fn items(data: &Value) -> Option<&[Value]> {

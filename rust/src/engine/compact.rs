@@ -59,9 +59,45 @@ struct Lease {
     access: super::privacy::Access,
     summary: bool,
     members: Vec<i64>,
+    // 正在整理的是哪个频道的哪几条。摘要在写入前直接比较原记录。
+    reading: Option<(u64, Vec<u64>)>,
 }
 
 impl State {
+    /// 频道暂时看不到：正在进行的不算数，等着整理的发言留着，回来以后接着整理。
+    pub(super) fn pause(&mut self, channel: u64) {
+        for lane in self.lanes.values_mut() {
+            if lane
+                .active
+                .upgrade()
+                .is_some_and(|l| l.members.contains(&(channel as i64)))
+            {
+                lane.active = Weak::new();
+                lane.window = Rc::new(());
+            }
+        }
+    }
+
+    /// 只拿掉被删、被改的那几条。别的机器人删自己的消息之类不影响整批。
+    pub(super) fn withdraw(&mut self, channel: u64, ids: &[u64]) {
+        for lane in self.lanes.values_mut() {
+            if lane.active.upgrade().is_some_and(|l| {
+                l.reading
+                    .as_ref()
+                    .is_some_and(|(c, seen)| *c == channel && seen.iter().any(|m| ids.contains(m)))
+            }) {
+                lane.active = Weak::new();
+                lane.window = Rc::new(());
+            }
+            for part in &mut lane.archived {
+                if part.source.room.id == channel && part.mentions(ids) {
+                    part.withdraw(ids);
+                }
+            }
+            lane.archived.retain(|part| !part.sids.is_empty());
+        }
+    }
+
     pub(super) fn invalidate(&mut self, channel: u64) {
         self.lanes.remove(&(channel as i64));
         for lane in self.lanes.values_mut() {
@@ -153,7 +189,7 @@ pub struct Task<'a> {
 
 impl Task<'_> {
     pub(crate) fn guard(&self) -> super::DispatchGuard {
-        super::DispatchGuard::new(self.room, self.lease.window.clone(), &self.lease.access)
+        super::DispatchGuard::new(self.room, self.lease.window.clone())
     }
 
     pub fn payload(&self) -> llm::Payload<'_> {
@@ -370,6 +406,13 @@ impl<'a> Engine<'a> {
             members: batch.members.clone(),
             access,
             summary: matches!(job, Job::Summary { .. }),
+            reading: match &job {
+                Job::Review(work) => Some((
+                    work.chunk.source.room.id,
+                    work.chunk.messages.values().copied().collect(),
+                )),
+                Job::Summary { .. } => None,
+            },
         });
         lane.active = Rc::downgrade(&lease);
         Ok(Task {
@@ -395,13 +438,26 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// 换了分类、改了开关不丢这一批：按现在的位置和两次都允许的范围整理。
+    fn refresh_source(&self, chunk: &mut Chunk) {
+        let src = &mut chunk.source;
+        if let Some(room) = self
+            .review_room(src.room.id)
+            .filter(|r| (r.guild, r.dm) == (src.room.guild, src.room.dm))
+        {
+            src.room = room;
+            src.access = src.access.both(self.review_access(room));
+        }
+    }
+
     fn valid_source(&self, key: i64, chunk: &Chunk) -> Result<bool> {
         let src = &chunk.source;
         let room = src.room;
         if self.review_room(room.id) != Some(room)
             || !self.allowed(room)?
             || !same_home(self.store, room)?
-            || self.review_access(room) != src.access
+            || !src.access.any()
+            || src.access.both(self.review_access(room)) != src.access
             || self.store.conversation_key(sql_id(room.id)?)? != key
         {
             return Ok(false);
@@ -417,9 +473,10 @@ impl<'a> Engine<'a> {
 
     fn next_review(&mut self, mut batch: Batch, at: f64) -> Result<Option<Task<'a>>> {
         while batch.remaining > 0 {
-            let Some(chunk) = batch.planned.pop_front() else {
+            let Some(mut chunk) = batch.planned.pop_front() else {
                 break;
             };
+            self.refresh_source(&mut chunk);
             let room = chunk.source.room;
             if batch.blocked.contains(&room.id) {
                 continue;
@@ -514,8 +571,14 @@ impl<'a> Engine<'a> {
             }
         };
         self.refresh_privacy(at)?;
+        let room = self
+            .channels
+            .get(&room.id)
+            .map(|st| st.room)
+            .filter(|now| (now.guild, now.dm) == (room.guild, room.dm))
+            .unwrap_or(room);
         if !self.maintenance.current(&lease)
-            || lease.access != self.access(room)?
+            || !lease.access.same_record(&self.access(room)?)
             || cancelled
             || !self.allowed(room)?
             || !same_home(self.store, room)?
@@ -535,9 +598,15 @@ impl<'a> Engine<'a> {
                     return Ok(None);
                 };
                 let text = completion.content.trim();
-                if text.is_empty() || self.store.load_conversation(key, batch.guild)? != conv {
+                // 只要求压掉的那一段没变。后面新说的、改过的照样留在记录里。
+                let current = self.store.load_conversation(key, batch.guild)?;
+                if text.is_empty()
+                    || current.summary != conv.summary
+                    || current.turns.get(..remove) != conv.turns.get(..remove)
+                {
                     return Ok(None);
                 }
+                conv = current;
                 let summary: String = text
                     .chars()
                     .take(self.cfg.engine.summary_max_chars.saturating_mul(2))
@@ -594,7 +663,9 @@ impl<'a> Engine<'a> {
                     snapshot.apply(self, &chunk, review, at)?;
                 }
                 self.finish_chunk(&batch, &chunk)?;
-                if !self.maintenance.current(&lease) || lease.access != self.access(room)? {
+                if !self.maintenance.current(&lease)
+                    || !lease.access.same_record(&self.access(room)?)
+                {
                     return Ok(None);
                 }
             }

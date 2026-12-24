@@ -89,7 +89,7 @@ pub struct Outbox {
 
 impl Outbox {
     pub(crate) fn guard(&self) -> super::DispatchGuard {
-        self.lease.guard()
+        self.lease.delivery_guard()
     }
 
     pub(super) fn new(lease: Lease, mode: Mode) -> Self {
@@ -303,13 +303,24 @@ impl Engine<'_> {
         if out.pending.is_some() {
             return Err(Error::InvalidQuery);
         }
-        if !self.live(&out.lease)? {
+        if !self.deliverable(&out.lease)? {
             self.cancel_outbox(out)?;
             return Ok(None);
         }
         let st = &self.channels[&out.channel()];
         while let Some(item) = out.queue.front() {
             if item.depends_on.is_some_and(|mid| st.deleted.contains(&mid)) {
+                out.queue.pop_front();
+                continue;
+            }
+            // 打字的时候本人撤回了附上的私信记忆：提到它的那一段不发，别的照发。
+            if let Outgoing::Text { text, .. } = &item.message
+                && out.lease.people.iter().any(|(token, private)| {
+                    !token.live() && super::memory::reveals(text, private, "")
+                })
+            {
+                let key = self.store.conversation_key(sql_id(out.channel())?)?;
+                super::memory::unsay(self.store, key, text)?;
                 out.queue.pop_front();
                 continue;
             }
@@ -356,7 +367,7 @@ impl Engine<'_> {
             Sent::Notice(mid) if !success => out.react(mid, "💤"),
             _ => {}
         }
-        if out.queue.is_empty() && self.live(&out.lease)? {
+        if out.queue.is_empty() && self.deliverable(&out.lease)? {
             // 一轮只计一次。连着两轮传图失败时，暂停半小时，避免重复消耗找图次数。
             if let Some(failed) = out.upload_failure.take() {
                 let st = self.channels.get_mut(&out.channel()).unwrap();

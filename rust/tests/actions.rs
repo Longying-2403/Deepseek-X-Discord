@@ -1,6 +1,6 @@
 use dsbot::actions::{
     Action, MusicOp, ReminderOp, Removal, dump_actions, mentions_kinds, parse_actions,
-    parse_response, reply_messages,
+    parse_response, reply_messages, salvage_response,
 };
 use dsbot::memory::{MemoryOp, coerce_flag, coerce_no, parse_memory_op};
 use serde::Deserialize;
@@ -164,13 +164,33 @@ struct Case {
     desktop: Vec<Value>,
 }
 
+#[derive(Deserialize)]
+struct Cut {
+    raw: String,
+    stored: Option<String>,
+    kinds: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    parsed: Vec<Case>,
+    cut: Vec<Cut>,
+}
+
 #[test]
 fn python_reference() {
     let Some(path) = std::env::var_os("DSBOT_ACTIONS_CASES") else {
         return;
     };
-    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(!cases.is_empty());
+    let all: Reference = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let cases = all.parsed;
+    assert!(!cases.is_empty() && all.cut.len() > 500);
+    for (i, case) in all.cut.iter().enumerate() {
+        let (actions, stored) = salvage_response(&case.raw).unzip();
+        assert_eq!(stored, case.stored, "截断 {i}：{}", case.raw);
+        let kinds: Vec<_> = actions.iter().flatten().map(Action::kind).collect();
+        assert_eq!(kinds, case.kinds, "截断后的动作 {i}");
+    }
     for (i, case) in cases.iter().enumerate() {
         let (actions, stored) = parse_response(&case.raw);
         assert_eq!(
@@ -196,5 +216,9 @@ fn python_reference() {
             .collect();
         assert_eq!(desktop, case.desktop, "桌面操作 {i}");
     }
-    println!("{} 组动作与历史逐项一致", cases.len());
+    println!(
+        "{} 组动作与历史、{} 个截断位置逐项一致",
+        cases.len(),
+        all.cut.len()
+    );
 }

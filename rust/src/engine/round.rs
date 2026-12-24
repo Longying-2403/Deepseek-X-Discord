@@ -21,6 +21,8 @@ use rusqlite::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+const OUTPUT_CAP: usize = 8000;
+
 pub(super) struct Round {
     pub tools: super::tools::RoundTools,
     pub lease: Lease,
@@ -54,9 +56,21 @@ impl Round {
         }
     }
     pub fn options(&self, cfg: &AppConfig, thinking: Thinking) -> RequestOptions {
-        let mut options = RequestOptions::for_chat(self.lease.room.guild, thinking, &cfg.engine);
+        let ec = &cfg.engine;
+        let plain = |t| RequestOptions::for_chat(self.lease.room.guild, t, ec);
+        let mut options = plain(thinking);
+        // 主人叫它时可能要整段重写人设，多留一些。
+        let owned = |n: usize| n.saturating_add(4000).min(OUTPUT_CAP);
         if self.owner {
-            options.max_tokens = options.max_tokens.map(|n| n.saturating_add(4000).min(8000));
+            options.max_tokens = options.max_tokens.map(owned);
+        }
+        if self.retried {
+            // 重试时不思考，上限取两种里大的那个：长回复（最多 5 条 × 2000 字）被截断了，这次放得下。
+            let mut room = ec.max_output_tokens.max(ec.max_thinking_tokens);
+            if self.owner {
+                room = room.max(plain(self.thinking).max_tokens.map_or(0, owned));
+            }
+            options.max_tokens = Some(room.min(OUTPUT_CAP));
         }
         options
     }
@@ -385,6 +399,14 @@ impl<'a> Engine<'a> {
         };
         let mut lease = st.reserve(access);
         lease.sources = std::mem::take(&mut shared.sources);
+        lease.people = memory
+            .quoted()
+            .map(|(user, texts)| (self.sources.watch_person(user), texts))
+            .collect();
+        let restarts = st.restarts;
+        if restarts > 0 && mode != Mode::Mention {
+            st.restarts = 0;
+        }
         let round = Round {
             tools,
             lease,

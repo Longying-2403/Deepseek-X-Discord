@@ -92,7 +92,6 @@ impl Engine<'_> {
             .channels
             .entry(room.id)
             .or_insert_with(|| Channel::new(room));
-        st.invalidate();
         if let Some(note) = note {
             st.edit_notes.insert(update.message_id, note);
         } else {

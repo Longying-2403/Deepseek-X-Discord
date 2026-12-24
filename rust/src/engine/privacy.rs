@@ -14,7 +14,7 @@ use crate::{
     textutil::one_line,
 };
 use rusqlite::{Error, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 // 两库提交之间若进程退出，重启时按当前授权逐行复核附加块，不依赖退出时的内存缓存。
@@ -62,42 +62,153 @@ impl PartialEq for Revision {
 impl Eq for Revision {}
 
 impl Revision {
+    pub(super) fn of(token: &Rc<()>) -> Self {
+        Self(Rc::downgrade(token))
+    }
+
     pub(super) fn live(&self) -> bool {
         self.0.strong_count() != 0
     }
 }
 
-/// 只登记实际读到的跨频道内容。来源频道即使没有活跃队列，撤回仍能阻止投递。
 #[derive(Default)]
-pub(super) struct Sources(std::cell::RefCell<HashMap<u64, Rc<()>>>);
+struct Watch {
+    all: Rc<()>,
+    context: Context,
+    granted: Rights,
+    shares: bool,
+    messages: Vec<(HashSet<u64>, Rc<()>)>,
+}
+
+/// 只登记这一轮实际读到的内容：别的频道的哪几条消息、谁的私信记忆。别处的改动不影响正在进行的回复。
+/// 来源频道即使没有活跃队列，撤回仍能阻止投递。
+#[derive(Default)]
+pub(super) struct Sources {
+    channels: std::cell::RefCell<HashMap<u64, Watch>>,
+    people: std::cell::RefCell<HashMap<u64, Rc<()>>>,
+}
 
 impl Sources {
-    pub fn watch(&self, channel: u64) -> Revision {
+    fn watch(&self, channel: u64, context: Context, granted: Rights, shares: bool) -> Revision {
+        let mut all = self.channels.borrow_mut();
+        let entry = all.entry(channel).or_default();
+        entry.context = context;
+        entry.granted = granted;
+        entry.shares = shares;
+        Revision(Rc::downgrade(&entry.all))
+    }
+
+    /// 读到的这几条被删掉、改掉时失效。同一频道里别的消息不算。
+    pub fn watch_messages(&self, channel: u64, ids: HashSet<u64>) -> Revision {
+        let mut all = self.channels.borrow_mut();
+        let token = Rc::new(());
+        let revision = Revision(Rc::downgrade(&token));
+        all.entry(channel).or_default().messages.push((ids, token));
+        revision
+    }
+
+    /// 附上了某人的私信记忆。本人撤回时失效。
+    pub fn watch_person(&self, user: u64) -> Revision {
         Revision(Rc::downgrade(
-            self.0.borrow_mut().entry(channel).or_default(),
+            self.people.borrow_mut().entry(user).or_default(),
         ))
     }
 
     pub fn invalidate(&mut self, channel: u64) {
-        self.0.get_mut().remove(&channel);
+        self.channels.get_mut().remove(&channel);
+    }
+
+    pub fn withdraw(&mut self, channel: u64, ids: &[u64]) {
+        if let Some(watch) = self.channels.get_mut().get_mut(&channel) {
+            watch
+                .messages
+                .retain(|(seen, _)| !ids.iter().any(|id| seen.contains(id)));
+        }
+    }
+
+    pub fn forget_person(&mut self, user: u64) {
+        self.people.get_mut().remove(&user);
     }
 
     pub fn prune(&mut self) {
-        self.0.get_mut().retain(|_, rev| Rc::weak_count(rev) != 0);
+        self.channels.get_mut().retain(|_, watch| {
+            watch.messages.retain(|(_, t)| Rc::weak_count(t) != 0);
+            Rc::weak_count(&watch.all) != 0 || !watch.messages.is_empty()
+        });
+        self.people
+            .get_mut()
+            .retain(|_, token| Rc::weak_count(token) != 0);
     }
 }
 
-#[derive(PartialEq, Eq)]
+/// 影响一个频道能读什么、能做什么的设置。只比较这个频道实际生效的值，别的服务器怎么改都无关。
+const RIGHTS: [&str; 14] = [
+    "enabled",
+    "dm",
+    "dm_memory",
+    "cross_server",
+    "share_memory",
+    "long_memory",
+    "cards",
+    "files",
+    "vision",
+    "images",
+    "links",
+    "web_search",
+    "proactive_links",
+    "proactive_search",
+];
+pub(super) type Rights = [Option<bool>; RIGHTS.len()];
+
 pub(super) struct Access {
     pub key: i64,
-    pub epoch: Revision,
     pub settings: Revision,
+    rights: Rights,
     members: Vec<(i64, i64, u64)>,
 }
 
+impl Access {
+    /// 只比较这个频道实际生效的设置。别的服务器改了什么不算。
+    pub fn same(&self, other: &Self) -> bool {
+        self.rights == other.rights && self.same_record(other)
+    }
+
+    /// 摘要只依赖这份记录归谁共用，不受开关影响。
+    pub fn same_record(&self, other: &Self) -> bool {
+        self.key == other.key && self.members == other.members
+    }
+}
+
 impl<'a> Engine<'a> {
-    pub(super) fn invalidate_access(&mut self) {
-        self.epoch = Rc::new(());
+    pub(super) fn rights(&self, context: Context) -> Rights {
+        RIGHTS.map(|key| self.settings.get(key, context).and_then(|v| v.as_bool()))
+    }
+
+    /// 读到了这个频道的内容。它变成私密、关掉共享、清空记录时，还没发出的回复作废。
+    pub(super) fn watch_source(&self, channel: u64, context: Context) -> Revision {
+        self.sources.watch(
+            channel,
+            context,
+            self.rights(context),
+            self.shares_out(channel),
+        )
+    }
+
+    /// 设置改过以后，只让实际生效的值变了的来源频道作废。
+    fn refresh_sources(&mut self) {
+        let stale = self
+            .sources
+            .channels
+            .borrow()
+            .iter()
+            .filter(|&(&id, watch)| {
+                watch.granted != self.rights(watch.context) || watch.shares != self.shares_out(id)
+            })
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in stale {
+            self.sources.invalidate(id);
+        }
     }
 
     pub(crate) fn invalidate_dm_preferences(&mut self, user: u64) {
@@ -130,8 +241,8 @@ impl<'a> Engine<'a> {
         }
         Ok(Access {
             key,
-            epoch: Revision(Rc::downgrade(&self.epoch)),
-            settings: Revision(Rc::downgrade(&self.settings.privacy_revision)),
+            settings: Revision::of(&self.settings.privacy_revision),
+            rights: self.rights(room.context()),
             members,
         })
     }
@@ -141,8 +252,12 @@ impl<'a> Engine<'a> {
     }
 
     fn groups_changed(&mut self, guilds: &[i64]) {
-        self.invalidate_access();
         self.checked_privacy = None;
+        for (&id, (place, _)) in &self.places {
+            if guilds.contains(&(place.guild_id as i64)) {
+                self.sources.invalidate(id);
+            }
+        }
         for st in self.channels.values_mut() {
             if guilds.contains(&(st.room.guild as i64)) {
                 st.invalidate();
@@ -176,10 +291,11 @@ impl<'a> Engine<'a> {
 
     /// 设置变更后的第一轮和启动恢复使用同一入口。即使撤回中途失败，也不会读取未清理的历史。
     pub fn refresh_privacy(&mut self, at: f64) -> Result<()> {
-        let revision = Revision(Rc::downgrade(&self.settings.privacy_revision));
+        let revision = Revision::of(&self.settings.privacy_revision);
         if self.checked_privacy.as_ref() == Some(&revision) {
             return Ok(());
         }
+        self.refresh_sources();
         if !self.store.leaving()?.is_empty() {
             let (cards, mem) = self.stores()?;
             self.store.recover_storage(cards, mem, self.cfg, at)?;
@@ -245,7 +361,6 @@ impl<'a> Engine<'a> {
         if rows.is_empty() {
             return Ok(0);
         }
-        self.invalidate_access();
         let mut affected = BTreeSet::new();
         let tx = self.store.connection().unchecked_transaction()?;
         let mut changed = 0;
@@ -271,10 +386,9 @@ impl<'a> Engine<'a> {
             } else {
                 vec![key]
             };
+            // 正在进行的一轮在交回结果时会核对附过的记忆，用到了被撤回的才重来。
             for cid in members {
-                self.maintenance.invalidate(cid as u64);
                 if let Some(st) = self.channels.get_mut(&(cid as u64)) {
-                    st.invalidate();
                     st.forget_context();
                 }
             }
@@ -284,11 +398,14 @@ impl<'a> Engine<'a> {
 
     /// 撤回一人、一服或二者交集。只删附加的私信片段，保留公开发言。
     pub fn withdraw_dm_memory(&mut self, user: Option<i64>, guild: Option<i64>) -> Result<usize> {
-        // 共享给模型的系统提示词不写附件索引，也可能有尚未发出的回复。
-        self.invalidate_access();
         let rows = self.store.dm_memory_turns(user, guild)?;
         if let Some(uid) = user {
+            self.sources.forget_person(uid as u64);
             self.recent.forget_dm(uid as u64);
+        } else {
+            for (_, _, uid, _) in &rows {
+                self.sources.forget_person(*uid as u64);
+            }
         }
         let result = self.strip_attached(rows);
         if result.is_err() {
@@ -300,8 +417,8 @@ impl<'a> Engine<'a> {
     pub fn share_dm_memory(&mut self, user: i64, no: i64, name: Option<&str>) -> Result<bool> {
         let (_, memory) = self.stores()?;
         let changed = memory.dm_share(user, no, name)?;
-        if changed {
-            self.invalidate_access();
+        if changed && name.is_none() {
+            self.sources.forget_person(user as u64);
         }
         Ok(changed)
     }

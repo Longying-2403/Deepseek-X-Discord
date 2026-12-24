@@ -49,20 +49,22 @@ impl Engine<'_> {
         let room = Room::from_place(id, &place);
         let is_dm = place.dm;
         let old = self.places.get(&id).map(|(p, _)| p);
-        if old == Some(&place) {
-            self.places.insert(id, (place, guild_name.into()));
-            return Ok(());
-        }
         let moved = old.is_some_and(|p| Room::from_place(id, p) != room);
         let tracked = self.channels.get(&id).map(|st| st.room);
         let stale = tracked.is_some_and(|previous| previous != room);
-        if moved || stale {
-            self.checked_privacy = None;
+        // 只是改了名字的不影响任何正在进行的回复。
+        let exposure = |p: &ChannelPlace| (p.dm, p.public, p.private_thread);
+        let exposed = old.is_some_and(|p| exposure(p) != exposure(&place));
+        if old == Some(&place) && !stale {
+            self.places.insert(id, (place, guild_name.into()));
+            return Ok(());
         }
-        if let Some(key) = self.store.sync_of(cid)? {
-            self.invalidate_members(&self.store.sync_members(key)?);
-        } else if old.is_some() || stale {
-            self.invalidate_members(&[cid]);
+        if moved || stale || exposed {
+            self.sources.invalidate(id);
+            self.checked_privacy = None;
+            if let Some(key) = self.store.sync_of(cid)? {
+                self.invalidate_members(&self.store.sync_members(key)?);
+            }
         }
         self.places.insert(id, (place, guild_name.into()));
         let Some(previous) = tracked else {
@@ -76,7 +78,9 @@ impl Engine<'_> {
         // 即使同一次定时检查之前又移回允许区域，也不能重放原消息。
         let allowed = self.allowed(room)?;
         let st = self.channels.get_mut(&id).unwrap();
-        st.room = room;
+        if previous != room {
+            st.relocate(room);
+        }
         if !allowed {
             st.schedule = Default::default();
             self.suspend(id);
@@ -169,8 +173,8 @@ impl Engine<'_> {
     }
 
     fn invalidate_members(&mut self, members: &[i64]) {
-        self.invalidate_access();
         for &member in members {
+            self.sources.invalidate(member as u64);
             self.maintenance.invalidate(member as u64);
             if let Some(st) = self.channels.get_mut(&(member as u64)) {
                 st.invalidate();

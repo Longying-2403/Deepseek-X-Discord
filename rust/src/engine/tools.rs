@@ -319,18 +319,30 @@ impl<'a> Engine<'a> {
         if !self.live(&round.lease)? {
             return Ok(false);
         }
-        let room = round.lease.room;
+        let room = self.channels[&round.lease.room.id].room;
         let view = self.settings.view(room.context());
         round
             .memory
             .live(self.memory_env(room, &round.sync, &view, at))
     }
+    /// 失效时点名留在队列里，下一次检查时重新回答，调用方用 stopped 收尾。
     pub(super) fn current(&mut self, round: &Round, at: f64) -> Result<bool> {
         let live = self.round_live(round, at);
         if !matches!(live, Ok(true)) {
-            self.retire(round, &live);
+            let last = self.retire(round, &live);
+            if let Some(st) = self.channels.get_mut(&round.lease.room.id) {
+                st.spent = last;
+            }
         }
         live
+    }
+
+    pub(super) fn stopped(&mut self, round: Round) -> Step<'a> {
+        let last = self
+            .channels
+            .get_mut(&round.lease.room.id)
+            .and_then(|st| st.spent.take());
+        super::give_up(round, last)
     }
     fn tool_task(&self, round: Round, input: Vec<ChatMessage>, stage: Stage) -> Result<Step<'a>> {
         let room = round.lease.room;
@@ -442,7 +454,7 @@ impl<'a> Engine<'a> {
         self.request(round, input, thinking, at)
     }
     pub(super) fn followup(
-        &self,
+        &mut self,
         mut round: Round,
         mut input: Vec<ChatMessage>,
         mut actions: Vec<Action>,
@@ -496,8 +508,8 @@ impl<'a> Engine<'a> {
         input.push(ChatMessage::new(Role::Assistant, raw));
         round.memory.untrusted();
         round.retried = false;
-        if !self.round_live(&round, at)? {
-            return Ok(Step::Idle);
+        if !self.current(&round, at)? {
+            return Ok(self.stopped(round));
         }
         self.tool_task(round, input, Stage::Followup { actions, sections })
     }
@@ -509,7 +521,7 @@ impl<'a> Engine<'a> {
             ..
         } = *ready.task;
         if !self.current(&round, at)? {
-            return Ok(Step::Idle);
+            return Ok(self.stopped(round));
         }
         if let Stage::Initial {
             mut render,

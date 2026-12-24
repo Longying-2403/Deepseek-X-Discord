@@ -10,7 +10,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dsbot.actions import dump_actions, mentions_kinds, parse_response
+from dsbot.actions import dump_actions, mentions_kinds, parse_response, salvage_response
 from dsbot.prompts import SYSTEM_RULES
 
 
@@ -119,6 +119,23 @@ def cases():
         }
 
 
+def cut_offs():
+    """输出在每个位置被截断时，留下哪些写完整的动作和话。"""
+    whole = {"actions": [
+        {"type": "react", "to": 1, "emoji": "👍"},
+        {"type": "reply", "to": 1, "messages": ["第一句", "第二句 \"引号\" 和 \\ 反斜杠", "😂 第三句"]},
+        {"type": "memory", "op": "add", "text": "周五开黑"},
+    ]}
+    texts = [json.dumps(whole, ensure_ascii=ascii_only) for ascii_only in (False, True)]
+    texts.append("```json\n" + texts[0])
+    texts.append(json.dumps(whole["actions"], ensure_ascii=False))
+    for text in texts:
+        for end in range(len(text) + 1):
+            actions, stored = salvage_response(text[:end])
+            yield {"raw": text[:end], "stored": stored, "kinds": [a.kind for a in actions]}
+    yield {"raw": "好的，我", "stored": None, "kinds": []}
+
+
 class ActionReference(unittest.TestCase):
     def test_all_kinds_in_reference(self):
         kinds = {kind for case in cases() for kind in case["kinds"]}
@@ -131,6 +148,7 @@ if __name__ == "__main__":
     parser.add_argument("--export", type=Path)
     args = parser.parse_args()
     if args.export:
-        args.export.write_text(json.dumps(list(cases()), ensure_ascii=False), encoding="utf-8")
+        data = {"parsed": list(cases()), "cut": list(cut_offs())}
+        args.export.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     else:
         unittest.main()

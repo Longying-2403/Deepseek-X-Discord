@@ -3,7 +3,7 @@ use dsbot::{
     engine::{Engine, Failure, Outgoing, Request, Step, proactive::Mode},
     models::{ChannelInfo, Completion, IncomingMessage, Usage},
     settings::Scope,
-    store::Store,
+    store::{CardStore, MemoryStore, Store},
 };
 use serde_json::json;
 
@@ -149,34 +149,43 @@ fn switch_before_response_or_during_typing_never_forwards_old_dm() -> Test {
 }
 
 #[test]
-fn edit_delete_and_reset_discard_stale_results_while_billed_once() -> Test {
+fn edit_keeps_the_answer_while_deleting_the_question_or_reset_discards_it() -> Test {
     let cfg = AppConfig::default();
     let db = Store::in_memory()?;
     let mut e = Engine::new(&db, &cfg, None)?;
-    e.handle_message(message(1, "撤回前"), T)?;
+    // 等模型时改了错字：照常回答，记录里换成改过的样子，不再付第二次钱。
+    e.handle_message(message(1, "改之前"), T)?;
     let first = request(e.start(100, &info(), T)?);
-    e.handle_edit(message(1, "新内容"), true, T + 1.)?;
+    e.handle_edit(message(1, "改之后"), true, T + 1.)?;
+    assert!(matches!(e.start(100, &info(), T + 1.)?, Step::Idle));
+    let Step::Send(mut out) = e.finish(first, Ok(reply("答案")), T + 2.)? else {
+        panic!("编辑丢掉了回复")
+    };
+    assert!(e.next_send(&mut out)?.is_some());
+    e.acknowledge(&mut out, true)?;
+    let stored = db.record_turns(100)?[0].content.to_string();
+    assert!(stored.contains("改之后") && stored.contains("已编辑") && !stored.contains("改之前"));
+    assert!(e.pending(100).is_empty());
+    e.reset_channel(100)?;
+
+    // 叫它的消息删掉了，或者记录清空了：不回，也不写进记录。
+    e.handle_message(message(3, "删掉的问题"), T + 40.)?;
+    let second = request(e.start(100, &info(), T + 40.)?);
+    e.handle_delete(100, &[3])?;
     assert!(matches!(
-        e.finish(first, Ok(reply("旧答案")), T + 2.)?,
-        Step::Idle
-    ));
-    let second = request(e.start(100, &info(), T + 2.)?);
-    assert!(json!(second.payload()).to_string().contains("新内容"));
-    e.handle_delete(100, &[1])?;
-    assert!(matches!(
-        e.finish(second, Ok(reply("不应发出")), T + 3.)?,
+        e.finish(second, Ok(reply("不应发出")), T + 43.)?,
         Step::Idle
     ));
     assert!(e.pending(100).is_empty());
-    e.handle_message(message(2, "清空前"), T + 4.)?;
-    let third = request(e.start(100, &info(), T + 4.)?);
+    e.handle_message(message(2, "清空前"), T + 44.)?;
+    let third = request(e.start(100, &info(), T + 44.)?);
     e.reset_channel(100)?;
     assert!(matches!(
-        e.finish(third, Ok(reply("不应写回")), T + 5.)?,
+        e.finish(third, Ok(reply("不应写回")), T + 45.)?,
         Step::Idle
     ));
     assert!(db.record_turns(100)?.is_empty());
-    assert_eq!(db.day_stats(DAY, None, None)?.outcomes["discarded"], 3);
+    assert_eq!(db.day_stats(DAY, None, None)?.outcomes["discarded"], 2);
     Ok(())
 }
 
@@ -343,7 +352,9 @@ fn timeout_does_not_swallow_new_mention_or_charge_twice() -> Test {
 fn moving_dm_invalidates_other_channels_using_revoked_memory() -> Test {
     let cfg = AppConfig::default();
     let db = Store::in_memory()?;
-    let mut e = Engine::new(&db, &cfg, None)?;
+    let (cards, mem) = (CardStore::in_memory()?, MemoryStore::in_memory()?);
+    mem.dm_add(11, "只许在甲服使用", false, "user", T)?;
+    let mut e = Engine::new(&db, &cfg, None)?.with_memory(&cards, &mem, T)?;
     e.move_dm(200, 11, 1)?;
     let mut conv = db.load_conversation(100, 1)?;
     let memory = dsbot::render::render_dm_memory("甲", &["只许在甲服使用".into()]).join("\n");

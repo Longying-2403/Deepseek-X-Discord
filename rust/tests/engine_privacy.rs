@@ -377,7 +377,9 @@ fn revoke_during_model_request_and_typing() -> Test {
         let r = req(e.start(100, &info(), T)?);
         assert!(json!(r.payload()).to_string().contains("蓝杯奶茶"));
         if typing {
-            let Step::Send(mut out) = e.finish(r, Ok(reply("老回答")), T + 1.)? else {
+            let Step::Send(mut out) =
+                e.finish(r, Ok(reply("你上次说想喝蓝杯奶茶")), T + 1.)?
+            else {
                 panic!()
             };
             e.edit_dm_memory(11, 1, None, Some(true), T + 2.)?;
@@ -388,6 +390,9 @@ fn revoke_during_model_request_and_typing() -> Test {
                 e.finish(r, Ok(reply("老回答")), T + 2.)?,
                 Step::Idle
             ));
+            // 不能悄悄丢掉：点名还在，照撤回以后的内容重新问一次。
+            let again = req(e.start(100, &info(), T + 3.)?);
+            assert!(!json!(again.payload()).to_string().contains("蓝杯奶茶"));
         }
         assert!(!f.stored(100)?.contains("蓝杯奶茶"));
         assert_eq!(f.db.day_stats("2026-10-07", None, None)?.calls, 1);
@@ -500,7 +505,7 @@ fn recall_limits_private_rooms_and_preserves_the_two_turn_exchange() -> Test {
     Ok(())
 }
 #[test]
-fn changing_looked_up_card_discards_the_second_request() -> Test {
+fn changing_looked_up_card_still_answers() -> Test {
     let f = Fixture::new()?;
     let mut e = f.engine()?;
     f.cards.put(1, 45, "小鱼", "旧卡", "user", T)?;
@@ -513,17 +518,16 @@ fn changing_looked_up_card_discards_the_second_request() -> Test {
     )?);
     assert!(json!(tool.payload()).to_string().contains("旧卡"));
     f.cards.put(1, 45, "小鱼", "新卡", "user", T + 2.)?;
-    assert!(matches!(
-        e.finish(tool, Ok(reply("旧答案")), T + 3.)?,
-        Step::Idle
-    ));
-    assert!(f.stored(100)?.is_empty());
+    let Step::Send(mut out) = e.finish(tool, Ok(reply("查到了")), T + 3.)? else {
+        panic!("别人改了自己的卡，不该丢掉这次回答")
+    };
+    assert!(e.next_send(&mut out)?.is_some());
     assert_eq!(f.db.day_stats("2026-10-07", None, None)?.calls, 2);
     Ok(())
 }
 
 #[test]
-fn revoking_shared_note_during_typing_cancels_response_even_without_attachment() -> Test {
+fn revoking_shared_note_during_typing_drops_only_what_reveals_it() -> Test {
     let mut f = Fixture::new()?;
     f.cfg.engine.dm_shared_prompt_chars = 2000;
     f.seed()?;
@@ -544,11 +548,20 @@ fn revoking_shared_note_during_typing_cancels_response_even_without_attachment()
             .unwrap()
             .contains("蓝杯奶茶")
     );
-    let Step::Send(mut out) = e.finish(r, Ok(reply("失效的回答")), T + 1.)? else {
+    let answer = Completion {
+        content: json!({"actions":[{"type":"reply","messages":["甲爱喝蓝杯奶茶","明天见"]}]})
+            .to_string(),
+        ..reply("")
+    };
+    let Step::Send(mut out) = e.finish(r, Ok(answer), T + 1.)? else {
         panic!()
     };
     assert!(f.db.dm_memory_turns(Some(11), None)?.is_empty());
     assert!(e.share_dm_memory(11, 1, None)?);
+    assert!(
+        matches!(e.next_send(&mut out)?, Some(Outgoing::Text { text, .. }) if text == "明天见")
+    );
+    e.acknowledge(&mut out, true)?;
     assert!(e.next_send(&mut out)?.is_none());
     Ok(())
 }

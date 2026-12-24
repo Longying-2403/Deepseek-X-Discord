@@ -22,6 +22,7 @@ mod writes;
 pub(in crate::engine) use ops::batch_secrets;
 pub use ops::{DmResult, apply_dm_ops, memory_op, reveals};
 pub use quotes::{copies_card, screen_texts};
+pub(in crate::engine) use writes::unsay;
 
 pub fn card_scope(store: &Store, cards: Option<&CardStore>, guild: i64) -> Result<i64> {
     if cards
@@ -59,6 +60,10 @@ pub struct Shown {
 }
 
 impl Shown {
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty() && self.dm.is_empty()
+    }
+
     pub fn forget_dm(&mut self, user: i64) {
         self.dm.remove(&user);
     }
@@ -202,45 +207,80 @@ pub fn prepare(
 }
 
 impl MemoryRound {
-    /// 不把请求期间改过、撤回过或改变授权范围的材料写进下一轮。
+    /// 结果能不能用。频道里附过的私信记忆被本人撤回，或者共用范围变了，就要重来。
+    /// 等模型的时候别人新记了长期记忆、改了人设卡都不影响这一轮，真正写入时再各自核对版本。
     pub fn live(&self, env: Env<'_>) -> Result<bool> {
         if self.snapshot != Snapshot::new(env)? {
             return Ok(false);
         }
-        if let Some(cards) = env.cards {
-            for (&uid, &updated) in &self.versions {
-                if cards
-                    .get(self.snapshot.card_scope, uid)?
-                    .is_none_or(|card| card.updated_at != updated)
-                {
-                    return Ok(false);
-                }
+        let Some(db) = env.memory.filter(|_| env.dm.is_none()) else {
+            return Ok(true);
+        };
+        for (uid, seen) in &self.shared {
+            if db.dm_get(*uid, seen.no)?.is_none_or(|now| {
+                now.sensitive || now.shared_as != seen.shared_as || now.text != seen.text
+            }) {
+                return Ok(false);
             }
         }
-        if let Some(db) = env.memory {
-            if let Some(user) = env.dm
-                && (db.dm_entries(user)? != self.private || db.dm_cleared_at(user)? != self.cleared)
+        if !self.attached.is_empty() {
+            let now = context::attached(env.store, env.channel)?;
+            if self.attached.iter().any(|row| !now.contains(row)) {
+                return Ok(false);
+            }
+        }
+        for (&uid, seen) in &self.sources {
+            let Some(seen) = seen.as_ref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if self.snapshot.public_memory(env, uid)?.is_none() {
+                return Ok(false);
+            }
+            let now = db.dm_entries(uid)?;
+            if seen
+                .iter()
+                .any(|text| !now.iter().any(|e| !e.sensitive && e.text == *text))
             {
                 return Ok(false);
-            }
-            if self.snapshot.long_on && db.entries(self.snapshot.scope)? != self.entries {
-                return Ok(false);
-            }
-            if !self.shared.is_empty() && self.snapshot.shared(env)? != self.shared {
-                return Ok(false);
-            }
-            if !self.attached.is_empty()
-                && context::attached(env.store, env.channel)? != self.attached
-            {
-                return Ok(false);
-            }
-            for (&uid, text) in &self.sources {
-                if self.snapshot.public_memory(env, uid)? != *text {
-                    return Ok(false);
-                }
             }
         }
         Ok(true)
+    }
+
+    /// 这一轮新附上的私信记忆和授权共享的条目：谁的、写了什么。
+    pub fn quoted(&self) -> impl Iterator<Item = (u64, Vec<String>)> + '_ {
+        let own = self.dm_marks.iter().filter_map(|(&uid, (text, _))| {
+            let text = text.as_ref()?;
+            Some((uid as u64, text.lines().map(str::to_owned).collect()))
+        });
+        own.chain(
+            self.shared
+                .iter()
+                .map(|(uid, entry)| (*uid as u64, vec![entry.text.clone()])),
+        )
+    }
+
+    /// 模型看到的那一条还在、内容没变，才照它说的改或删。
+    fn unchanged(&self, env: Env<'_>, op: &crate::memory::MemoryOp, private: bool) -> Result<bool> {
+        use crate::memory::MemoryOp::{Add, Delete, Edit};
+        let no = match op {
+            Add { .. } => return Ok(true),
+            Edit { no, .. } | Delete(no) => i64::from(*no),
+        };
+        let Some(db) = env.memory else {
+            return Ok(false);
+        };
+        Ok(if private {
+            let Some(user) = env.dm else { return Ok(false) };
+            let seen = self.private.iter().find(|e| e.no == no);
+            let now = db.dm_get(user, no)?;
+            seen.zip(now.as_ref())
+                .is_some_and(|(a, b)| a.text == b.text && a.sensitive == b.sensitive)
+        } else {
+            let seen = self.entries.iter().find(|e| e.no == no);
+            let now = db.get(self.snapshot.scope, no)?;
+            seen.zip(now.as_ref()).is_some_and(|(a, b)| a.text == b.text)
+        })
     }
 
     /// 调用方在保存用户消息的同一事务内记录撤回索引。

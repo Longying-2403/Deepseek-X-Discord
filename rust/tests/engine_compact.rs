@@ -121,27 +121,31 @@ fn accepts_review_variants_and_rejects_ambiguous_names() {
 }
 
 #[test]
-fn changing_privacy_twice_during_summary_rejects_stale_output() -> Test {
-    let (db, cards, mem, cfg) = (
-        Store::in_memory()?,
-        CardStore::in_memory()?,
-        MemoryStore::in_memory()?,
-        AppConfig::default(),
-    );
-    let mut e = open(&db, &cards, &mem, &cfg)?;
-    seed(&db, 4)?;
-    let task = e.maintain(100, &info(), Mode::Force, T + 401.)?.unwrap();
-    for enabled in [false, true] {
-        e.settings
-            .set(Scope::Guild(1), "dm_memory", &json!(enabled))?;
+fn withdrawing_private_text_during_summary_rejects_only_affected_output() -> Test {
+    for attached in [false, true] {
+        let (db, cards, mem, cfg) = (
+            Store::in_memory()?,
+            CardStore::in_memory()?,
+            MemoryStore::in_memory()?,
+            AppConfig::default(),
+        );
+        db.switch_dm(900, 11, 1)?;
+        mem.dm_add(11, "只在开着的时候能带", false, "user", T)?;
+        let conv = seed(&db, 4)?;
+        if attached {
+            let note = dsbot::render::render_dm_memory("甲", &["只在开着的时候能带".into()]);
+            let old = conv.turns[0].content.as_str().unwrap();
+            db.update_turn(conv.turns[0].id, &json!(format!("{}\n{old}", note.join("\n"))))?;
+            db.note_dm_memory(conv.turns[0].id, 100, 11, "甲")?;
+        }
+        let mut e = open(&db, &cards, &mem, &cfg)?;
+        let task = e.maintain(100, &info(), Mode::Force, T + 401.)?.unwrap();
+        e.settings.set(Scope::Guild(1), "dm_memory", &json!(false))?;
+        let _next = e.finish_maintenance(task, Ok(completed("摘要")), T + 402.)?;
+        let done = db.load_conversation(100, 1)?.summary.is_some();
+        assert_eq!(done, !attached, "只有压掉的那段里带着被撤回的内容时才作废");
+        assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
     }
-    assert!(
-        e.finish_maintenance(task, Ok(completed("过时的摘要")), T + 402.)?
-            .is_none()
-    );
-    assert_eq!(db.record_turns(100)?.len(), 8);
-    assert!(db.load_conversation(100, 1)?.summary.is_none());
-    assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
     Ok(())
 }
 

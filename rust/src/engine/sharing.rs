@@ -5,7 +5,7 @@ use crate::{
     models::{ChannelPlace, ChatMessage, IncomingMessage, Role},
     prompts::*,
     render::{
-        history_lines, neutralize, neutralize_record, render_channel_list, render_recall,
+        neutralize, neutralize_record, numbered_history, render_channel_list, render_recall,
         render_who,
     },
     settings::{Context, Scope},
@@ -325,7 +325,7 @@ impl Engine<'_> {
         let r = st.room;
         let view = self.settings.view(r.context());
         let mut s = Shared {
-            dm_window: r.dm.map(|_| self.sources.watch(r.id)),
+            dm_window: r.dm.map(|_| self.watch_source(r.id, r.context())),
             ..Default::default()
         };
         let sharing = view.get("share_memory").and_then(Value::as_bool) == Some(true);
@@ -453,7 +453,23 @@ impl Engine<'_> {
                 s.marks.insert(m.author_id, i.seq);
             }
             for i in fresh.iter().skip(fresh.len().saturating_sub(2)) {
-                s.sources.push(self.sources.watch(i.channel));
+                let from = match self.places.get(&i.channel) {
+                    Some((p, _)) if !p.dm => {
+                        super::channel::Room::from_place(i.channel, p).context()
+                    }
+                    _ => Context {
+                        guild_id: self
+                            .recent
+                            .by_user
+                            .iter()
+                            .find(|(_, all)| all.iter().any(|v| v.seq == i.seq))
+                            .map(|(&(g, _), _)| g),
+                        ..Default::default()
+                    },
+                };
+                s.sources.push(self.watch_source(i.channel, from));
+                s.sources
+                    .push(self.sources.watch_messages(i.channel, [i.mid].into()));
                 let name = neutralize(&one_line(&m.author_name, 32));
                 let age = ago(now - i.at);
                 let lines = match &i.source {
@@ -486,18 +502,20 @@ impl Engine<'_> {
     }
 }
 
-fn pick_lines(mut lines: Vec<String>, about: Option<&str>, budget: usize) -> Vec<String> {
+type Line = (Option<i64>, String);
+
+fn pick_lines(mut lines: Vec<Line>, about: Option<&str>, budget: usize) -> Vec<Line> {
     let mut miss = None;
     if let Some(topic) = about.filter(|v| !v.is_empty()) {
         let query = topic.to_lowercase();
         let mut keep = BTreeSet::new();
         let mut total = 0;
-        for (i, line) in lines.iter().enumerate().rev() {
+        for (i, (_, line)) in lines.iter().enumerate().rev() {
             let text = line.to_lowercase();
             if query.split_whitespace().any(|w| text.contains(w)) {
                 for j in [i.saturating_sub(1), i, i + 1] {
                     if j < lines.len() && keep.insert(j) {
-                        total += lines[j].chars().count() + 1;
+                        total += lines[j].1.chars().count() + 1;
                     }
                 }
                 if total > budget {
@@ -518,7 +536,7 @@ fn pick_lines(mut lines: Vec<String>, about: Option<&str>, budget: usize) -> Vec
     let mut out = lines
         .into_iter()
         .rev()
-        .take_while(|l| {
+        .take_while(|(_, l)| {
             total += l.chars().count() + 1;
             total <= budget
         })
@@ -527,13 +545,11 @@ fn pick_lines(mut lines: Vec<String>, about: Option<&str>, budget: usize) -> Vec
     if let Some(topic) = miss
         && !out.is_empty()
     {
-        out.insert(
-            0,
-            format!(
-                "（没找到提到「{}」的内容，下面是最近的记录）",
-                one_line(topic, 40)
-            ),
+        let note = format!(
+            "（没找到提到「{}」的内容，下面是最近的记录）",
+            one_line(topic, 40)
         );
+        out.insert(0, (None, note));
     }
     out
 }
@@ -637,11 +653,14 @@ impl Engine<'_> {
             ));
         }
         let id = found[0];
-        lease.sources.push(self.sources.watch(id));
+        let place = super::channel::Room::from_place(id, &self.places[&id].0);
+        lease.sources.push(self.watch_source(id, place.context()));
         let mut conv = self
             .store
             .load_conversation(id as i64, self.places[&id].0.guild_id as i64)?;
+        let mut numbers = self.store.load_msgmap(id as i64)?;
         if let Some(key) = self.store.sync_of(id as i64)? {
+            numbers.extend(self.store.load_msgmap(key)?);
             conv.turns.extend(
                 self.store
                     .record_turns(key)?
@@ -663,11 +682,21 @@ impl Engine<'_> {
                 )
             })
             .collect::<Vec<_>>();
-        let lines = pick_lines(
-            history_lines(&turns, bot),
+        let picked = pick_lines(
+            numbered_history(&turns, bot),
             about,
             self.cfg.engine.recall_max_chars,
         );
+        // 只盯读到的那几条。那个频道里别的消息被删、被改，不影响这次回答。
+        let seen = picked
+            .iter()
+            .filter_map(|(sid, _)| u64::try_from(*numbers.get(&(*sid)?)?).ok())
+            .collect();
+        lease.sources.push(self.sources.watch_messages(id, seen));
+        let lines = picked
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>();
         Ok(render_recall(
             &self.source_name(id, room.guild),
             conv.summary.as_deref(),

@@ -96,6 +96,19 @@ pub(super) struct Access {
     pub private: bool,
 }
 
+impl Access {
+    pub fn both(self, other: Self) -> Self {
+        Self {
+            cards: self.cards && other.cards,
+            memory: self.memory && other.memory,
+            private: self.private && other.private,
+        }
+    }
+    pub fn any(self) -> bool {
+        self.cards || self.memory || self.private
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Source {
     pub room: Room,
@@ -112,6 +125,8 @@ pub(super) struct Chunk {
     pub lines: Vec<String>,
     pub sids: Vec<i64>,
     pub authors: BTreeMap<i64, (i64, String)>,
+    /// 短编号对应的 Discord 消息，删改时只拿掉那几条。
+    pub messages: BTreeMap<i64, u64>,
 }
 
 fn sid(line: &str) -> Option<i64> {
@@ -120,6 +135,37 @@ fn sid(line: &str) -> Option<i64> {
 }
 
 impl Chunk {
+    pub fn mentions(&self, ids: &[u64]) -> bool {
+        self.messages.values().any(|mid| ids.contains(mid))
+    }
+
+    /// 删掉、改掉的那几条不再拿去整理，同一批里别的发言留着。
+    pub fn withdraw(&mut self, ids: &[u64]) {
+        let gone = self
+            .messages
+            .iter()
+            .filter(|(_, mid)| ids.contains(mid))
+            .map(|(&sid, _)| sid)
+            .collect::<Vec<_>>();
+        if gone.is_empty() {
+            return;
+        }
+        let mut dropping = false;
+        self.lines.retain(|line| {
+            if let Some(n) = sid(line) {
+                dropping = gone.contains(&n);
+            } else if !line.starts_with("  ") {
+                dropping = false;
+            }
+            !dropping
+        });
+        self.sids.retain(|n| !gone.contains(n));
+        for n in &gone {
+            self.authors.remove(n);
+            self.messages.remove(n);
+        }
+    }
+
     pub fn heard(&self) -> Vec<String> {
         let mut out = Vec::<String>::new();
         let mut member = false;
@@ -172,6 +218,7 @@ fn chunks(run: Vec<&Turn>, source: Source, max: usize) -> Vec<Chunk> {
                 lines: Vec::new(),
                 sids: Vec::new(),
                 authors: BTreeMap::new(),
+                messages: BTreeMap::new(),
             });
             used = 0;
         }
@@ -273,13 +320,18 @@ impl Engine<'_> {
             }
         }
         let mut out = Vec::new();
+        let messages = if runs.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.store.load_msgmap(key)?
+        };
         for (id, run) in runs {
             let Some(src) = self.review_room(id) else {
                 // 没恢复该频道的元数据时不能用别的频道的权限或预算。
                 continue;
             };
             let access = self.review_access(src);
-            if !(access.cards || access.memory || access.private) || !self.allowed(src)? {
+            if !access.any() || !self.allowed(src)? {
                 skip.extend(run.iter().map(|t| t.id));
                 continue;
             }
@@ -304,6 +356,11 @@ impl Engine<'_> {
                     continue;
                 }
                 chunk.authors = self.store.load_authors(key, &chunk.sids)?;
+                chunk.messages = chunk
+                    .sids
+                    .iter()
+                    .filter_map(|n| Some((*n, u64::try_from(*messages.get(n)?).ok()?)))
+                    .collect();
                 if key < 0 {
                     let origins = self.store.msg_origins(key, &chunk.sids)?;
                     chunk

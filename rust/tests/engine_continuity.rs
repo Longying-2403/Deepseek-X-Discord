@@ -1,0 +1,454 @@
+//! 叫了它就要回。别处的改动、别人的操作不能让正在进行的回复悄悄消失，和 Python 版一致。
+//! 真的和这一轮有关的变化（撤回附上的记忆、改本频道的设置）要重新回答，不能丢掉点名。
+use dsbot::{
+    config::AppConfig,
+    engine::{Engine, Outgoing, Request, Step, compact::Mode},
+    models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage, Usage},
+    settings::Scope,
+    store::{CardStore, MemoryStore, Store, usage::UsageRecord},
+};
+use serde_json::{Value, json};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+const T: f64 = 1_791_374_400.;
+const DAY: &str = "2026-10-07";
+
+struct Fixture {
+    db: Store,
+    cards: CardStore,
+    mem: MemoryStore,
+    cfg: AppConfig,
+}
+impl Fixture {
+    fn new() -> rusqlite::Result<Self> {
+        Ok(Self {
+            db: Store::in_memory()?,
+            cards: CardStore::in_memory()?,
+            mem: MemoryStore::in_memory()?,
+            cfg: AppConfig::default(),
+        })
+    }
+    /// 甲服（1）的 100、300，乙服（2）的 200。
+    fn engine(&self) -> rusqlite::Result<Engine<'_>> {
+        let mut e =
+            Engine::new(&self.db, &self.cfg, None)?.with_memory(&self.cards, &self.mem, T)?;
+        e.set_place(100, place(1, "闲聊"), "甲服")?;
+        e.set_place(300, place(1, "游戏"), "甲服")?;
+        e.set_place(200, place(2, "大厅"), "乙服")?;
+        Ok(e)
+    }
+    fn stored(&self, id: i64) -> rusqlite::Result<String> {
+        Ok(self
+            .db
+            .record_turns(id)?
+            .iter()
+            .map(|t| t.content.to_string())
+            .collect())
+    }
+    fn calls(&self) -> rusqlite::Result<u64> {
+        Ok(self.db.day_stats(DAY, None, None)?.calls)
+    }
+}
+fn place(guild: u64, name: &str) -> ChannelPlace {
+    ChannelPlace {
+        guild_id: guild,
+        name: name.into(),
+        public: true,
+        ..Default::default()
+    }
+}
+fn msg(channel: u64, mid: u64, text: &str) -> IncomingMessage {
+    IncomingMessage {
+        author_id: 11,
+        author_name: "甲".into(),
+        message_id: mid,
+        channel_id: channel,
+        guild_id: if channel == 200 { 2 } else { 1 },
+        text: text.into(),
+        mentions_bot: true,
+        ..Default::default()
+    }
+}
+fn info() -> ChannelInfo {
+    ChannelInfo {
+        channel_name: "闲聊".into(),
+        bot_name: "小D".into(),
+        guild_name: "甲服".into(),
+        ..Default::default()
+    }
+}
+fn output(actions: Value) -> Completion {
+    Completion {
+        content: json!({ "actions": actions }).to_string(),
+        usage: Usage {
+            prompt_tokens: 100,
+            miss: 100,
+            output: 12,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+fn reply(text: &str) -> Completion {
+    output(json!([{"type":"reply","messages":[text]}]))
+}
+fn req(step: Step<'_>) -> Box<Request<'_>> {
+    let Step::Request(r) = step else {
+        panic!("没有发起请求")
+    };
+    r
+}
+/// 发完这一轮，返回真正发出去的文字。
+fn sent(e: &mut Engine<'_>, step: Step<'_>) -> rusqlite::Result<Vec<String>> {
+    let mut texts = Vec::new();
+    if let Step::Send(mut out) = step {
+        while let Some(item) = e.next_send(&mut out)? {
+            if let Outgoing::Text { text, .. } = item {
+                texts.push(text);
+            }
+            e.acknowledge(&mut out, true)?;
+        }
+    }
+    Ok(texts)
+}
+
+type Change = fn(&mut Engine<'_>, &Fixture) -> Test;
+
+#[test]
+fn unrelated_changes_never_drop_a_reply() -> Test {
+    let changes: [(&str, Change); 7] = [
+        ("别人清空自己的私信记忆", |e, _| {
+            e.clear_dm_memory(77, T + 3.)?;
+            Ok(())
+        }),
+        ("别的服务器关了发图", |e, _| {
+            e.settings.set(Scope::Guild(2), "images", &json!(false))?;
+            Ok(e.refresh_privacy(T + 3.)?)
+        }),
+        ("别的服务器改了频道名", |e, _| {
+            Ok(e.set_place(200, place(2, "在线 128 人"), "乙服")?)
+        }),
+        ("本频道改了名字", |e, _| {
+            Ok(e.set_place(100, place(1, "闲聊一区"), "甲服")?)
+        }),
+        ("别处记了一条长期记忆", |_, f| {
+            f.mem.add(1, "周五晚上开黑", "chat", T + 3., None)?;
+            Ok(())
+        }),
+        ("别人改了自己的人设卡", |_, f| {
+            f.cards.put(1, 77, "乙", "是只猫", "user", T + 3.)?;
+            Ok(())
+        }),
+        ("频道里删了一条旧消息", |e, _| {
+            Ok(e.handle_delete(100, &[1])?)
+        }),
+    ];
+    for (what, change) in changes {
+        for typing in [false, true] {
+            let f = Fixture::new()?;
+            let mut e = f.engine()?;
+            e.handle_message(msg(100, 1, "早"), T - 60.)?;
+            let r = req(e.start(100, &info(), T - 60.)?);
+            let step = e.finish(r, Ok(reply("早呀")), T - 58.)?;
+            assert_eq!(sent(&mut e, step)?, ["早呀"]);
+
+            e.handle_message(msg(100, 2, "在吗"), T)?;
+            let r = req(e.start(100, &info(), T)?);
+            if !typing {
+                change(&mut e, &f)?;
+            }
+            let step = e.finish(r, Ok(reply("在的")), T + 4.)?;
+            if typing {
+                change(&mut e, &f)?;
+            }
+            assert_eq!(sent(&mut e, step)?, ["在的"], "{what}，打字中={typing}");
+            assert_eq!(f.calls()?, 2, "{what} 不该多问一次模型");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixing_a_typo_keeps_the_reply_and_updates_the_record() -> Test {
+    for typing in [false, true] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.handle_message(msg(100, 2, "几点集和"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let fix = |e: &mut Engine<'_>| e.handle_edit(msg(100, 2, "几点集合"), true, T + 3.);
+        if !typing {
+            fix(&mut e)?;
+        }
+        let step = e.finish(r, Ok(reply("八点")), T + 4.)?;
+        if typing {
+            fix(&mut e)?;
+        }
+        assert_eq!(sent(&mut e, step)?, ["八点"]);
+        let stored = f.stored(100)?;
+        assert!(stored.contains("几点集合") && !stored.contains("几点集和"));
+        assert_eq!(f.calls()?, 1);
+        assert!(e.pending(100).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_the_question_skips_only_its_answer() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 2, "一问"), T)?;
+    e.handle_message(msg(100, 3, "二问"), T + 1.)?;
+    let r = req(e.start(100, &info(), T + 1.)?);
+    e.handle_delete(100, &[2])?;
+    let both = output(json!([
+        {"type":"reply","to":1,"messages":["答一"]},
+        {"type":"reply","to":2,"messages":["答二"]}
+    ]));
+    let step = e.finish(r, Ok(both), T + 4.)?;
+    assert_eq!(sent(&mut e, step)?, ["答二"]);
+    let stored = f.stored(100)?;
+    assert!(!stored.contains("一问") && stored.contains("二问"));
+    assert_eq!(f.calls()?, 1);
+    Ok(())
+}
+
+#[test]
+fn another_bot_editing_its_message_does_not_buy_more_requests() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    let bot = IncomingMessage {
+        author_id: 555,
+        author_name: "音乐机器人".into(),
+        is_bot: true,
+        mentions_bot: false,
+        ..msg(100, 1, "▶ 0:05")
+    };
+    e.handle_message(bot.clone(), T)?;
+    e.handle_message(msg(100, 2, "在吗"), T + 1.)?;
+    let r = req(e.start(100, &info(), T + 1.)?);
+    for i in 1..4 {
+        let at = T + 1. + f64::from(i) * 5.;
+        let edit = IncomingMessage {
+            text: format!("▶ 0:{:02}", 5 + i * 5),
+            ..bot.clone()
+        };
+        e.handle_edit(edit, true, at)?;
+        assert!(matches!(e.start(100, &info(), at)?, Step::Idle));
+    }
+    let step = e.finish(r, Ok(reply("在的")), T + 20.)?;
+    assert_eq!(sent(&mut e, step)?, ["在的"]);
+    assert_eq!(f.calls()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_relevant_change_asks_again_and_finally_admits_failure() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 2, "搜一下"), T)?;
+    let mut on = true;
+    // 每次等模型的时候，管理员都改了本频道生效的设置。
+    for turn in 0..3 {
+        let at = T + f64::from(turn) * 10.;
+        let r = req(e.start(100, &info(), at)?);
+        on = !on;
+        e.settings.set(Scope::Guild(1), "web_search", &json!(on))?;
+        let step = e.finish(r, Ok(reply("照旧设置写的")), at + 3.)?;
+        if turn < 2 {
+            assert!(matches!(step, Step::Idle));
+            assert_eq!(e.pending(100).len(), 1, "点名要留着");
+            continue;
+        }
+        let Step::Send(mut out) = step else {
+            panic!("重来几次还不行，也要让他知道")
+        };
+        assert!(matches!(
+            e.next_send(&mut out)?,
+            Some(Outgoing::React { message_id: 2, emoji }) if emoji == "⚠️"
+        ));
+        e.acknowledge(&mut out, true)?;
+    }
+    assert!(matches!(e.start(100, &info(), T + 60.)?, Step::Idle));
+    assert!(f.db.record_turns(100)?.is_empty());
+
+    // 之后的点名重新计数，设置稳定以后照常回答。
+    e.handle_message(msg(100, 3, "再搜一下"), T + 70.)?;
+    let r = req(e.start(100, &info(), T + 70.)?);
+    e.settings.set(Scope::Guild(1), "web_search", &json!(!on))?;
+    assert!(matches!(
+        e.finish(r, Ok(reply("旧的")), T + 73.)?,
+        Step::Idle
+    ));
+    let r = req(e.start(100, &info(), T + 75.)?);
+    let step = e.finish(r, Ok(reply("新的")), T + 78.)?;
+    assert_eq!(sent(&mut e, step)?, ["新的"]);
+    Ok(())
+}
+
+#[test]
+fn moving_a_channel_keeps_the_answer_already_being_written() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    let moved = ChannelPlace {
+        category_id: Some(9),
+        ..place(1, "闲聊")
+    };
+    e.handle_message(msg(100, 2, "在吗"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.set_place(100, moved.clone(), "甲服")?;
+    let step = e.finish(r, Ok(reply("在的")), T + 3.)?;
+    e.set_place(100, place(1, "闲聊"), "甲服")?;
+    assert_eq!(sent(&mut e, step)?, ["在的"]);
+
+    // 移进禁用的分类就不能再说话。
+    e.settings
+        .set(Scope::Category(9), "enabled", &json!(false))?;
+    e.handle_message(msg(100, 3, "还在吗"), T + 30.)?;
+    let r = req(e.start(100, &info(), T + 30.)?);
+    e.set_place(100, moved, "甲服")?;
+    let step = e.finish(r, Ok(reply("不该发")), T + 33.)?;
+    assert!(sent(&mut e, step)?.is_empty());
+    assert!(e.pending(100).is_empty());
+    Ok(())
+}
+
+fn queued(f: &Fixture) -> rusqlite::Result<Engine<'_>> {
+    let mut e = f.engine()?;
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(1.))
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    for i in 1..5 {
+        let at = T + i as f64 * 60.;
+        e.handle_message(msg(100, i, &format!("第{i}句话")), at)?;
+        let r = req(e.start(100, &info(), at)?);
+        let step = e.finish(r, Ok(reply("嗯")), at + 1.)?;
+        sent(&mut e, step)?;
+    }
+    f.db.record_usage(&UsageRecord {
+        ts: T,
+        day: DAY,
+        guild_id: 1,
+        channel_id: 100,
+        kind: "mention",
+        outcome: "reply",
+        tokens: Usage::default(),
+        cost: 1.99,
+    })?;
+    // 压缩用到 2 倍预算为止，整理要等明天。
+    let summary = e
+        .maintain(100, &info(), Mode::Force, T + 602.)?
+        .expect("没有压缩");
+    let done = Completion {
+        content: "旧摘要".into(),
+        usage: Usage {
+            output: 200_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(
+        e.finish_maintenance(summary, Ok(done), T + 603.)?
+            .is_none()
+    );
+    Ok(e)
+}
+
+#[test]
+fn compacted_words_survive_deletions_and_renames() -> Test {
+    for (what, change) in [
+        ("别的机器人删了自己的消息", 0),
+        ("频道改名", 1),
+        ("暂时断线", 2),
+        ("删了其中一条", 3),
+        ("改了其中一条", 4),
+    ] {
+        let f = Fixture::new()?;
+        let mut e = queued(&f)?;
+        match change {
+            0 => e.handle_delete(100, &[999_999])?,
+            1 => e.set_place(100, place(1, "闲聊一区"), "甲服")?,
+            2 => {
+                e.suspend(100);
+                e.handle_message(
+                    IncomingMessage {
+                        mentions_bot: false,
+                        ..msg(100, 60, "回来了")
+                    },
+                    T + 900.,
+                )?;
+            }
+            3 => e.handle_delete(100, &[1])?,
+            _ => e.handle_edit(msg(100, 1, "改掉的话"), true, T + 700.)?,
+        }
+        let next = e
+            .maintain(100, &info(), Mode::Due, T + 86400.)?
+            .unwrap_or_else(|| panic!("{what} 以后，压缩掉的话没人整理了"));
+        let text = json!(next.payload()).to_string();
+        assert!(text.contains("第2句话"), "{what}");
+        assert_eq!(text.contains("第1句话"), change < 3, "{what}");
+    }
+    Ok(())
+}
+
+const PART: usize = 1950;
+fn story(parts: usize) -> String {
+    let texts: Vec<_> = ["甲", "乙", "丙", "丁", "戊"][..parts]
+        .iter()
+        .map(|c| c.repeat(PART))
+        .collect();
+    json!({"actions":[{"type":"reply","messages":texts}]}).to_string()
+}
+fn cut_off(text: &str, keep: usize) -> Completion {
+    Completion {
+        content: text.chars().take(keep).collect(),
+        finish_reason: Some("length".into()),
+        usage: Usage {
+            prompt_tokens: 100,
+            miss: 100,
+            output: 2000,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+fn cap(r: &Request<'_>) -> (Value, Value) {
+    let p = json!(r.payload());
+    (p["thinking"]["type"].clone(), p["max_tokens"].clone())
+}
+
+#[test]
+fn a_cut_off_reply_gets_more_room_then_sends_what_was_finished() -> Test {
+    let full = story(3);
+    for thinking in ["off", "high"] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.settings
+            .set(Scope::Guild(1), "mention_thinking", &json!(thinking))?;
+        e.handle_message(msg(100, 2, "讲个很长的故事"), T)?;
+        let first = req(e.start(100, &info(), T)?);
+        let expected = if thinking == "off" { 2000 } else { 6000 };
+        assert_eq!(cap(&first).1, expected);
+        let retry = req(e.finish(first, Ok(cut_off(&full, 3300)), T + 5.)?);
+        assert_eq!(cap(&retry), (json!("disabled"), json!(6000)));
+        // 第三段写到一半又被截断：前两段照发，记录里也只有这两段。
+        let total = full.chars().count();
+        let step = e.finish(retry, Ok(cut_off(&full, total - 500)), T + 9.)?;
+        let texts = sent(&mut e, step)?;
+        assert_eq!(texts, ["甲".repeat(PART), "乙".repeat(PART)]);
+        assert!(!f.stored(100)?.contains('丙'));
+        assert_eq!(f.calls()?, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reply_cut_inside_its_first_message_sends_nothing() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 2, "讲个很长的故事"), T)?;
+    let first = req(e.start(100, &info(), T)?);
+    let retry = req(e.finish(first, Ok(cut_off(&story(1), 600)), T + 5.)?);
+    let step = e.finish(retry, Ok(cut_off(&story(1), 600)), T + 9.)?;
+    assert!(sent(&mut e, step)?.is_empty());
+    Ok(())
+}

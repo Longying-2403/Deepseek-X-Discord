@@ -330,6 +330,7 @@ impl MemoryRound {
                         && let Some(&last) = targets.last()
                         && self.snapshot.long_on
                         && shown(op, &self.visible)
+                        && self.unchanged(env, op, false)?
                         && memory_op(
                             db,
                             &env.cfg.engine,
@@ -343,7 +344,11 @@ impl MemoryRound {
                         mark(last)
                     }
                 }
-                Action::DmMemory(op) if shown(op, &self.visible_dm) => dm_ops.push(op.clone()),
+                Action::DmMemory(op)
+                    if shown(op, &self.visible_dm) && self.unchanged(env, op, true)? =>
+                {
+                    dm_ops.push(op.clone())
+                }
                 _ => {}
             }
         }
@@ -401,7 +406,27 @@ enum CardChange {
     Denied,
 }
 
+/// 因为撤回而没发出去的那一段，不能当成说过的话留在记录里。
+pub(in crate::engine) fn unsay(store: &Store, key: i64, text: &str) -> Result<()> {
+    rewrite_last(store, key, |all| {
+        for a in all.iter_mut() {
+            if let Action::Reply { messages, .. } = a {
+                messages.retain(|m| m != text);
+            }
+        }
+        all.retain(|a| !matches!(a, Action::Reply { messages, .. } if messages.is_empty()));
+    })
+}
+
 fn clean_refused(store: &Store, key: i64, refused: &[(i32, &str)]) -> Result<()> {
+    rewrite_last(store, key, |all| {
+        all.retain(
+            |a| !matches!(a,Action::Card{to,text} if refused.contains(&(*to,text.as_str()))),
+        )
+    })
+}
+
+fn rewrite_last(store: &Store, key: i64, change: impl FnOnce(&mut Vec<Action>)) -> Result<()> {
     let id = store
         .connection()
         .query_row(
@@ -416,12 +441,11 @@ fn clean_refused(store: &Store, key: i64, refused: &[(i32, &str)]) -> Result<()>
     };
     let (mut all, ok) = parse_actions(&raw);
     if ok {
-        let before = all.len();
-        all.retain(
-            |a| !matches!(a,Action::Card{to,text} if refused.contains(&(*to,text.as_str()))),
-        );
-        if all.len() != before {
-            store.update_turn(id, &serde_json::Value::String(dump_actions(&all)))?;
+        let before = dump_actions(&all);
+        change(&mut all);
+        let after = dump_actions(&all);
+        if after != before {
+            store.update_turn(id, &serde_json::Value::String(after))?;
         }
     }
     Ok(())

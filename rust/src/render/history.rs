@@ -115,7 +115,15 @@ pub(super) fn raw_assistant(content: &Value) -> Cow<'_, str> {
 
 /// 翻频道记录时只给出可见消息。文件、提示、人设卡和本频道的短编号不跨频道传播。
 pub fn history_lines(turns: &[ChatMessage], bot_name: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    numbered_history(turns, bot_name)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// 同时给出群友那几行的短编号，翻记录后只盯着读到的几条有没有被删改。
+pub fn numbered_history(turns: &[ChatMessage], bot_name: &str) -> Vec<(Option<i64>, String)> {
+    let mut out: Vec<(Option<i64>, String)> = Vec::new();
     for turn in turns {
         if turn.role == Role::Assistant {
             let mut said = Vec::new();
@@ -134,7 +142,7 @@ pub fn history_lines(turns: &[ChatMessage], bot_name: &str) -> Vec<String> {
                     .map(|s| one_line(s, 300))
                     .collect::<Vec<_>>()
                     .join(" / ");
-                out.push(format!("{bot_name}：{text}"));
+                out.push((None, format!("{bot_name}：{text}")));
             }
             continue;
         }
@@ -152,7 +160,7 @@ pub fn history_lines(turns: &[ChatMessage], bot_name: &str) -> Vec<String> {
             } else if fenced {
                 continue;
             } else if let Some(stamp) = STAMP.find(line) {
-                out.push(stamp.as_str().into());
+                out.push((None, stamp.as_str().into()));
                 continuing = false;
             } else if is_deleted_line(line) {
                 continuing = false;
@@ -161,14 +169,15 @@ pub fn history_lines(turns: &[ChatMessage], bot_name: &str) -> Vec<String> {
                     .replace_all(&line[head.end()..], "")
                     .replace(" 〔@你〕", "")
                     .replacen(" 〔dsowner〕", "", 1);
-                out.push(text.replace(EDITED_MARK, ""));
+                let sid = head.as_str().trim_matches(['#', ' ']).parse().ok();
+                out.push((sid, text.replace(EDITED_MARK, "")));
                 continuing = true;
             } else if continuing && line.starts_with("  ") {
                 let text = line
                     .trim_matches(is_space)
                     .replace(" 〔@你〕", "")
                     .replace(EDITED_MARK, "");
-                if let Some(previous) = out.last_mut() {
+                if let Some((_, previous)) = out.last_mut() {
                     previous.push(' ');
                     previous.push_str(&text);
                 }

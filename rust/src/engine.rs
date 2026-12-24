@@ -36,6 +36,9 @@ use rusqlite::{Error, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
+/// 结果因为撤回记忆、改设置而作废时，同一批点名最多重来几次。还不行就加个 ⚠️，不一直花钱。
+const MAX_RESTARTS: u8 = 2;
+
 /// 时钟和外部 I/O 都交给适配器。一个实例管理所有频道，共享同一份全局费用预留。
 pub struct Engine<'a> {
     cfg: &'a AppConfig,
@@ -45,7 +48,6 @@ pub struct Engine<'a> {
     pub(super) maintenance: compact::State,
     pub(super) places: HashMap<u64, (ChannelPlace, String)>,
     pub(super) guild_names: BTreeMap<i64, String>,
-    epoch: std::rc::Rc<()>,
     sources: privacy::Sources,
     recent: sharing::Recent,
     checked_privacy: Option<privacy::Revision>,
@@ -117,7 +119,6 @@ impl<'a> Engine<'a> {
             maintenance: compact::State::default(),
             places: HashMap::new(),
             guild_names: BTreeMap::new(),
-            epoch: Default::default(),
             sources: Default::default(),
             recent: Default::default(),
             checked_privacy: None,
@@ -187,7 +188,7 @@ impl<'a> Engine<'a> {
                 Err(Failure::Ledger(err)) => return Err(err),
             };
             if !self.current(&round, at)? {
-                return Ok(Step::Idle);
+                return Ok(self.stopped(round));
             }
             return self.news(round, *discovery, topics, at);
         }
@@ -199,7 +200,7 @@ impl<'a> Engine<'a> {
             }) if round.tools.can_retry(&input) => {
                 hold.fail(usage, at)?;
                 if !self.current(&round, at)? {
-                    return Ok(Step::Idle);
+                    return Ok(self.stopped(round));
                 }
                 round.tools.without_images(&mut input);
                 let thinking = round.thinking;
@@ -224,17 +225,17 @@ impl<'a> Engine<'a> {
         };
         let receipt = hold.settle(completion.usage, outcome, at);
         if receipt.is_err() || !matches!(live, Ok(true)) {
-            self.retire(&round, &live);
+            let last = self.retire(&round, &live);
+            receipt?;
+            live?;
+            return Ok(give_up(round, last));
         }
         let receipt = receipt?;
-        if !live? {
-            return Ok(Step::Idle);
-        }
         if retry {
             round.retried = true;
             return self.request(round, input, Thinking::Off, at);
         }
-        let (actions, raw) = interpret(&round, &completion.content);
+        let (actions, raw) = interpret(&round, &completion);
         if round.rewrite.is_some() {
             input.truncate(input.len().saturating_sub(2));
         } else if round.mode == Mode::Mention && round.memory.recited(&actions) {
@@ -318,13 +319,15 @@ impl<'a> Engine<'a> {
         result
     }
 
-    /// 即使落库失败也不自动重发同一次请求。已被编辑或换服替代的请求不能改变新队列。
+    /// 即使落库失败也不自动重发同一次请求。已被清空或换服替代的请求不能改变新队列。
+    /// 只是用到的资料、设置在等模型时变了的，点名留在队列里重新回答，不能悄悄丢掉。
     fn retire(&mut self, round: &Round, live: &Result<bool>) -> Option<u64> {
-        let room = round.lease.room;
+        let id = round.lease.room.id;
+        let room = self.channels.get(&id)?.room;
         let disabled = matches!(live, Ok(false))
             && !(self.allowed(room).unwrap_or(false)
                 && channel::same_home(self.store, room).unwrap_or(false));
-        let st = self.channels.get_mut(&round.lease.room.id)?;
+        let st = self.channels.get_mut(&id)?;
         if !round.lease.matches(st) {
             return None;
         }
@@ -334,7 +337,12 @@ impl<'a> Engine<'a> {
         }
         if matches!(live, Ok(false)) {
             st.forget_context();
+            if st.restarts < MAX_RESTARTS {
+                st.restarts += 1;
+                return None;
+            }
         }
+        st.restarts = 0;
         st.queue.take_triggers(&round.lease.ids).pop()
     }
 
@@ -365,7 +373,11 @@ impl<'a> Engine<'a> {
             }
         };
         if !live? {
-            return Ok(Step::Idle);
+            return Ok(if cancelled {
+                Step::Idle
+            } else {
+                give_up(round, last)
+            });
         }
         let room = round.lease.room;
         if matches!(status, Some(400 | 422)) {
@@ -413,13 +425,15 @@ impl<'a> Engine<'a> {
         row: i64,
         at: f64,
     ) -> Result<Step<'a>> {
+        // 等模型的时候换了分类：之后按现在的位置和设置办。
+        round.lease.room = self.channels[&round.lease.room.id].room;
         let room = round.lease.room;
         let cid = sql_id(room.id)?;
         self.vet(round.sync.key, true)?;
         if round.sync.past_vetted {
             self.vet(cid, true)?;
         }
-        let (mut actions, mut stored) = interpret(&round, &completion.content);
+        let (mut actions, mut stored) = interpret(&round, &completion);
         let recited = round.memory.recited(&actions);
         if let Some(mut original) = round.rewrite.take() {
             let chat = |a: &Action| {
@@ -536,6 +550,25 @@ impl<'a> Engine<'a> {
         if !round.notes.is_empty() {
             self.store.drop_channel_notes(&round.notes)?;
         }
+        // 等模型的时候改了、删了的消息：记录现在补改。删掉的不再当成叫它，也不照它记东西。
+        for (mid, fix) in &self.channels[&room.id].fixes {
+            if let Some(new) = fix {
+                if let Some((_, old)) = round
+                    .numbered
+                    .iter_mut()
+                    .find(|(_, m)| m.message_id == *mid)
+                {
+                    old.text.clone_from(&new.text);
+                    old.authored_text.clone_from(&new.authored_text);
+                }
+            } else {
+                round.numbered.retain(|(_, m)| m.message_id != *mid);
+            }
+        }
+        round
+            .targets
+            .retain(|sid| round.numbered.iter().any(|(n, _)| n == sid));
+        self.settle_fixes(room.id, at)?;
         let view = self.settings.view(room.context());
         let explicit_react = actions.iter().any(|a| matches!(a, Action::React { .. }));
         let withdrawals = round.memory.apply(
@@ -642,10 +675,29 @@ impl<'a> Engine<'a> {
     }
 }
 
-fn interpret(round: &Round, content: &str) -> (Vec<Action>, String) {
+/// 重来几次都碰上变动：不再问模型，在叫它的那条消息上加个 ⚠️。
+fn give_up<'a>(mut round: Round, last: Option<u64>) -> Step<'a> {
+    let Some(mid) = last else {
+        return Step::Idle;
+    };
+    round.lease.sources.clear();
+    round.lease.people.clear();
+    let mut out = Outbox::new(round.lease, round.mode);
+    out.react(mid, "⚠️");
+    Step::Send(out)
+}
+
+fn interpret(round: &Round, completion: &Completion) -> (Vec<Action>, String) {
+    let content = completion.content.as_str();
     let (mut parsed, raw) = actions::parse_response(content);
     if let Some(raw) = raw {
         return (parsed, raw.into_owned());
+    }
+    // 写到一半被截断：发已经写完的那几条，写了一半的那条不要。
+    if completion.finish_reason.as_deref() == Some("length")
+        && let Some(done) = actions::salvage_response(content)
+    {
+        return done;
     }
     let text = content.trim();
     if round.mode == Mode::Mention
