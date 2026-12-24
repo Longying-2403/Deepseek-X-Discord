@@ -80,7 +80,10 @@ async fn a_slash_request_searches_with_the_guild_quota_and_shows_the_result_to_e
     let callback = app.mock.sent("/interactions/801/test-callback/callback");
     assert_eq!(callback, [json!({"type":5})]);
     let item = &msg["items"][0];
-    assert_eq!((&item["op"], &item["query"]), (&json!("play"), &json!("晴天")));
+    assert_eq!(
+        (&item["op"], &item["query"]),
+        (&json!("play"), &json!("晴天"))
+    );
     assert_eq!(item["user_id"], 11);
     // 没有「连接」权限：说清楚原因，不去白等。
     assert_eq!(item["voice"]["name"], "客厅");
@@ -91,7 +94,8 @@ async fn a_slash_request_searches_with_the_guild_quota_and_shows_the_result_to_e
             .contains("我没有进「客厅」的权限")
     );
 
-    let ask = json!({"op":"search","key":9,"guild_id":1,"channel_id":100,"user_id":11,"query":"晴天"});
+    let ask =
+        json!({"op":"search","key":9,"guild_id":1,"channel_id":100,"user_id":11,"query":"晴天"});
     bot.event(from_helper(ask), now()).await?;
     let found = async {
         loop {
@@ -108,7 +112,10 @@ async fn a_slash_request_searches_with_the_guild_quota_and_shows_the_result_to_e
     assert_eq!(found["key"], 9);
     assert_eq!(
         found["results"],
-        json!([["https://www.bilibili.com/video/BV1xx411c7mD", "周杰伦《晴天》"]])
+        json!([[
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "周杰伦《晴天》"
+        ]])
     );
     let day = Budget::new(&app.db, &app.cfg)?.day(now())?;
     let row: (String, f64) = app.db.connection().query_row(
@@ -139,16 +146,25 @@ async fn the_daily_limit_and_a_disabled_channel_are_explained() -> Test {
     bot.engine
         .settings
         .set(scope, "daily_search_limit", &json!(0))?;
-    let ask = json!({"op":"search","key":9,"guild_id":1,"channel_id":100,"user_id":11,"query":"晴天"});
+    let ask =
+        json!({"op":"search","key":9,"guild_id":1,"channel_id":100,"user_id":11,"query":"晴天"});
     bot.event(from_helper(ask.clone()), now()).await?;
     let found = helper.last("found").unwrap();
-    assert!(found["refused"].as_str().unwrap().contains("每日搜索次数上限是 0"));
+    assert!(
+        found["refused"]
+            .as_str()
+            .unwrap()
+            .contains("每日搜索次数上限是 0")
+    );
 
     // 换一首的提示直接发到点歌的频道，外来的歌名不能改版式。
     let say = json!({"op":"say","channel_id":100,"text":"🎵 现在放：《_甲_》"});
     bot.event(from_helper(say.clone()), now()).await?;
     bot.drain().await?;
-    assert_eq!(app.mock.sent(POSTS)[0]["content"], "🎵 现在放：《\\_甲\\_》");
+    assert_eq!(
+        app.mock.sent(POSTS)[0]["content"],
+        "🎵 现在放：《\\_甲\\_》"
+    );
 
     bot.engine.settings.set(scope, "enabled", &json!(false))?;
     bot.event(from_helper(say), now()).await?;
@@ -186,7 +202,10 @@ async fn the_model_asks_for_a_song_and_answers_with_what_really_happened() -> Te
     *app.mock.answer.borrow_mut() = Some(json!({"actions":[
         {"type":"music","op":"queue"},{"type":"music","op":"play","query":"晴天"}]}));
     bot.event(
-        event("MESSAGE_CREATE", message(810, "<@999> 放首晴天，再看看队列")),
+        event(
+            "MESSAGE_CREATE",
+            message(810, "<@999> 放首晴天，再看看队列"),
+        ),
         now(),
     )
     .await?;
@@ -202,7 +221,12 @@ async fn the_model_asks_for_a_song_and_answers_with_what_really_happened() -> Te
         done = bot.drain() => panic!("没等结果就结束了 {done:?}"),
         msg = work => msg,
     };
-    let ops: Vec<_> = msg["items"].as_array().unwrap().iter().map(|i| &i["op"]).collect();
+    let ops: Vec<_> = msg["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["op"])
+        .collect();
     assert_eq!(ops, ["play", "queue"], "看队列放在最后");
     assert_eq!(msg["round"], true);
     let done = json!({"op":"done","key":msg["key"],"texts":["加进队列了：《晴天》","正在放：《稻香》；1. 《晴天》"],"queued":1});

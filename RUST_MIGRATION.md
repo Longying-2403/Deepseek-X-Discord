@@ -1,6 +1,6 @@
 # Bot 的 Rust 迁移计划
 
-目标是在 `rust` 分支逐步替换 Bot 主程序，保留现有命令、提示词、对话历史和 NAS 部署方式。对照版本为 [`63a397f`](https://github.com/Longying-2403/Deepseek-X-Discord/commit/63a397fe17fabae21ba3b8d2d38c8b5725d224fb)，包含 `v3.0.6` 和 `main` 的 `3.1.0`。两边的版本号可能相同，复现时按提交号选代码。
+目标是在 `rust` 分支逐步替换 Bot 主程序，保留现有命令、提示词、对话历史和 NAS 部署方式。对照版本为 [`63a397f`](https://github.com/Longying-2403/Deepseek-X-Discord/commit/63a397fe17fabae21ba3b8d2d38c8b5725d224fb)，包含 `v3.0.6` 和 `main` 的 `3.1.0`，之后又合入了 `v3.0.7`。两边的版本号可能相同，复现时按提交号选代码。
 
 ## 迁移方式
 
@@ -22,7 +22,7 @@ Python 继续运行。Rust 先在仓库的 `rust/` 目录建立一个独立 Carg
 | P6 | **本地已完成**。接入人设卡、长期和私信记忆、摘要与复查、服务器组和频道连通 | 已离线验证私信撤回、共享来源、编辑删除、退组、在途权限变化和中断恢复。Discord 权限变化用网关事件回放验证 |
 | P7 | **本地已完成**。接入 DeepSeek 客户端、搜索、X 帖子、网页、图片、表情包和受限文件解析 | 已离线验证逐跳公网校验、工具降级、预算、主动读链接和二次请求的隐私范围。已在 NAS 上验证 Linux 降权和 DeepSeek 短请求 |
 | P8 | **独立测试 Bot 已联调**。接入 Discord 网关、REST 投递和命令 | 在 NAS 测试频道验证点名、编辑、删除和 `/dsadmin 状态`。回读四组全局命令及控制服的 `/dsowner`。成员资格、权限变化、批删、提醒和公告用离线事件回放验证 |
-| P9 | **已完成桌面协议、播放队列和语音连接验证**。Rust 管理授权、队列和主网关，保留独立语音子进程 | 已验证签名、拒绝重放、停止与切歌、重连和无人离场。NAS 已实测静音加入及退出。已授权本地音频的实际播放、真实电脑的开关程序留待单独验收 |
+| P9 | **已完成桌面协议、语音连接和 B 站点歌**。Rust 管理授权、搜索次数和主网关，点歌的辅助进程沿用 Python 的点歌代码 | 已验证签名、拒绝重放、停止与切歌、重连和无人离场。NAS 已实测静音加入及退出，以及从 B 站找歌、下载、解码。在真实语音频道里听歌、真实电脑的开关程序留待单独验收 |
 | P10 | **独立 NAS 演练通过**。显式选择 [Rust 服务入口](RUST_DEPLOYMENT.md) | 保留 `.env`、只读 `config.toml`、`./data` 及可选桌面端口。关停时结束投递、退出语音、关闭数据库。生产切换需单独执行 |
 
 ## 第一批可复查的结果
@@ -107,7 +107,7 @@ P3 增加 1,030 组对照，包含 396 组配置和设置、169 组提示词、1
 [对话引擎](rust/src/engine.rs)由上层传入时间、模型结果和发送结果。同一个实例管理所有频道，等待模型或模拟打字时仍能接收新事件。[完整示例](rust/tests/engine_reference.rs)使用内存数据库和虚构消息。
 
 1. 用 [`handle_message`、`handle_edit` 和 `handle_delete`](rust/src/engine/channel.rs) 投递消息。私信合并连发，通常等 3 秒，对方仍在输入时最多等到首条后的 15 秒。首次私信可建立绑定，换服用 `move_dm`，迟到的旧服消息不能改回绑定。
-2. 调用 [`start`](rust/src/engine/round.rs)。返回 `Idle` 时无需操作，`WaitUntil` 时等到指定时间再检查。`Request` 持有[费用预留](rust/src/engine/budget.rs)，通过 `payload()` 取得请求体。未发出的请求可以直接丢弃。请求发出后，成功、超时、取消或拒绝都要走一次 `finish`。重试单独预留。请求期间删改原消息或换服，旧结果只结算费用。
+2. 调用 [`start`](rust/src/engine/round.rs)。返回 `Idle` 时无需操作，`WaitUntil` 时等到指定时间再检查。`Request` 持有[费用预留](rust/src/engine/budget.rs)，通过 `payload()` 取得请求体。未发出的请求可以直接丢弃。请求发出后，成功、超时、取消或拒绝都要走一次 `finish`。重试单独预留。请求期间换服或叫它的消息全被删除时，旧结果只结算费用。有人改消息、删别的消息时照常回答，见下文 R19。
 3. 收到 `Send` 后按 [`delay`、`next_send`、`acknowledge`](rust/src/engine/delivery.rs) 依次等待、取出并确认每一项。发送前重新检查频道权限、归属和引用对象。平常私信直接发送，明确引用、回应较早消息或等待期间对方又发了消息时才引用。
 4. [提醒](rust/src/engine/reminders.rs)需发起人确认，投递结果不明时不自动重发。[主动接话](rust/src/engine/proactive.rs)和冒泡由定时调用 `start` 驱动。普通接话需要新的人类发言。明确启用的冒泡和主动私信可以在安静时段结束后主动问候。
 
@@ -167,11 +167,11 @@ docker run --name dsbot-rust-test --env-file "$TEST_ENV" --read-only --cap-drop 
 
 **验收记录**　NAS 的独立 Bot 通过网关登录和消息收发测试。测试者确认点名回复和 `/dsadmin 状态` 均正常。测试容器退出后保留专用卷，原 Python 测试目录和数据库没有迁移。若要恢复旧测试 Bot，先确认 Rust 容器已停，再按原配置启动旧容器并用旧版清单同步命令。
 
-[网关](rust/src/discord/gateway.rs)处理心跳、序号去重、断线续接和补发。只保存 Bot 自身的成员资料。已启用的语音控制器在内存中记录测试频道里的听众 ID。[运行时测试](rust/tests/discord_runtime.rs)使用模拟 Discord 及模型服务，验证断线时的编辑和删除、私信归属、受限提及、旧交互重放、提醒和公告收件范围。[命令对照](tests/test_rust_commands.py)逐项核对 Python 生成的注册清单。私信、跨服连通、公告群发和提醒没有在真实服务器执行。管理状态面板为精简版，缺少权限信息时需在目标频道设置公告。
+[网关](rust/src/discord/gateway.rs)处理心跳、序号去重、断线续接和补发。只保存 Bot 自身的成员资料。已启用的语音控制器在内存中记录测试频道里的听众 ID。[运行时测试](rust/tests/discord_runtime.rs)使用模拟 Discord 及模型服务，验证断线时的编辑和删除、私信归属、受限提及、旧交互重放、提醒和公告收件范围。[命令对照](tests/test_rust_commands.py)逐项核对 Python 生成的注册清单。私信、跨服连通、公告群发和提醒没有在真实服务器执行。`/dsadmin 状态` 与 Python 版一样完整。`/dsadmin` 始终要求本人有「管理服务器」权限，这一点比 Python 版严格。
 
 #### R1–R3 外发前的授权检查
 
-- **撤回与重试**　删除输入、撤回记忆或关闭相关功能会让旧请求失效。模型调用、重试、整理和[工具请求](rust/tests/engine_tools.rs)在外发前检查授权。已交给上游的请求无法撤回，收到的用量仍需结算，失效的结果不再用于后续回复。
+- **撤回与重试**　撤回这一轮用到的记忆或关闭相关功能会让旧请求失效，失效后重新回答，规则见 R19。模型调用、重试、整理和[工具请求](rust/tests/engine_tools.rs)在外发前检查授权。已交给上游的请求无法撤回，收到的用量仍需结算，失效的结果不再用于后续回复。
 - **私信归属**　[成员资格](rust/tests/discord_runtime/membership.rs)缓存只用于后台调度预筛。绑定、依赖归属的个人命令、模型与工具派发及写回前会重新查询 Discord。明确退服后停用原归属，找到另一个允许私信的共同服务器时沿用原有换服流程。查询失败时保留原绑定和持久化历史。
 - **逐段投递**　[私信投递](rust/tests/discord_runtime/dm_delivery.rs)每段都先核对成员资格，查询返回后由事件循环检查会话、归属和设置。REST 限流排队结束后再次检查本轮授权。已提交的消息继续等待回执，撤回只阻止尚未提交的部分。
 
@@ -188,25 +188,22 @@ docker run --rm --env-file "$TEST_ENV" --read-only --cap-drop ALL \
   --security-opt no-new-privileges dsbot-rust-test --voice-check
 ```
 
-[控制器](rust/src/voice.rs)使用文字 Bot 的同一个 Gateway 收发语音状态。只有 Bot 自己的握手数据进入[语音子进程](rust/src/voice/worker.py)，子进程不继承 Bot 或模型密钥。NAS 测试已确认加入、保持 5 秒、收到退出回执。此模式使用空曲库，不发起模型请求、不处理聊天，也不播放或录制音频。
+[控制器](rust/src/voice.rs)使用文字 Bot 的同一个 Gateway 收发语音状态。只有 Bot 自己的握手数据进入[辅助进程](rust/src/voice/worker.py)，辅助进程不继承 Bot 或模型密钥。NAS 测试已确认加入、保持 5 秒、收到退出回执。此模式不发起模型请求、不处理聊天，也不播放或录制音频。
 
-**点歌**　[播放器](rust/src/music.rs)按服务器维护队列。点名和 `/ds-music` 共用播放、切歌、暂停、继续、停止、队列、删除及清空功能。修改队列要求发起人在指定的普通语音频道内。断线后若恢复连接，当前曲目从头开始并保留暂停状态。无人 120 秒、空闲 300 秒或重连卡住 60 秒后自动退出。切歌和停止会取消当前播放，迟到的结束回调不会影响新曲目。
+**点歌**　找歌、下载、排队和放歌直接用 [dsbot/music.py](dsbot/music.py)，和 Python 版是同一份代码，在辅助进程里以 nobody 身份运行。Rust 负责其余部分。
 
-Rust 测试版仅接入用户上传或已授权的本地曲库，不从外部网站下载音乐。Python 版原有的 B 站搜索、下载与下载取消流程没有迁移。实际启用时将 `MUSIC_DIR` 设为 NAS 上的曲库绝对路径，再运行以下命令。程序扫描曲库顶层的 MP3、FLAC、WAV、OGG、Opus、M4A、AAC 和 WebM 文件，拒绝路径穿越和链接。新增曲目后重新启动测试实例。
+- **权限**　Rust 告诉辅助进程谁在哪个语音频道，以及 Bot 能不能进、能不能说话。没有权限、满员或是舞台频道时说明原因，不去白等。
+- **找歌**　按歌名找歌要用联网搜索，由 [Rust 代办](rust/src/engine/tools/songs.rs)，和搜索共用每日次数，按次记账。超了预算就只用免费的搜索。
+- **结果**　`/ds-music` 的结果大家都看得到。换到下一首、下载失败或没人听了，会在点歌的频道说一声。外来的歌名在发出前转义。
+- **故障**　辅助进程意外退出时，正在等的人马上得到回话，过几秒自动重启。文字聊天不受影响。
 
-```sh
-docker run --rm --env-file "$TEST_ENV" -e DSBOT_MUSIC_DIR=/music \
-  --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v "$MUSIC_DIR:/music:ro" -v dsbot-rust-test-data:/app/test-data dsbot-rust-test --run
-```
-
-[队列测试](rust/tests/music.rs)、[语音控制测试](rust/src/voice/tests.rs)和[语音协议测试](tests/test_rust_voice.py)使用占位文件及模拟传输。本次没有提供本地音频，尚未验证实际解码、音质和听众端播放。到 P10 切换生产前仍需核对曲库来源和这些验收项。
+[控制测试](rust/src/voice/tests.rs)、[回放](rust/tests/discord_runtime/music.rs)和[辅助进程测试](tests/test_rust_voice.py)使用替身，不连接 Discord 和 B 站。播放、切歌、删歌和离场的规则由 Python 版的 [test_music.py](tests/test_music.py) 覆盖。
 
 #### R4–R6 区域与操作权限
 
 - **频道移动**　[位置回放](rust/tests/discord_runtime/channel_move.rs)覆盖普通频道、子区和连通频道。频道或父频道移入禁用分类时，立即清除待处理输入并作废在途回复，移回后不重放。若新位置仍允许回应，待处理点名沿用新位置的设置，单独启用的频道仍优先于分类。
 - **桌面操作**　仅接受主人在一条私信里明确指定的一项操作。程序名、程序键或别名须完整且唯一，网址须与本人原文相符。讨论、否定、多目标和动作不符的表达不执行。用两个别名重复请求同一个操作也只下发一次。[授权测试](rust/tests/desktop_engine.rs)使用模拟客户端。
-- **点歌**　指定文字频道仍受服务器、分类、父频道和本频道设置约束。禁用后不接受新点歌或队列查询，不展示自动补全，不发布语音通知。已有播放可由同一语音频道内的听众在原文字频道使用 `/ds-music 停止` 结束并退出。[区域测试](rust/src/voice/tests/music_scope.rs)使用模拟语音端，不播放音频。
+- **点歌**　文字频道受服务器、分类、父频道和本频道设置约束。禁用后不接受点歌或队列查询，不列出队列，也不在那里说换歌。正在放的歌可由同一语音频道内的听众用 `/ds-music 停止` 结束。[回放](rust/tests/discord_runtime/music.rs)使用模拟语音端，不播放音频。
 
 #### R7–R9 私信提醒、跨服隔离和断线续发
 
@@ -229,11 +226,21 @@ docker run --rm --env-file "$TEST_ENV" -e DSBOT_MUSIC_DIR=/music \
 
 #### R16–R18 按名提及、私信近况和空闲复查
 
-- **按名提及**　[发送前解析](rust/src/discord/mentions.rs)支持半角和全角的 `@名字`、`#频道名`。群聊候选人只来自最近 512 条网关消息里、24 小时内在当前频道发言的真人。频道和帖子必须属于本服、公开、在允许范围内且 Bot 能查看。重名、纯数字、代码、网址或明确指向别服时保留原文。仅被点名时允许按名通知，每轮最多 3 人，同一服内每人 5 分钟最多一次，全服 10 分钟最多 10 次。原始 Discord ID 不授予提醒权限。引用和定时提醒仍走各自的规则。见[发送回放](rust/tests/discord_runtime/named_mentions.rs)。
+- **按名提及**　[发送前解析](rust/src/discord/mentions.rs)支持半角和全角的 `@名字`、`#频道名`。先找 24 小时内在当前频道发过言的真人，找不到再找以前在这里说过话或有人设卡的人，重启以后也认得。频道和帖子必须属于本服、公开、在允许范围内且 Bot 能查看。重名、纯数字、代码、网址或明确指向别服时保留原文。仅被点名时允许按名通知，每轮最多 3 人，同一服内每人 5 分钟最多一次，全服 10 分钟最多 10 次。原始 Discord ID 不授予提醒权限。替别人设提醒时用同一份名单找人。见[发送回放](rust/tests/discord_runtime/named_mentions.rs)。
 - **私信近况**　按[持久化的私信归属](rust/src/engine/sharing.rs)核对用户、私信频道和服务器。只有本人在绑定服或同组服点名时，才可在本轮看到本人近期说过的非敏感内容。两边都要启用私信及私信记忆，连通频道不带，普通跨服务器开关不能扩大范围。只检查完整原文后再生成短摘录，不附上 Bot 私信回复，不把摘录写入群聊历史。将 `[engine] share_recent_hours` 设为 0 可停用近况。见[隐私回放](rust/tests/discord_runtime/dm_recent.rs)。
 - **空闲复查**　先查新增用户轮次是否够用和最后一条记录时间，达到门槛才取出正文。每次定时检查对同一个连通会话只探测一次。新消息满足轮数和空闲时间要求后，下一次检查就能开始整理。压缩和主动发起的整理仍独立判断。
 
 [性能回放](rust/tests/engine_compact/idle.rs)使用内存 SQLite 和 100 个安静频道。每个频道有 20 轮历史，前 18 轮已整理，剩下 2 轮没达到默认门槛。一次检查执行的 SQL 从 600 条降至 500 条，返回行数从 4,300 行降至 200 行，其中完整历史从 4,000 行降至 0 行。运行 `cargo test --locked --manifest-path rust/Cargo.toml --test engine_compact quiet_channels_skip_history -- --nocapture` 可复测当前版本和 9 次扫描的耗时中位数。耗时只覆盖本机维护逻辑，未测 NAS 磁盘或真实网关延迟。
+
+#### R19–R22 与 Python 版逐项核对后的修正
+
+- **只有相关的变化才作废一轮**　以前任何改动都会让所有服务器正在进行的回复作废，叫它的人收不到回复。现在只看这一轮实际用到的内容，包括读过的别的频道的消息、附上的私信记忆和本频道生效的设置。等模型时有人改消息或删别的消息，照常回答，写进记录后再补改。真的失效时，点名留在队列里重新回答，最多重来 2 次，还不行就在消息上加 ⚠️。已经点了歌、操作了电脑或改了人设的那一轮不重来，免得办两次。见[连续性测试](rust/tests/engine_continuity.rs)。
+- **聊天里改人设**　主人叫它改人设时才改，规则与 Python 版相同。只认本人在这一轮叫它的那条消息，支持改本频道或全服、撤销和恢复默认。见[人设测试](rust/tests/engine_persona.rs)。
+- **办不了就说原因**　搜索、找图、读文件、打开链接或点歌关着、次数用完时，把原因告诉模型再回话。多个搜索、链接和图片同时进行。
+- **网络故障**　发送被限流时等到时间再发。没有收到回执时用同一个编号重发，Discord 会认出是同一条。重新登录网关或服务器暂时故障时，保留还没回答的点名和正在发的回复。查不到私信成员身份时，十分钟内确认过的照样算数。
+- **一处出错不退出**　某个频道的数据库或内部错误只跳过那一次，并在叫它的消息上加 ⚠️。连续出错 20 次才退出重启。
+
+见[中断回放](rust/tests/discord_runtime/interruptions.rs)和[重连回放](rust/tests/discord_runtime/reconnect.rs)。
 
 ### 兼容性与后续工作
 
@@ -262,7 +269,7 @@ docker run --rm --env-file "$TEST_ENV" -e DSBOT_MUSIC_DIR=/music \
 | --- | --- | --- |
 | Bot 主程序 | [Rust 镜像](rust/Dockerfile) 以 Rust 为入口，保留 Python 解析和语音依赖。原 [Python 镜像](Dockerfile) 继续使用原有挂载 | 加载 [Rust 覆盖配置](docker-compose.rust.yml) 切换，同一数据目录只运行一个实例 |
 | 文件与图片 | [受限子进程](dsbot/files.py) 使用 Python、charset-normalizer、Pillow 和 pypdf 的加密扩展。Linux 上保留降权、内存、CPU 和时间限制 | P7 验证受限用户可以读取解析代码，超时可终止，主进程不直接解析上传文件 |
-| 点歌与语音 | Rust 管理本地曲库和队列，语音子进程复用 FFmpeg、discord.py 语音扩展、PyNaCl 和 davey | NAS 实测连接与退出，实际音频验收待提供授权文件 |
+| 点歌与语音 | 辅助进程沿用 [dsbot/music.py](dsbot/music.py)、yt-dlp、FFmpeg、discord.py 语音扩展、PyNaCl 和 davey | NAS 实测连接与退出，以及 B 站找歌、下载和解码。待在真实语音频道试听 |
 | 桌面操作 | 主人电脑上的 [小程序](desktop_agent/agent.py) 使用 Python 3.11 以上、aiohttp 和独立的 `agent.toml`，主动连回 Bot | P9 保留现有授权协议和可选端口 |
 
 切换 Bot 主程序后，镜像中仍有依赖 Python 的辅助组件时，逐项替换并验收后再移除相应依赖。

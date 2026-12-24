@@ -310,7 +310,11 @@ fn chatsync_rechecks_public_status_and_disconnects_missing_channels() -> rusqlit
     let notices = owner.take_notices();
     assert_eq!(notices.len(), 2);
     for (cid, text) in &notices {
-        assert_eq!(text.contains("和「天空」#聊天连通了"), *cid == 100, "{text}");
+        assert_eq!(
+            text.contains("和「天空」#聊天连通了"),
+            *cid == 100,
+            "{text}"
+        );
     }
     owner.handle(&press, &mut engine, &ctx, &guilds)?;
     assert!(owner.take_notices().is_empty());

@@ -70,6 +70,17 @@ fn the_helper_learns_who_is_where_but_nothing_else_about_them() {
     let first = sent(&mut r.worker);
     assert_eq!(first[0]["op"], "people");
     assert_eq!(first[0]["people"].as_array().unwrap().len(), 2);
+    assert_eq!(first[2]["op"], "places");
+    assert_eq!(first[2]["names"].as_array().unwrap().len(), 3);
+    // 只有权限变了、名字没变：不用再告诉它。
+    let place = Place {
+        id: 10,
+        name: "客厅".into(),
+        problem: Some("没权限".into()),
+        ..Default::default()
+    };
+    r.voice.set_places(1, vec![place]);
+    assert!(sent(&mut r.worker).is_empty());
     r.voice
         .observe("VOICE_STATE_UPDATE", &moved(8, Some(11)), 1.);
     r.voice
@@ -83,6 +94,10 @@ fn the_helper_learns_who_is_where_but_nothing_else_about_them() {
     assert_eq!(msgs[1]["op"], "state");
     assert_eq!(msgs[1]["data"]["session_id"], "会话");
     assert!(!json!(msgs).to_string().contains("不该传出去"));
+    // 服务器暂时故障不算退出，歌接着放。真的退出才离开。
+    r.voice
+        .observe("GUILD_DELETE", &json!({"id":"1","unavailable":true}), 2.);
+    assert!(r.voice.active() && sent(&mut r.worker).is_empty());
     r.voice.observe("VOICE_STATE_UPDATE", &moved(42, None), 2.);
     assert!(!r.voice.active());
     // 别的服务器的语音事件不理。
@@ -118,7 +133,10 @@ async fn a_round_is_sent_as_one_request_with_merged_removals_and_channel_facts()
     ];
     let work = r.voice.request(1, 100, &asks, true);
     let msg = sent(&mut r.worker).pop().unwrap();
-    assert_eq!((&msg["op"], &msg["round"]), (&json!("request"), &json!(true)));
+    assert_eq!(
+        (&msg["op"], &msg["round"]),
+        (&json!("request"), &json!(true))
+    );
     let items = msg["items"].as_array().unwrap();
     assert_eq!(items.len(), 5);
     assert_eq!(items[0]["said"], "放这个 https://b23.tv/abc");
@@ -165,6 +183,23 @@ async fn a_dead_helper_answers_everyone_leaves_voice_and_is_started_again_later(
     assert!(!r.voice.failed());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_stuck_helper_is_replaced_only_after_it_has_exited() {
+    let mut r = rig();
+    // 一条都不读：塞满以后就不再给它发。
+    for _ in 0..80 {
+        r.voice
+            .observe("VOICE_STATE_UPDATE", &moved(8, Some(11)), 1.);
+    }
+    assert!(r.voice.failed());
+    assert!(r.voice.restart(500.).is_none(), "旧的还没退出");
+    r.voice.observe("VOICE_WORKER_EXIT", &Value::Null, 500.);
+    assert!(r.voice.restart(506.).is_some());
+    r.voice.observe("GUILD_DELETE", &json!({"id":"1"}), 507.);
+    assert!(!r.voice.enabled(1));
+    assert!(r.gateway.try_recv().is_err());
+}
+
 #[test]
 fn requests_from_the_helper_are_limited_to_known_guilds() {
     let mut r = rig();
@@ -191,5 +226,8 @@ fn requests_from_the_helper_are_limited_to_known_guilds() {
     assert_eq!(tail[1]["refused"], "次数用完了");
     let say = json!({"op":"say","channel_id":100,"text":"🎵 现在放：《晴天》"});
     r.voice.observe("VOICE_WORKER", &say, 1.);
-    assert_eq!(r.voice.take_notices(), [(100, "🎵 现在放：《晴天》".into())]);
+    assert_eq!(
+        r.voice.take_notices(),
+        [(100, "🎵 现在放：《晴天》".into())]
+    );
 }

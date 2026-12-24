@@ -135,12 +135,16 @@ fn withdrawing_private_text_during_summary_rejects_only_affected_output() -> Tes
         if attached {
             let note = dsbot::render::render_dm_memory("甲", &["只在开着的时候能带".into()]);
             let old = conv.turns[0].content.as_str().unwrap();
-            db.update_turn(conv.turns[0].id, &json!(format!("{}\n{old}", note.join("\n"))))?;
+            db.update_turn(
+                conv.turns[0].id,
+                &json!(format!("{}\n{old}", note.join("\n"))),
+            )?;
             db.note_dm_memory(conv.turns[0].id, 100, 11, "甲")?;
         }
         let mut e = open(&db, &cards, &mem, &cfg)?;
         let task = e.maintain(100, &info(), Mode::Force, T + 401.)?.unwrap();
-        e.settings.set(Scope::Guild(1), "dm_memory", &json!(false))?;
+        e.settings
+            .set(Scope::Guild(1), "dm_memory", &json!(false))?;
         let _next = e.finish_maintenance(task, Ok(completed("摘要")), T + 402.)?;
         let done = db.load_conversation(100, 1)?.summary.is_some();
         assert_eq!(done, !attached, "只有压掉的那段里带着被撤回的内容时才作废");

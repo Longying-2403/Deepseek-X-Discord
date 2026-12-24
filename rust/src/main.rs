@@ -315,7 +315,9 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     let listener = gateway::listen_with_voice(&s.discord_token, tx, voice_rx);
     tokio::pin!(listener);
     if check_voice {
-        let v = voice.as_ref().map_err(|why| format!("语音验证未启动：{why}"))?;
+        let v = voice
+            .as_ref()
+            .map_err(|why| format!("语音验证未启动：{why}"))?;
         let channel = required("DSBOT_TEST_VOICE_ID")?;
         launch::voice_channel(&api, r.guilds[0], channel).await?;
         return tokio::select! {

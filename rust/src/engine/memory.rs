@@ -284,7 +284,8 @@ impl MemoryRound {
         } else {
             let seen = self.entries.iter().find(|e| e.no == no);
             let now = db.get(self.snapshot.scope, no)?;
-            seen.zip(now.as_ref()).is_some_and(|(a, b)| a.text == b.text)
+            seen.zip(now.as_ref())
+                .is_some_and(|(a, b)| a.text == b.text)
         })
     }
 

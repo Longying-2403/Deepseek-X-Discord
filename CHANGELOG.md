@@ -5,7 +5,17 @@
 ## 未发布 · Unreleased
 
 - 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的 1～5 条回复和 3.0.7 的长回复修复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
+- **Rust 版：B 站点歌**。和 Python 版用同一份点歌代码，`/ds-music` 和聊天里点歌都能用。去掉了只能放本地文件、只能在一个频道用的旧做法，`DSBOT_MUSIC_DIR` 等四个环境变量不再使用。
+- **Rust 版：不再漏回**。以前有人改错字、删旧消息、别的频道记了记忆，或任何服务器改了设置，正在进行的回复都会作废，之后也不补。现在只有和这一轮有关的变化才作废，作废了会重新回答。
+- **Rust 版：断线、限流、服务器故障和归档帖子**都不再丢消息。某个频道一次出错也不再让整个 Bot 重启。
+- **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
+- **Rust 版部署**：`docker-compose.rust.yml` 多了 KILL 权限，用来停掉超时的解析进程。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。
 - This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5, flexible replies from 3.0.6 and the fix for cut-off long replies from 3.0.7. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
+- **Rust: music from Bilibili**, using the same code as the Python edition, through `/ds-music` or in chat. The local-library player and its four `DSBOT_MUSIC_*` variables are gone.
+- **Rust: replies are no longer dropped.** An edit, a deletion, a memory saved in another channel or a setting changed in any server used to cancel every reply in progress for good. Now only a change that affects the round cancels it, and the round is then answered again.
+- **Rust: reconnects, rate limits, server outages and archived threads** no longer lose messages, and a single error in one channel no longer restarts the whole bot.
+- **Rust: missing features added**: changing the persona in chat, the full `/dsadmin 状态` panel, logs, automatic compaction when the context is too long, and finding people by name who spoke earlier. When a search or a file read isn't possible, the bot says why.
+- **Rust deployment**: `docker-compose.rust.yml` now grants KILL so that a stuck parser can be stopped, and the image installs its Python packages from `requirements.txt`. Replace both files.
 
 ## [3.1.0] - 2026-12-11
 

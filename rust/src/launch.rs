@@ -3,11 +3,7 @@ use super::Result;
 use dsbot::{
     config::{AppConfig, Secrets},
     desktop::Hub,
-    discord::{
-        gateway::Event,
-        id, now,
-        rest::Api,
-    },
+    discord::{gateway::Event, id, now, rest::Api},
     voice::Voice,
 };
 use std::time::Duration;
@@ -82,9 +78,7 @@ pub async fn voice_channel(api: &impl Api, guild: u64, channel: u64) -> Result<(
     let room = api
         .call("GET", &format!("/channels/{channel}"), None)
         .await?;
-    if id(&room["id"]) != Some(channel)
-        || id(&room["guild_id"]) != Some(guild)
-        || room["type"] != 2
+    if id(&room["id"]) != Some(channel) || id(&room["guild_id"]) != Some(guild) || room["type"] != 2
     {
         return Err("需要指定同一服务器内的普通语音频道".into());
     }

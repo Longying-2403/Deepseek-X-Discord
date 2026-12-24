@@ -107,8 +107,8 @@ impl Engine<'_> {
         };
         let access = self.review_access_at(room);
         s.review_here = access.0 || access.1;
-        s.sync_paused = self.store.sync_of(sql_id(channel)?)?.is_some()
-            && !self.public_at(channel, guild);
+        s.sync_paused =
+            self.store.sync_of(sql_id(channel)?)?.is_some() && !self.public_at(channel, guild);
         Ok(s)
     }
 

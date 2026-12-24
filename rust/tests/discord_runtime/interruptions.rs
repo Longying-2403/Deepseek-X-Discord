@@ -34,7 +34,8 @@ async fn a_new_session_keeps_the_reply_in_flight_and_the_question_behind_it() ->
         .await?;
     // 会话失效：重新登录，服务器的快照稍后才到。
     bot.event(event("DISCONNECTED", Value::Null), now()).await?;
-    let ready = json!({"user":{"id":"999","username":"小D","bot":true},"guilds":[{"id":"1"},{"id":"2"}]});
+    let ready =
+        json!({"user":{"id":"999","username":"小D","bot":true},"guilds":[{"id":"1"},{"id":"2"}]});
     bot.event(event("READY", ready), now()).await?;
     app.mock.paused.release.notify_one();
     bot.drain().await?;
@@ -84,8 +85,11 @@ async fn a_long_outage_drops_the_old_reply_but_answers_new_questions() -> Test {
     let app = App::new()?;
     let svc = app.services();
     let mut bot = app.online(&svc, policy()).await?;
-    bot.event(event("MESSAGE_CREATE", message(720, "<@999> 旧问题")), now())
-        .await?;
+    bot.event(
+        event("MESSAGE_CREATE", message(720, "<@999> 旧问题")),
+        now(),
+    )
+    .await?;
     app.mock.paused.interrupt("model", bot.drain()).await?;
     let gone = json!({"id":"1","unavailable":true});
     bot.event(event("GUILD_DELETE", gone), now()).await?;
@@ -96,8 +100,11 @@ async fn a_long_outage_drops_the_old_reply_but_answers_new_questions() -> Test {
         .await?;
     bot.drain().await?;
     assert!(app.mock.sent(POSTS).is_empty());
-    bot.event(event("MESSAGE_CREATE", message(721, "<@999> 新问题")), now())
-        .await?;
+    bot.event(
+        event("MESSAGE_CREATE", message(721, "<@999> 新问题")),
+        now(),
+    )
+    .await?;
     bot.drain().await?;
     let sent = app.mock.sent(POSTS);
     assert_eq!(sent.len(), 1);
@@ -135,7 +142,8 @@ async fn an_archived_thread_can_be_answered_commanded_and_cleaned() -> Test {
     let mut status = command(731);
     status["channel_id"] = "150".into();
     status["channel"] = thread();
-    bot.event(event("INTERACTION_CREATE", status), now()).await?;
+    bot.event(event("INTERACTION_CREATE", status), now())
+        .await?;
     let replies = app.mock.sent("/interactions/731/test-callback/callback");
     assert_eq!(replies.len(), 1);
     let asked = app.mock.calls.borrow();
@@ -178,8 +186,11 @@ async fn a_new_nickname_is_used_from_the_next_round() -> Test {
     let renamed = json!({"guild_id":"1","user":{"id":"999"},"nick":"团子","roles":[]});
     bot.event(event("GUILD_MEMBER_UPDATE", renamed), now())
         .await?;
-    bot.event(event("MESSAGE_CREATE", message(740, "<@999> 你叫什么")), now())
-        .await?;
+    bot.event(
+        event("MESSAGE_CREATE", message(740, "<@999> 你叫什么")),
+        now(),
+    )
+    .await?;
     bot.drain().await?;
     assert!(app.mock.prompts.borrow()[0].to_string().contains("团子"));
     Ok(())

@@ -426,9 +426,7 @@ pub(in crate::engine) fn unsay(store: &Store, key: i64, text: &str) -> Result<()
 
 fn clean_refused(store: &Store, key: i64, refused: &[(i32, &str)]) -> Result<()> {
     rewrite_last(store, key, |all| {
-        all.retain(
-            |a| !matches!(a,Action::Card{to,text} if refused.contains(&(*to,text.as_str()))),
-        )
+        all.retain(|a| !matches!(a,Action::Card{to,text} if refused.contains(&(*to,text.as_str()))))
     })
 }
 

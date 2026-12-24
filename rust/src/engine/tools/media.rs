@@ -180,7 +180,8 @@ impl Plan {
             for file in &e.files {
                 let key = Key::File(file.filename.clone(), file.size);
                 if !e.seen.contains_key(&key) {
-                    self.files.push(item(key, Source::File(file.clone(), false)));
+                    self.files
+                        .push(item(key, Source::File(file.clone(), false)));
                 }
             }
         }
@@ -259,8 +260,9 @@ impl Plan {
                 .messages
                 .get(&i64::from(*to))
                 .and_then(|&mid| t.recent.0.iter().find(|e| e.mid == mid as u64));
-            let (mut files, links) =
-                entry.map_or((false, false), |e| (!e.files.is_empty(), !e.links.is_empty()));
+            let (mut files, links) = entry.map_or((false, false), |e| {
+                (!e.files.is_empty(), !e.links.is_empty())
+            });
             if !mention && files {
                 plan.notes
                     .push(format!("（#{to} 的文件要有人叫你才能看，这次没看）"));
@@ -300,7 +302,8 @@ impl Plan {
                             "（#{to} 的文件「{name}」前面已经给你看过了，往上翻就有）"
                         ));
                     } else {
-                        plan.files.push(item(key, Source::File(file.clone(), false)));
+                        plan.files
+                            .push(item(key, Source::File(file.clone(), false)));
                     }
                 }
             }
@@ -503,7 +506,11 @@ impl<H: Http> Reader<'_, '_, H> {
                 .await;
             let ok = got.result.error.is_empty();
             ticket.finish(ok, got.paid, Usage::default(), (self.clock)())?;
-            let name = if got.title.is_empty() { name } else { got.title };
+            let name = if got.title.is_empty() {
+                name
+            } else {
+                got.title
+            };
             Result::<_>::Ok((item, name, got.result, Some(cap)))
         }))
         .await;

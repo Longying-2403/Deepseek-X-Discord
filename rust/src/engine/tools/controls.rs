@@ -205,11 +205,7 @@ async fn desktop(
     p::DESKTOP_RESULT.replace("{text}", &neutralize(&one_line(&result, 300)))
 }
 
-pub(super) async fn execute(
-    r: &Round,
-    actions: &[Action],
-    sections: &mut Vec<String>,
-) -> bool {
+pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<String>) -> bool {
     let mut acted = false;
     if r.mode != Mode::Mention {
         return acted;

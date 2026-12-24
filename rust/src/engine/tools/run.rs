@@ -74,7 +74,12 @@ impl<H: Http> Reader<'_, '_, H> {
     /// 返回给模型看的结果，以及有没有搜到东西。
     async fn search(&self, query: &str, t: &RoundTools, auto: bool) -> Result<(String, bool)> {
         let shown = neutralize(&one_line(query, 60));
-        let refuse = |why: String| Ok((format!("（想搜「{shown}」，但{why}。{ANSWER_ANYWAY}"), false));
+        let refuse = |why: String| {
+            Ok((
+                format!("（想搜「{shown}」，但{why}。{ANSWER_ANYWAY}"),
+                false,
+            ))
+        };
         if !(t.search || auto) {
             return refuse("这里不能上网搜".into());
         }
@@ -123,7 +128,12 @@ impl<H: Http> Reader<'_, '_, H> {
     ) -> Result<std::result::Result<Vec<Picture>, String>> {
         let limit = t.image_limit.to_string();
         let shown = neutralize(&one_line(query, 60));
-        let note = |text| Ok(Err(format_prompt(text, &[("query", &shown), ("limit", &limit)])));
+        let note = |text| {
+            Ok(Err(format_prompt(
+                text,
+                &[("query", &shown), ("limit", &limit)],
+            )))
+        };
         if t.blocked {
             return note(IMAGE_BLOCKED);
         }

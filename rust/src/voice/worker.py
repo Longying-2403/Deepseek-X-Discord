@@ -210,10 +210,10 @@ class Voice:
         return sum(1 for cid, bot in self.worker.people.get(gid, {}).values() if cid == here and not bot)
 
     def channel_name(self, cid):
-        return self.worker.places.get(cid, ("", None))[0] or "语音频道"
+        return self.worker.names.get(cid) or "语音频道"
 
     async def connect(self, gid, cid):
-        problem = self.worker.places.get(cid, ("", None))[1]
+        problem = self.worker.problems.get(cid)
         if problem:
             raise MusicError(problem)
         room = self._room(gid)
@@ -264,7 +264,8 @@ class Worker:
         self.send = send
         self.rooms = {}
         self.people = {}  # 服务器 -> 用户 -> (语音频道, 是不是 bot)
-        self.places = {}  # 语音频道 -> (名字, 进不去的原因)
+        self.names = {}  # 语音频道 -> 名字
+        self.problems = {}  # 语音频道 -> 进不去的原因，每次点歌时更新
         self.player = None
         self.exiting = False
         self.asks = {}  # 请 Rust 搜歌，等它回
@@ -326,7 +327,7 @@ class Worker:
             try:
                 uid = snowflake(item["user_id"])
                 if place := item.get("voice"):
-                    self.places[place["id"]] = (place["name"], place["problem"])
+                    self.names[place["id"]], self.problems[place["id"]] = place["name"], place["problem"]
                 ASKING.set({"guild_id": gid, "channel_id": cid, "user_id": uid})
                 texts.append(await self.perform(gid, cid, uid, item, state))
             except Exception:
@@ -373,6 +374,8 @@ class Worker:
         room = self.rooms.get(gid)
         if op == "people":
             self.people[gid] = {uid: (cid, bool(bot)) for uid, cid, bot in msg.get("people") or []}
+        elif op == "places":
+            self.names.update({cid: name for cid, name in msg.get("names") or []})
         elif op == "person":
             cid, uid = snowflake(msg.get("channel_id")), snowflake(msg.get("user_id"))
             if cid:

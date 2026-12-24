@@ -1,13 +1,13 @@
 //! 交互令牌只用于这一次回调或编辑原回复，不进聊天记录、确认状态或日志。
 use super::*;
 use crate::actions::{MusicOp, Removal};
-use crate::voice::Ask;
 use crate::discord::{
     admin::AdminInput,
     announce::{self, Plan},
     commands::{Interaction, reply},
     state::GuildQuery,
 };
+use crate::voice::Ask;
 use serde_json::json;
 
 #[derive(Default)]
@@ -201,13 +201,19 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if !self.channel_enabled(i.channel)? && !stop {
             return refuse("这个频道不在它回应的区域里，换个频道点歌。".into());
         }
-        let typed = i.options["歌"].as_str().unwrap_or_default().trim().to_owned();
+        let typed = i.options["歌"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         let (api, iid, token) = (self.api.clone(), i.id, token.to_owned());
         let callback = format!("/interactions/{iid}/{token}/callback");
         if list {
             self.background(async move {
                 let all = voice.choices(guild, &typed).await;
-                let all = all.into_iter().map(|(name, value)| json!({"name":name,"value":value}));
+                let all = all
+                    .into_iter()
+                    .map(|(name, value)| json!({"name":name,"value":value}));
                 let body = commands::choices(all.collect());
                 let _ = api.call("POST", &callback, Some(body)).await;
                 Ok(Done::Sent(None))

@@ -81,6 +81,8 @@ struct Inner {
     notices: Vec<(u64, String)>,
     serial: u64,
     failures: usize,
+    /// 上一个辅助进程确实退出了，才能启动新的。
+    gone: bool,
     restart_at: f64,
     /// 正在重启辅助进程。
     starting: bool,
@@ -132,6 +134,7 @@ impl Voice {
             // 重启辅助进程以后，旧请求的编号不会和新的撞上。
             serial: u64::from(rand::random::<u32>()) << 20,
             failures: 0,
+            gone: false,
             restart_at: 0.,
             starting: false,
             leaving: false,
@@ -151,15 +154,26 @@ impl Voice {
     /// 管理员不许它在这个文字频道说话以后，一起听歌的人仍然能让它停下。
     pub fn listens_with(&self, guild: u64, user: u64) -> bool {
         let inner = self.0.borrow();
-        inner.guilds.get(&guild).is_some_and(|g| {
-            g.here.is_some() && g.people.get(&user).map(|p| p.0) == g.here
-        })
+        inner
+            .guilds
+            .get(&guild)
+            .is_some_and(|g| g.here.is_some() && g.people.get(&user).map(|p| p.0) == g.here)
     }
 
     /// 语音频道的名字和权限变了。
     pub fn set_places(&self, guild: u64, places: Vec<Place>) {
-        if let Some(g) = self.0.borrow_mut().guilds.get_mut(&guild) {
-            g.places = places.into_iter().map(|p| (p.id, p)).collect();
+        let mut inner = self.0.borrow_mut();
+        let Some(g) = inner.guilds.get_mut(&guild) else {
+            return;
+        };
+        let before = std::mem::take(&mut g.places);
+        g.places = places.into_iter().map(|p| (p.id, p)).collect();
+        let renamed = |p: &Place| before.get(&p.id).is_none_or(|old| old.name != p.name);
+        let names: Vec<_> = (g.places.values().filter(|p| renamed(p)))
+            .map(|p| json!([p.id, p.name]))
+            .collect();
+        if !names.is_empty() {
+            inner.send(json!({"op":"places","guild_id":guild,"names":names}));
         }
     }
 
@@ -181,10 +195,8 @@ impl Voice {
             match tokio::time::timeout(REQUEST_WAIT, answer).await {
                 Ok(Ok(done)) => {
                     let texts = done["texts"].as_array().into_iter().flatten();
-                    let texts: Vec<_> = texts
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    let texts: Vec<_> =
+                        texts.filter_map(Value::as_str).map(str::to_owned).collect();
                     if texts.is_empty() {
                         return failed("点歌的时候出错了");
                     }
@@ -203,7 +215,8 @@ impl Voice {
         typed: &str,
     ) -> impl Future<Output = Vec<(String, String)>> + use<> {
         let mut inner = self.0.borrow_mut();
-        let answer = inner.ask(json!({"op":"choices","guild_id":guild,"typed":one_line(typed, 100)}));
+        let answer =
+            inner.ask(json!({"op":"choices","guild_id":guild,"typed":one_line(typed, 100)}));
         async move {
             let Some(answer) = answer else {
                 return Vec::new();
@@ -262,7 +275,8 @@ impl Voice {
                 g.here = g.people.remove(&me).map(|p| p.0);
                 inner.introduce(gid);
             }
-            "GUILD_DELETE" => {
+            // 服务器暂时故障（unavailable）不是退出，歌接着放。
+            "GUILD_DELETE" if v["unavailable"] != true => {
                 if let Some(gid) = id(&v["id"]) {
                     inner.guilds.remove(&gid);
                     inner.send(json!({"op":"leave","guild_id":gid}));
@@ -310,7 +324,7 @@ impl Voice {
         at: f64,
     ) -> Option<impl Future<Output = Result<mpsc::Sender<Value>, String>> + use<>> {
         let mut inner = self.0.borrow_mut();
-        if inner.worker.is_some() || inner.starting || inner.leaving || at < inner.restart_at {
+        if !inner.gone || inner.starting || inner.leaving || at < inner.restart_at {
             return None;
         }
         inner.starting = true;
@@ -326,6 +340,7 @@ impl Voice {
             Ok(worker) => {
                 crate::info!("点歌的辅助进程重新启动了");
                 inner.worker = Some(worker);
+                inner.gone = false;
                 let guilds: Vec<_> = inner.guilds.keys().copied().collect();
                 for gid in guilds {
                     inner.introduce(gid);
@@ -384,7 +399,11 @@ fn action(ask: &Ask) -> Value {
     }
     // 只有话里真的有 B站视频时才带上原文。
     let said = ask.said.to_lowercase();
-    if op == "play" && ["bili", "b23.tv", "bv", "av"].iter().any(|w| said.contains(w)) {
+    if op == "play"
+        && ["bili", "b23.tv", "bv", "av"]
+            .iter()
+            .any(|w| said.contains(w))
+    {
         item["said"] = json!(ask.said.chars().take(2000).collect::<String>());
     }
     item
@@ -403,7 +422,7 @@ impl Inner {
         if let Some(worker) = &self.worker
             && worker.try_send(msg).is_err()
         {
-            // 收不进去：进程多半已经没了，退出事件随后就到。
+            // 收不进去：进程没了或者卡住了。关掉它的输入，等退出事件来了再重启。
             self.worker = None;
         }
     }
@@ -470,7 +489,9 @@ impl Inner {
         let people: Vec<_> = (g.people.iter())
             .map(|(uid, (cid, bot))| json!([uid, cid, bot]))
             .collect();
+        let names: Vec<_> = g.places.values().map(|p| json!([p.id, p.name])).collect();
         self.send(json!({"op":"people","guild_id":guild,"people":people}));
+        self.send(json!({"op":"places","guild_id":guild,"names":names}));
     }
 
     fn heard(&mut self, v: &Value) {
@@ -537,6 +558,7 @@ impl Inner {
 
     fn lost(&mut self, at: f64) {
         self.worker = None;
+        self.gone = true;
         self.connected = false;
         self.pending.clear();
         self.searches.clear();

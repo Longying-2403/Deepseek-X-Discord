@@ -30,7 +30,11 @@ fn channel(e: &Engine<'_>, ctx: &Context<'_>, id: i64) -> Result<String> {
         _ => return Ok(format!("<#{id}>")),
     };
     let guild = saved.map_or_else(
-        || e.places.get(&(id as u64)).map_or(0, |(p, _)| p.guild_id as i64),
+        || {
+            e.places
+                .get(&(id as u64))
+                .map_or(0, |(p, _)| p.guild_id as i64)
+        },
         |(guild, _)| guild,
     );
     Ok(format!("{}#{}", server(e, guild), safe(&name)))
@@ -78,8 +82,7 @@ fn pace(e: &Engine<'_>, room: Room, s: &Status) -> String {
         return text + "（主动发言没开，现在用不上）";
     }
     if s.following {
-        return text
-            + " · 现在：正跟着这里的聊天（5 分钟没人说话、或者连着 3 次没话说就回到平时）";
+        return text + " · 现在：正跟着这里的聊天（5 分钟没人说话、或者连着 3 次没话说就回到平时）";
     }
     match s.next_check_in {
         None => text + " · 现在：有人说话就看一眼",
@@ -125,9 +128,7 @@ pub(super) fn bubble(e: &Engine<'_>, ctx: &Context<'_>, channel: u64, s: &Status
     }
     match now.due_in {
         None => text,
-        Some(wait) if wait <= 0. => {
-            text + " · 该冒了（夜里、今天冒够了、超了预算时会往后等）"
-        }
+        Some(wait) if wait <= 0. => text + " · 该冒了（夜里、今天冒够了、超了预算时会往后等）",
         Some(wait) => {
             text + &format!(
                 " · 一直没人说话的话，约 {} 分钟后",
@@ -203,10 +204,13 @@ fn foreign(e: &Engine<'_>, ctx: &Context<'_>, channel: u64, guild: u64) -> Resul
 
 pub(super) fn announcements(ctx: &Context<'_>, guild: i64) -> Result<String> {
     Ok(match ctx.db.announce_channel(guild)? {
-        None => "更新公告：不收（没设公告频道。想收 bot 主人发的更新公告，用 `/dsadmin 公告频道 设为`）".into(),
-        Some(id) => format!(
-            "更新公告：发到 <#{id}>（`/dsadmin 公告频道 设为` 换一个，`取消` 就不再收）"
-        ),
+        None => {
+            "更新公告：不收（没设公告频道。想收 bot 主人发的更新公告，用 `/dsadmin 公告频道 设为`）"
+                .into()
+        }
+        Some(id) => {
+            format!("更新公告：发到 <#{id}>（`/dsadmin 公告频道 设为` 换一个，`取消` 就不再收）")
+        }
     })
 }
 
@@ -221,16 +225,13 @@ pub(super) fn notes(
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     if key == "proactive" && value == Some(&Value::Bool(true)) && !on(e, room, "enabled") {
-        out.push(
-            "⚠️ 但这个频道不在允许的区域，它不会说话。先用 `/dsadmin 区域 允许`。".to_owned(),
-        );
+        out.push("⚠️ 但这个频道不在允许的区域，它不会说话。先用 `/dsadmin 区域 允许`。".to_owned());
     }
     if key == "share_memory" {
         out.push(share(e, ctx, room)?);
         if value == Some(&Value::Bool(true)) && !matches!(scope, Scope::Channel(_)) {
             out.push(
-                "（私密频道就算在这个范围里也不会把内容分享出去，除非在那个频道里单独开。）"
-                    .into(),
+                "（私密频道就算在这个范围里也不会把内容分享出去，除非在那个频道里单独开。）".into(),
             );
         }
     }
@@ -297,7 +298,12 @@ pub(super) fn panel(
     let day = Budget::new(ctx.db, ctx.cfg)?.day(ctx.now)?;
     let here = ctx.db.day_stats(&day, None, Some(cid as i64))?;
     let total = ctx.db.day_stats(&day, Some(guild), None)?;
-    let spent = ctx.db.spend_by_guild(&day)?.get(&guild).copied().unwrap_or(0.);
+    let spent = ctx
+        .db
+        .spend_by_guild(&day)?
+        .get(&guild)
+        .copied()
+        .unwrap_or(0.);
     let used = |kind| ctx.db.count_usage(&day, guild, kind);
     let enabled = |key| on(e, room, key);
     let n = |key| number(e, room, key);
@@ -311,7 +317,9 @@ pub(super) fn panel(
     let tz = &ctx.cfg.bot.timezone;
     let mut lines = vec![format!("**<#{cid}> 的状态**")];
     if let Ok(now) = now_text(ctx.now, tz) {
-        lines.push(format!("现在：{now}（时区 {tz}，在 config.toml 的 timezone 改；它看到的时间就是这个）"));
+        lines.push(format!(
+            "现在：{now}（时区 {tz}，在 config.toml 的 timezone 改；它看到的时间就是这个）"
+        ));
     }
     if !enabled("enabled") {
         lines.push(format!(
@@ -479,7 +487,10 @@ pub(super) fn panel(
         None => lines.push(format!("长期记忆：关（来自{}）", from("long_memory"))),
     }
     if (cards_on || memory_on) && !s.review_here {
-        lines.push("🔒 私密频道：这里聊的不会被自动整理进人设卡和长期记忆（有人明确叫它记住的除外）".into());
+        lines.push(
+            "🔒 私密频道：这里聊的不会被自动整理进人设卡和长期记忆（有人明确叫它记住的除外）"
+                .into(),
+        );
     }
     if enabled("images") && s.media_blocked_for > 0. {
         lines.push(format!("⚠️ 这里最近连着发不出图（多半是 bot 没有“附加文件”权限），约 {} 分钟内先不发图，之后自动再试", (s.media_blocked_for / 60.).round().max(1.)));

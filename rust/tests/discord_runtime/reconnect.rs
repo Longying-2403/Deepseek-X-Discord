@@ -254,8 +254,8 @@ async fn dm_waiting_for_rate_limit_rechecks_membership_after_resume() -> Test {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn expired_session_or_shutdown_cancels_the_unsent_confirmation_but_a_new_session_sends_it() -> Test
-{
+async fn expired_session_or_shutdown_cancels_the_unsent_confirmation_but_a_new_session_sends_it()
+-> Test {
     for end in ["expired", "ready", "shutdown"] {
         let app = app()?;
         let svc = app.services();

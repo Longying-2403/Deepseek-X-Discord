@@ -737,10 +737,7 @@ impl Engine<'_> {
             .filter_map(|(sid, _)| u64::try_from(*numbers.get(&(*sid)?)?).ok())
             .collect();
         lease.sources.push(self.sources.watch_messages(id, seen));
-        let lines = picked
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect::<Vec<_>>();
+        let lines = picked.into_iter().map(|(_, line)| line).collect::<Vec<_>>();
         Ok(render_recall(
             &self.source_name(id, room.guild),
             conv.summary.as_deref(),

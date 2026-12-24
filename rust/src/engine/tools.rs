@@ -560,13 +560,7 @@ impl<'a> Engine<'a> {
         };
         let room = round.lease.room;
         let gid = sql_id(room.guild)?;
-        if !on
-            || limit > 0
-                && self
-                    .store
-                    .count_usage(&self.budget.day(at)?, gid, usage)?
-                    >= limit
-        {
+        if !on || limit > 0 && self.store.count_usage(&self.budget.day(at)?, gid, usage)? >= limit {
             return Ok(false);
         }
         Ok(match kind {

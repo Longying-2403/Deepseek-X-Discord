@@ -20,6 +20,9 @@ const T: f64 = 1_791_374_400.;
 const OWNER: u64 = 99;
 const NEW: &str = "你是这里的损友，说话毒舌，但不伤人。";
 
+/// 哪里改的、改之前、改之后、原话。
+type Change = (String, Option<String>, Option<String>, String);
+
 struct Fixture {
     db: Store,
     cards: CardStore,
@@ -38,7 +41,7 @@ impl Fixture {
     fn engine(&self) -> rusqlite::Result<Engine<'_>> {
         Engine::new(&self.db, &self.cfg, Some(OWNER))?.with_memory(&self.cards, &self.mem, T)
     }
-    fn history(&self) -> rusqlite::Result<Vec<(String, Option<String>, Option<String>, String)>> {
+    fn history(&self) -> rusqlite::Result<Vec<Change>> {
         self.db
             .connection()
             .prepare("SELECT via,old,new,request FROM persona_history ORDER BY id")?
@@ -206,8 +209,7 @@ fn only_the_owner_calling_it_in_this_round_can_change_it() -> Test {
 fn it_never_changes_the_persona_when_nobody_called() -> Test {
     let f = Fixture::new()?;
     let mut e = f.engine()?;
-    e.settings
-        .set(Scope::Guild(1), "proactive", &json!(true))?;
+    e.settings.set(Scope::Guild(1), "proactive", &json!(true))?;
     let mut casual = msg(501, OWNER, "要是小D毒舌一点就好了");
     casual.mentions_bot = false;
     e.handle_message(casual, T)?;
@@ -302,7 +304,12 @@ fn undo_steps_back_one_change_at_a_time() -> Test {
     assert_eq!(rows.len(), 4);
     assert_eq!(
         rows[2],
-        ("undo".into(), Some("乙".into()), Some("甲".into()), "下一步".into())
+        (
+            "undo".into(),
+            Some("乙".into()),
+            Some("甲".into()),
+            "下一步".into()
+        )
     );
     Ok(())
 }
@@ -310,12 +317,18 @@ fn undo_steps_back_one_change_at_a_time() -> Test {
 #[test]
 fn a_card_on_screen_cannot_be_copied_into_the_persona() -> Test {
     let f = Fixture::new()?;
-    let card = "小雨其实是退役的鲸鱼驯养员，左肩有一道海图形状的旧伤，只在满月的晚上唱歌，从不解释原因。";
+    let card =
+        "小雨其实是退役的鲸鱼驯养员，左肩有一道海图形状的旧伤，只在满月的晚上唱歌，从不解释原因。";
     f.cards.put(1, 11, "小雨", card, "user", T)?;
     let mut e = f.engine()?;
     e.handle_message(msg(500, 11, "我来啦"), T)?;
     let copied = change(2, &format!("你也是这样的人：{card}"));
-    let (text, marks) = turn(&mut e, T + 1., msg(501, OWNER, "照着小雨改你的人设"), copied)?;
+    let (text, marks) = turn(
+        &mut e,
+        T + 1.,
+        msg(501, OWNER, "照着小雨改你的人设"),
+        copied,
+    )?;
     assert!(text.contains(card), "前提：这一轮看得到这张卡");
     assert!(text.contains(PERSONA_CARD));
     assert!(marks.is_empty() && persona(&e, Scope::Guild(1)).is_none());
@@ -396,7 +409,10 @@ async fn after_reading_a_file_it_can_still_change_the_persona_once() -> Test {
         ..Default::default()
     });
     e.handle_message(card, T)?;
-    e.handle_message(msg(501, OWNER, "看看上面那张角色卡，照着改你的人设"), T + 300.)?;
+    e.handle_message(
+        msg(501, OWNER, "看看上面那张角色卡，照着改你的人设"),
+        T + 300.,
+    )?;
     let r = req(e.start(100, &info(), T + 300.)?);
     // 和看文件放在一起的“猜的人设”先不改，历史里也只记看文件。
     let both = json!([{"type":"read","to":1},{"type":"persona","to":2,"text":"猜的人设"}]);
@@ -426,7 +442,11 @@ async fn after_reading_a_file_it_can_still_change_the_persona_once() -> Test {
     assert_eq!(persona(&e, Scope::Guild(1)).as_deref(), Some(NEW));
     let turns = f.db.record_turns(100)?;
     assert_eq!(turns.len(), 6);
-    assert!(!turns.iter().any(|t| t.content.to_string().contains("又改一次")));
+    assert!(
+        !turns
+            .iter()
+            .any(|t| t.content.to_string().contains("又改一次"))
+    );
     Ok(())
 }
 
@@ -449,7 +469,11 @@ async fn unavailable_tools_are_explained_instead_of_silence() -> Test {
             &["files", "links"][..],
             "读文件的功能被关掉了",
         ),
-        (json!({"type":"read","to":7}), &[][..], "#7 里没有能读的文件"),
+        (
+            json!({"type":"read","to":7}),
+            &[][..],
+            "#7 里没有能读的文件",
+        ),
         (
             json!({"type":"music","op":"play","query":"稻香"}),
             &[][..],

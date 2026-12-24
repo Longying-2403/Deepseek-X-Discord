@@ -377,8 +377,7 @@ fn revoke_during_model_request_and_typing() -> Test {
         let r = req(e.start(100, &info(), T)?);
         assert!(json!(r.payload()).to_string().contains("蓝杯奶茶"));
         if typing {
-            let Step::Send(mut out) =
-                e.finish(r, Ok(reply("你上次说想喝蓝杯奶茶")), T + 1.)?
+            let Step::Send(mut out) = e.finish(r, Ok(reply("你上次说想喝蓝杯奶茶")), T + 1.)?
             else {
                 panic!()
             };

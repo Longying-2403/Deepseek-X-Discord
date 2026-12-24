@@ -24,17 +24,14 @@ This branch runs a Rust Discord bot with DeepSeek, opt-in conversation starters,
 
 ## 先看看 Rust 版适不适合你
 
-群聊、私信、个人提示词、人设卡、长期记忆、提醒、搜索和读链接都已接入。切换前有几处差别值得先看。
+群聊、私信、个人提示词、人设卡、长期记忆、提醒、搜索、读链接和 B 站点歌都已接入，命令和说话方式与 Python 版相同。切换前有两处差别要先看。
 
-| 你常用的功能 | Rust 版的做法 |
+| 你在用的功能 | Rust 版的做法 |
 | --- | --- |
 | 通过代理连接 Discord | 暂不支持 `DISCORD_PROXY`。填了代理地址会停止启动 |
-| 点歌 | 只播放你有权使用的本地音频，限指定的服务器、文字频道和语音频道。没有 B 站在线点歌 |
-| 让 Bot 按名字 @ 人 | 只匹配最近 512 条网关消息中、24 小时内在当前频道发过言的真人。重名或找不到时保留原文 |
-| 替别人设提醒 | 对方需要在本轮发过言，或被明确提及。最稳妥的做法是在 Discord 里直接选中并 @ 对方 |
-| 查看运行状态 | `/dsadmin 状态` 显示当前设置、设置来源和今日费用。部分 Python 版的运行细节还没移过来 |
+| 在 Discord 的「整合」页面把 `/dsadmin` 开放给别的身份组 | 不生效。使用者本人必须有「管理服务器」权限 |
 
-Rust 负责 Discord 连接、对话、工具调度和数据存储。镜像里仍然带有 Python 和 FFmpeg，供文件解析、图片处理和语音等功能使用。
+Rust 负责 Discord 连接、对话、工具调度和数据存储。镜像里仍然带有 Python 和 FFmpeg，供文件解析、图片处理和点歌使用。
 
 ## 第一次部署
 
@@ -188,13 +185,13 @@ rust_bot logs --tail 50 -f dsbot
 </details>
 
 <details>
-<summary>怎么启用本地点歌和桌面操作？</summary>
+<summary>怎么点歌？怎么启用桌面操作？</summary>
 
-点歌需要把有权使用的本地曲库只读挂到 `/music`，再设置 `DSBOT_MUSIC_DIR`、`DSBOT_MUSIC_GUILD_ID`、`DSBOT_MUSIC_TEXT_ID` 和 `DSBOT_MUSIC_VOICE_ID`。加入指定语音频道后，在指定文字频道用 `/ds-music 播放` 和 `/ds-music 队列`。
+点歌默认开着，只能放 B 站的视频。先进一个语音频道，再对它说「放首晴天」，或者发视频链接、BV 号。也可以用 `/ds-music`。按歌名找歌算一次联网搜索，和搜索共用每日次数。Bot 在那个语音频道需要「连接」和「说话」权限。`/dsadmin 状态` 会写点歌能不能用，用不了时写明原因。突然所有歌都放不了，多半是 B 站改版了，用 `rust_bot build --no-cache dsbot` 重新构建来更新 yt-dlp。不想要点歌就把 `config.toml` 里 `[bot]` 的 `music` 改成 `false`。
 
 桌面操作需要在自己的电脑上运行 [desktop_agent](desktop_agent/)，配置[应用白名单](desktop_agent/agent.example.toml)和相同的 `DESKTOP_TOKEN`，只在可信网络开放端口。Bot 只接受主人在当前这轮私信里明确提出的请求。
 
-具体配置见[部署说明](RUST_DEPLOYMENT.md#切换前核对)。语音已验证静音连接和退出，实际播放与真实桌面操作仍待单独验收。
+具体配置见[部署说明](RUST_DEPLOYMENT.md#切换前核对)。真实桌面操作仍待单独验收。
 
 </details>
 

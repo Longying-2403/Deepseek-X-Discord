@@ -124,10 +124,7 @@ impl Outbox {
     /// 下一项是要打字、要发图的消息，不是表情或提醒卡。
     pub(crate) fn is_message(&self) -> bool {
         self.queue.front().is_some_and(|item| {
-            !matches!(
-                item.message,
-                Outgoing::React { .. } | Outgoing::Card { .. }
-            )
+            !matches!(item.message, Outgoing::React { .. } | Outgoing::Card { .. })
         })
     }
 

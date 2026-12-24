@@ -8,7 +8,10 @@ use tokio::{
 
 async fn fixture(reply: &'static str) -> (Rest, tokio::task::JoinHandle<String>) {
     let (rest, job) = replies(vec![reply]).await;
-    (rest, tokio::spawn(async move { job.await.unwrap().remove(0) }))
+    (
+        rest,
+        tokio::spawn(async move { job.await.unwrap().remove(0) }),
+    )
 }
 
 /// 按顺序各回一次，返回收到的请求。
@@ -254,7 +257,8 @@ async fn cloned_clients_share_dynamic_cooldowns_and_do_not_wait_for_long_ones() 
     );
 }
 
-const LIMITED: &str = "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"retry_after\":0.01}";
+const LIMITED: &str =
+    "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"retry_after\":0.01}";
 const BROKEN: &str = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
 const SENT: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"2\"}";
 

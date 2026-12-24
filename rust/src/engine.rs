@@ -440,9 +440,7 @@ impl<'a> Engine<'a> {
                 self.paused_until = at + 3600.;
             }
             Some(402) => {
-                crate::error!(
-                    "DeepSeek 余额不足，暂停 10 分钟。请到 platform.deepseek.com 充值。"
-                );
+                crate::error!("DeepSeek 余额不足，暂停 10 分钟。请到 platform.deepseek.com 充值。");
                 self.paused_until = at + 600.;
             }
             _ => {}

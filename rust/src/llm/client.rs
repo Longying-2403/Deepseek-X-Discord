@@ -269,7 +269,8 @@ mod tests {
         ])
         .await;
         assert!(matches!(r,Ok(c) if c.content=="好"));
-        let long = json!({"error":{"message":"This model's maximum context length is 131072 tokens."}});
+        let long =
+            json!({"error":{"message":"This model's maximum context length is 131072 tokens."}});
         let other = json!({"error":{"message":"Invalid max_tokens value"}});
         for (body, code) in [(long, 413), (other, 400)] {
             assert!(matches!(

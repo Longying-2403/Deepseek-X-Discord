@@ -162,7 +162,9 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         await self.expect("disconnected")
         self.start_patch.assert_not_called()
         voice = await self.joined()
+        await self.command("places", names=[[10, "客厅"], [999, "小房间"]])
         await self.state(channel="999")  # 管理员把它拖到了别的语音频道
+        self.assertEqual(worker.Voice(self.bridge).channel_name(999), "小房间")
         self.assertEqual(self.bridge.rooms[1].target, 999)
         self.assertEqual(voice.channel.id, 999)
         self.assertTrue(voice.is_connected())

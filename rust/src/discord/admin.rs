@@ -459,10 +459,7 @@ fn listing(
                 .map(|r| reminder_line(r, ctx))
                 .collect(),
         ),
-        List::Interests => (
-            "本频道的兴趣".into(),
-            status::interests(e, ctx, i.channel)?,
-        ),
+        List::Interests => ("本频道的兴趣".into(), status::interests(e, ctx, i.channel)?),
         List::Memes => (
             "可用的表情包".into(),
             memes(ctx)
@@ -586,8 +583,7 @@ pub(super) fn voice_places(guild: &Value, bot: u64) -> Vec<Place> {
     const CONNECT: u64 = 1 << 20;
     const SPEAK: u64 = 1 << 21;
     const MOVE_MEMBERS: u64 = 1 << 24;
-    let roles: Option<Vec<_>> =
-        bot_roles(guild, bot).and_then(|ids| ids.iter().map(id).collect());
+    let roles: Option<Vec<_>> = bot_roles(guild, bot).and_then(|ids| ids.iter().map(id).collect());
     rows(&guild["channels"])
         .filter(|c| matches!(c["type"].as_u64(), Some(2 | 13)))
         .filter_map(|c| {
@@ -606,9 +602,7 @@ pub(super) fn voice_places(guild: &Value, bot: u64) -> Vec<Place> {
             } else if !may(VIEW_CHANNEL | CONNECT) {
                 Some(format!("我没有进「{name}」的权限（要给 bot「连接」权限）"))
             } else if !may(SPEAK) {
-                Some(format!(
-                    "我在「{name}」里没有「说话」权限，放不出声音"
-                ))
+                Some(format!("我在「{name}」里没有「说话」权限，放不出声音"))
             } else {
                 None
             };

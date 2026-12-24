@@ -367,8 +367,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                         self.expire_deferred(at)?;
                         true
                     }
-                    "GUILD_CREATE" => id(&data["id"])
-                        .is_some_and(|g| data["unavailable"] != true && self.state.unavailable.contains(&g)),
+                    "GUILD_CREATE" => id(&data["id"]).is_some_and(|g| {
+                        data["unavailable"] != true && self.state.unavailable.contains(&g)
+                    }),
                     "GUILD_DELETE" if data["unavailable"] == true => {
                         self.disconnected_at.get_or_insert(at);
                         false
@@ -430,13 +431,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         Ok(())
     }
-    async fn message(
-        &mut self,
-        mut data: Value,
-        edit: bool,
-        at: f64,
-        tries: usize,
-    ) -> Result<()> {
+    async fn message(&mut self, mut data: Value, edit: bool, at: f64, tries: usize) -> Result<()> {
         let me = id(&self.state.bot["id"]);
         let gid = id(&data["guild_id"]);
         // Discord 的补发先于 RESUMED。允许入库和撤回，恢复后再驱动发送。
@@ -455,8 +450,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 || self.state.channels.get(&cid).map(|p| p.guild_id) != gid)
             || gid.is_none()
                 && (!self.accepts_dm(
-                    id(&data["author"]["id"])
-                        .or_else(|| self.state.homes.get(&cid).map(|h| h.0)),
+                    id(&data["author"]["id"]).or_else(|| self.state.homes.get(&cid).map(|h| h.0)),
                 ) || self.state.channels.contains_key(&cid))
         {
             return Ok(());
@@ -663,8 +657,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         due.sort_by_key(|w| w.message);
         self.waiting_dms = rest;
         for w in due {
-            self.message(w.data, false, at, w.tries)
-                .await?;
+            self.message(w.data, false, at, w.tries).await?;
         }
         Ok(())
     }

@@ -49,9 +49,15 @@ impl<'a> Engine<'a> {
         }
         let guild = sql_id(s.guild)?;
         let used_up = || {
-            Err(format!("今天这个服务器的搜索次数用完了（{limit} 次），按歌名找不了；直接贴 B站链接还能放"))
+            Err(format!(
+                "今天这个服务器的搜索次数用完了（{limit} 次），按歌名找不了；直接贴 B站链接还能放"
+            ))
         };
-        if self.store.count_usage(&self.budget.day(at)?, guild, "search")? >= limit {
+        if self
+            .store
+            .count_usage(&self.budget.day(at)?, guild, "search")?
+            >= limit
+        {
             return Ok(used_up());
         }
         // /ds-music 不经过点名限速，免得一个人一下子把全服务器的次数用光。

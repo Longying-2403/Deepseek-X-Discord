@@ -346,10 +346,7 @@ fn queued(f: &Fixture) -> rusqlite::Result<Engine<'_>> {
         },
         ..Default::default()
     };
-    assert!(
-        e.finish_maintenance(summary, Ok(done), T + 603.)?
-            .is_none()
-    );
+    assert!(e.finish_maintenance(summary, Ok(done), T + 603.)?.is_none());
     Ok(e)
 }
 
