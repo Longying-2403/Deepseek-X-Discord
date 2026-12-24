@@ -209,7 +209,7 @@ rust_bot logs --tail 50 -f dsbot
 
 从 [Rust 入口](rust/src/main.rs) 开始读。[Discord 模块](rust/src/discord/) 处理事件和命令，[对话引擎](rust/src/engine.rs) 决定何时请求模型、如何执行动作，[存储层](rust/src/store/) 负责对话、记忆和用量。仓库里的 [Python 实现](dsbot/) 仍用于对照测试。
 
-在仓库根目录使用稳定版 Rust 和 Python 3.12。先激活 Python 虚拟环境，再执行以下命令。
+在仓库根目录使用 Python 3.12，Rust 版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定。先激活 Python 虚拟环境，再执行以下命令。
 
 ```sh
 python -m pip install -r requirements-dev.txt

@@ -1,5 +1,5 @@
 # 以仓库根目录为构建上下文。正式部署指定 --target deployment，默认仅构建测试入口。
-FROM rust:1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 WORKDIR /app
 COPY rust/Cargo.toml rust/Cargo.lock ./rust/
 COPY rust/src ./rust/src

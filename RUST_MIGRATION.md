@@ -59,7 +59,7 @@ python -m unittest discover -s tests -p test_units.py -k test_units.TextUtil. -k
 | [消息渲染](rust/src/render.rs) | 时间和时区、多模态消息、文件、工具结果与整理输入。编辑、删除、撤回记忆时保留无关记录和文件正文 |
 | [模型请求与响应](rust/src/llm.rs) | 保留历史前缀与原文，构造思考模式、输出上限、JSON 模式和服务器缓存标识。解析响应和用量，结果异常时优先采用返回的用量，无法读取时再估算 |
 
-在仓库根目录使用稳定版 Rust，安装 rustfmt 和 Clippy 后可运行以下检查。首次运行需要下载 [Cargo.lock](rust/Cargo.lock) 中的依赖，缓存齐全后可离线运行。
+在仓库根目录运行以下检查。Rust 版本和 rustfmt、Clippy 由 [rust-toolchain.toml](rust-toolchain.toml) 固定，用 rustup 时会自动安装。升级时和 [Dockerfile](rust/Dockerfile) 一起改。首次运行需要下载 [Cargo.lock](rust/Cargo.lock) 中的依赖，缓存齐全后可离线运行。
 
 ```sh
 cargo fmt --manifest-path rust/Cargo.toml --check
@@ -80,7 +80,7 @@ if (Test-Path -LiteralPath '..\.dsbot-rust\cargo\bin\cargo.exe') {
 python -S tests/compare_rust.py
 ```
 
-[持续集成](.github/workflows/tests.yml) 在推送到 `rust` 时保留 Python 3.11、3.12、3.13 回归测试，另用 Python 3.12 生成参考输出并运行 Rust 检查。P2 完成时的对照包括 122 组分段、31 组模型、42 组文本、49 组人设卡、304 组动作与历史、383 组限速和计价样例。动作样例包含当前系统提示词的 35 条输出示例。
+[持续集成](.github/workflows/tests.yml) 在推送到 `rust` 时分开跑四部分，互不影响。格式和静态检查，用 Python 3.12 生成参考输出的 Rust 测试，正式镜像的自检、建库、升级和备份还原，以及 Python 3.11、3.12、3.13 回归测试。P2 完成时的对照包括 122 组分段、31 组模型、42 组文本、49 组人设卡、304 组动作与历史、383 组限速和计价样例。动作样例包含当前系统提示词的 35 条输出示例。
 
 P3 增加 1,030 组对照，包含 396 组配置和设置、169 组提示词、127 组消息和工具结果、272 组历史和隐私处理、66 组模型请求与响应。最后一组中的[两轮对话测试](rust/tests/llm.rs)从读取配置开始，经过设置覆盖、提示词拼接和消息渲染，逐项核对群聊和私信的请求体。
 

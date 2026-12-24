@@ -129,7 +129,7 @@ impl Store {
                calls:r.get(0)?,output:r.get(1)?,cost:r.get(2)?,hit:r.get(3)?,miss:r.get(4)?,..Default::default()
              }))?;
         let total = stats.hit + stats.miss;
-        stats.hit_rate = (total != 0).then(|| stats.hit as f64 / total as f64);
+        stats.hit_rate = (total != 0).then_some(stats.hit as f64 / total as f64);
         stats.outcomes = self
             .db
             .prepare(&format!(

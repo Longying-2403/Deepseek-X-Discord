@@ -1,0 +1,6 @@
+# CI 和本地开发用同一个 Rust 版本。新版 clippy 会加规则，跟着 stable 走时没改代码也会突然变红。
+# 升级时把这里和 rust/Dockerfile 的版本一起改，新规则提示的问题一起修。
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
