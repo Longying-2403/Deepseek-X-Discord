@@ -76,6 +76,14 @@ impl Route {
     pub(super) fn authorized(&self) -> bool {
         self.auth
     }
+    pub(super) fn sends_message(&self) -> bool {
+        self.template == "POST/channels/messages"
+    }
+    /// 发消息、加表情值得多等一会儿。交互确认和查询成员过几秒就没用了。
+    fn patience(&self) -> Duration {
+        let chat = self.auth && self.template.contains("/channels/messages");
+        Duration::from_secs(if chat { 60 } else { 5 })
+    }
     fn bucket(&self, s: &State) -> Bucket {
         Bucket {
             major: self.major,
@@ -129,7 +137,7 @@ impl Limits {
                 return Ok(guard);
             };
             // 长限流不能把早已过时的消息留在队列里，到期前的请求均本地拒绝。
-            if until - now > Duration::from_secs(5) {
+            if until - now > route.patience() {
                 return Err(DiscordError {
                     status: Some(429),
                     code: None,

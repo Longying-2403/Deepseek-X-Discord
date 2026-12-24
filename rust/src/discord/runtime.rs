@@ -10,7 +10,7 @@ use super::{
     id, incoming,
     owner::Owner,
     rest::{Api, DiscordError},
-    state::State,
+    state::{Home, State},
 };
 use crate::{
     config::AppConfig,
@@ -25,7 +25,7 @@ use jobs::Done;
 use rusqlite::{Error, Result};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, watch};
@@ -55,6 +55,18 @@ pub async fn sync_commands(
     failed.map_or(Ok(()), Err)
 }
 
+/// 问不到他在不在服务器里的私信，隔这么久各再试一次，都不行才放弃。
+const DM_RETRIES: [f64; 4] = [2., 5., 15., 60.];
+const ASK_WAIT: Duration = Duration::from_millis(1500);
+
+struct Waiting {
+    channel: u64,
+    message: u64,
+    data: Value,
+    due: f64,
+    tries: usize,
+}
+
 pub struct Bot<'a, A: Api, H: Http> {
     pub engine: Engine<'a>,
     db: &'a Store,
@@ -76,6 +88,9 @@ pub struct Bot<'a, A: Api, H: Http> {
     deferred: Vec<jobs::Deferred<'a>>,
     logged_ready: bool,
     active: HashSet<u64>,
+    /// 等对方把话说完的频道，到点就看一次，不等下一次定时检查。
+    wakes: HashMap<u64, f64>,
+    waiting_dms: Vec<Waiting>,
     admin: Admin,
     owner: Owner,
     announcing: bool,
@@ -116,6 +131,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             deferred: Vec::new(),
             logged_ready: false,
             active: HashSet::new(),
+            wakes: HashMap::new(),
+            waiting_dms: Vec::new(),
             admin: Admin::default(),
             owner: Owner::default(),
             announcing: false,
@@ -244,183 +261,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         let me = id(&self.state.bot["id"]);
         match kind.as_str() {
-            "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-                // Discord 的补发先于 RESUMED。允许入库和撤回，恢复后再驱动发送。
-                if me.is_none() {
-                    return Ok(());
-                }
-                let (Some(cid), Some(mid)) = (cid, id(&data["id"])) else {
-                    return Ok(());
-                };
-                if gid.is_some()
-                    && (!self.accepts_channel(cid)
-                        || self.state.homes.contains_key(&cid)
-                        || self.state.channels.get(&cid).map(|p| p.guild_id) != gid)
-                    || gid.is_none()
-                        && (!self.accepts_dm(
-                            id(&data["author"]["id"])
-                                .or_else(|| self.state.homes.get(&cid).map(|h| h.0)),
-                        ) || self.state.channels.contains_key(&cid))
-                {
-                    return Ok(());
-                }
-                let edit = kind == "MESSAGE_UPDATE";
-                let edited = edit && !data["edited_timestamp"].is_null();
-                if !edit && !self.state.messages.insert(mid) {
-                    return Ok(());
-                }
-                if edit {
-                    if let Some(full) = self.state.merge(mid, &data) {
-                        data = full;
-                    } else if data.get("content").is_none() || data.get("author").is_none() {
-                        if gid.is_none() && !self.state.homes.contains_key(&cid) {
-                            return Ok(());
-                        }
-                        let Ok(mut full) = self
-                            .api
-                            .call("GET", &format!("/channels/{cid}/messages/{mid}"), None)
-                            .await
-                        else {
-                            return Ok(());
-                        };
-                        if id(&full["id"]) != Some(mid) || id(&full["channel_id"]) != Some(cid) {
-                            return Ok(());
-                        }
-                        if let Some(g) = gid {
-                            full["guild_id"] = g.to_string().into();
-                        }
-                        data = full;
-                    }
-                }
-                let Some(user) = id(&data["author"]["id"]) else {
-                    return Ok(());
-                };
-                if Some(user) == me {
-                    self.state.own.insert(mid);
-                    return Ok(());
-                }
-                if !matches!(data["type"].as_u64(), Some(0 | 19)) {
-                    return Ok(());
-                }
-                let guild = if let Some(g) = gid {
-                    if data["author"]["bot"] != true && data["webhook_id"].is_null() && !edit {
-                        self.state.spoke(g, user, at);
-                    }
-                    g
-                } else {
-                    if !self.accepts_dm(Some(user))
-                        || data["author"]["bot"] == true
-                        || !data["webhook_id"].is_null()
-                    {
-                        return Ok(());
-                    }
-                    self.state.users.insert(user, data["author"].clone());
-                    if edit {
-                        let Some(&(u, g)) = self.state.homes.get(&cid) else {
-                            return Ok(());
-                        };
-                        if u != user {
-                            return Ok(());
-                        }
-                        match self.state.member(&self.api, g, user, at).await {
-                            Some(true) => {}
-                            Some(false) => {
-                                self.engine.suspend(cid);
-                                return Ok(());
-                            }
-                            None => return Ok(()),
-                        }
-                        g
-                    } else {
-                        let Ok(binding) = tokio::time::timeout(
-                            Duration::from_millis(1500),
-                            self.state
-                                .bind(&self.api, &mut self.engine, self.db, user, cid, at),
-                        )
-                        .await
-                        else {
-                            return Ok(());
-                        };
-                        let (chosen, note) = binding?;
-                        if let Some(text) = note.filter(|_| self.state.online) {
-                            let out = Outgoing::Text {
-                                text,
-                                reply_to: None,
-                                ping: false,
-                            };
-                            let (api, db) = (self.api.clone(), self.db);
-                            let delivered = self
-                                .write_now(async move {
-                                    let sent = delivery::send(&api, cid, out, &Default::default())
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                    if sent.is_some() && chosen.is_some() {
-                                        db.mark_dm_noticed(user as i64, "dm_memory", at)?;
-                                    }
-                                    Ok(sent)
-                                })
-                                .await?;
-                            if let Some(n) = delivered {
-                                self.state.own.insert(n);
-                            }
-                        }
-                        let Some(g) = chosen else { return Ok(()) };
-                        g
-                    }
-                };
-                let Some(g) = self.state.guilds.get(&guild) else {
-                    return Ok(());
-                };
-                let place = self.state.channels.get(&cid);
-                let parent = place.and_then(|p| p.parent_id);
-                let category = place.and_then(|p| p.category_id);
-                let context = Context {
-                    guild_id: Some(guild),
-                    channel_id: Some(cid),
-                    parent_id: parent,
-                    category_id: category,
-                };
-                let aliases = incoming::aliases(
-                    self.engine
-                        .settings
-                        .get("aliases", context)
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                );
-                let ctx = incoming::Context {
-                    bot_id: self.policy.application,
-                    dm_guild: gid.is_none().then_some(guild),
-                    parent,
-                    category,
-                    aliases: &aliases,
-                    own_ids: &self.state.own.ids,
-                    http: self.http,
-                };
-                let Some(msg) = incoming::convert_in_guild(&data, &ctx, g) else {
-                    return Ok(());
-                };
-                self.state.cache(
-                    mid,
-                    data,
-                    (!edit && gid.is_some() && !msg.is_bot).then_some(at),
-                );
-                if edit {
-                    self.engine.handle_edit(msg, edited, at)?;
-                } else {
-                    self.engine.handle_message(msg, at)?;
-                }
-                self.active.insert(cid);
-                self.start(cid, at)?;
-            }
+            "MESSAGE_CREATE" => self.message(data, false, at, 0).await?,
+            "MESSAGE_UPDATE" => self.message(data, true, at, 0).await?,
             "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" => {
+                // 归档的帖子不在快照里，那里删掉的消息也要从记录里去掉。
                 let Some(cid) = cid else { return Ok(()) };
-                if !self.in_scope(cid)
-                    || self
-                        .state
-                        .location(cid)
-                        .and_then(|(g, u)| u.is_none().then_some(g))
-                        != gid
+                let known = self.state.location(cid);
+                if known.is_some_and(|(g, u)| u.is_none().then_some(g) != gid)
+                    || known.is_some() && !self.in_scope(cid) && !self.state.paused(cid)
+                    || known.is_none() && gid.is_some() && !self.accepts_channel(cid)
                 {
                     return Ok(());
                 }
@@ -437,6 +286,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 for &mid in &ids {
                     self.state.forget(mid);
                 }
+                self.waiting_dms.retain(|w| !ids.contains(&w.message));
                 self.engine.handle_delete(cid, &ids)?;
             }
             "TYPING_START" => {
@@ -461,10 +311,30 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     self.connection = Default::default();
                     self.disconnected_at = Some(at);
                 }
-                if kind == "READY" {
-                    self.connection = Default::default();
-                    self.discard_deferred(at)?;
-                }
+                let back = match kind.as_str() {
+                    "READY" => {
+                        self.connection = Default::default();
+                        if !self.joined_guilds
+                            && let Some(guilds) = data["guilds"].as_array_mut()
+                        {
+                            guilds.retain(|g| id(&g["id"]).is_some_and(|g| self.policy.guild(g)));
+                        }
+                        // 断线太久的回复不再发。刚断一会儿的，等服务器的快照到了接着发。
+                        self.expire_deferred(at)?;
+                        false
+                    }
+                    "RESUMED" => {
+                        self.expire_deferred(at)?;
+                        true
+                    }
+                    "GUILD_CREATE" => id(&data["id"])
+                        .is_some_and(|g| data["unavailable"] != true && self.state.unavailable.contains(&g)),
+                    "GUILD_DELETE" if data["unavailable"] == true => {
+                        self.disconnected_at.get_or_insert(at);
+                        false
+                    }
+                    _ => false,
+                };
                 self.uploads.observe(&kind, &data);
                 self.state.structure(&kind, data, &mut self.engine)?;
                 if matches!(
@@ -485,7 +355,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     self.logged_ready = true;
                     eprintln!("Discord 网关与服务器已就绪");
                 }
-                if kind == "RESUMED" {
+                if back && self.state.online {
                     self.resume_deferred(at)?;
                     for cid in self.active.iter().copied().collect::<Vec<_>>() {
                         self.start(cid, at)?;
@@ -495,6 +365,261 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         Ok(())
     }
+    async fn message(
+        &mut self,
+        mut data: Value,
+        edit: bool,
+        at: f64,
+        tries: usize,
+    ) -> Result<()> {
+        let me = id(&self.state.bot["id"]);
+        let gid = id(&data["guild_id"]);
+        // Discord 的补发先于 RESUMED。允许入库和撤回，恢复后再驱动发送。
+        let (Some(_), Some(cid), Some(mid)) = (me, id(&data["channel_id"]), id(&data["id"])) else {
+            return Ok(());
+        };
+        if let Some(g) = gid
+            && self.accepts_channel(cid)
+        {
+            // 归档后又有人说话、刚被拉进的私密帖子：还没收到这个频道的资料。
+            self.learn_now(g, cid, at).await?;
+        }
+        if gid.is_some()
+            && (!self.accepts_channel(cid)
+                || self.state.homes.contains_key(&cid)
+                || self.state.channels.get(&cid).map(|p| p.guild_id) != gid)
+            || gid.is_none()
+                && (!self.accepts_dm(
+                    id(&data["author"]["id"])
+                        .or_else(|| self.state.homes.get(&cid).map(|h| h.0)),
+                ) || self.state.channels.contains_key(&cid))
+        {
+            return Ok(());
+        }
+        let edited = edit && !data["edited_timestamp"].is_null();
+        if !edit && !self.state.messages.insert(mid) {
+            return Ok(());
+        }
+        if edit {
+            if let Some(w) = self.waiting_dms.iter_mut().find(|w| w.message == mid) {
+                // 还在等着确认成员的私信：直接换成新的内容。
+                if let (Some(old), Some(new)) = (w.data.as_object_mut(), data.as_object()) {
+                    old.extend(new.clone());
+                }
+                return Ok(());
+            }
+            if let Some(full) = self.state.merge(mid, &data) {
+                data = full;
+            } else if data.get("content").is_none() || data.get("author").is_none() {
+                if gid.is_none() && !self.state.homes.contains_key(&cid) {
+                    return Ok(());
+                }
+                let Ok(mut full) = self
+                    .api
+                    .call("GET", &format!("/channels/{cid}/messages/{mid}"), None)
+                    .await
+                else {
+                    return Ok(());
+                };
+                if id(&full["id"]) != Some(mid) || id(&full["channel_id"]) != Some(cid) {
+                    return Ok(());
+                }
+                if let Some(g) = gid {
+                    full["guild_id"] = g.to_string().into();
+                }
+                data = full;
+            }
+        }
+        let Some(user) = id(&data["author"]["id"]) else {
+            return Ok(());
+        };
+        if Some(user) == me {
+            self.state.own.insert(mid);
+            return Ok(());
+        }
+        if !matches!(data["type"].as_u64(), Some(0 | 19)) {
+            return Ok(());
+        }
+        let guild = if let Some(g) = gid {
+            if data["author"]["bot"] != true && data["webhook_id"].is_null() && !edit {
+                self.state.spoke(g, user, at);
+            }
+            g
+        } else {
+            if !self.accepts_dm(Some(user))
+                || data["author"]["bot"] == true
+                || !data["webhook_id"].is_null()
+            {
+                return Ok(());
+            }
+            self.state.users.insert(user, data["author"].clone());
+            let home = if edit {
+                // 编辑只改写已有的记录，不产生新的授权。
+                self.state
+                    .homes
+                    .get(&cid)
+                    .filter(|h| h.0 == user)
+                    .map(|h| h.1)
+            } else {
+                match self.dm_home(user, cid, &data, at, tries).await? {
+                    Some(home) => home,
+                    None => return Ok(()),
+                }
+            };
+            let Some(g) = home else { return Ok(()) };
+            g
+        };
+        let Some(g) = self.state.guilds.get(&guild) else {
+            return Ok(());
+        };
+        let place = self.state.channels.get(&cid);
+        let parent = place.and_then(|p| p.parent_id);
+        let category = place.and_then(|p| p.category_id);
+        let context = Context {
+            guild_id: Some(guild),
+            channel_id: Some(cid),
+            parent_id: parent,
+            category_id: category,
+        };
+        let aliases = incoming::aliases(
+            self.engine
+                .settings
+                .get("aliases", context)
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let ctx = incoming::Context {
+            bot_id: self.policy.application,
+            dm_guild: gid.is_none().then_some(guild),
+            parent,
+            category,
+            aliases: &aliases,
+            own_ids: &self.state.own.ids,
+            http: self.http,
+        };
+        let Some(msg) = incoming::convert_in_guild(&data, &ctx, g) else {
+            return Ok(());
+        };
+        self.state.cache(
+            mid,
+            data,
+            (!edit && gid.is_some() && !msg.is_bot).then_some(at),
+        );
+        if edit {
+            self.engine.handle_edit(msg, edited, at)?;
+        } else {
+            self.engine.handle_message(msg, at)?;
+        }
+        self.active.insert(cid);
+        self.start(cid, at)
+    }
+
+    /// 定下这段私信用哪个服务器，要说明的话先说。外层 None 是这条先不处理。
+    async fn dm_home(
+        &mut self,
+        user: u64,
+        cid: u64,
+        data: &Value,
+        at: f64,
+        tries: usize,
+    ) -> Result<Option<Option<u64>>> {
+        let Some(mid) = id(&data["id"]) else {
+            return Ok(None);
+        };
+        // 前面还有没确认完的：跟在它后面，不另外去问。
+        if let Some(due) = (self.waiting_dms.iter())
+            .filter(|w| w.channel == cid && w.message < mid)
+            .map(|w| w.due)
+            .reduce(f64::max)
+        {
+            self.wait_for_home(cid, mid, data, due, tries);
+            return Ok(None);
+        }
+        let home = {
+            let bind = self
+                .state
+                .bind(&self.api, &mut self.engine, self.db, user, cid, at);
+            match tokio::time::timeout(ASK_WAIT, bind).await {
+                Ok(home) => home?,
+                Err(_) => Home::Unsure,
+            }
+        };
+        let (chosen, note) = match home {
+            Home::Bound(gid, note) => (Some(gid), note),
+            Home::Nowhere(note) => (None, note),
+            Home::Unsure => {
+                if let Some(wait) = DM_RETRIES.get(tries) {
+                    self.wait_for_home(cid, mid, data, at + wait, tries + 1);
+                }
+                return Ok(None);
+            }
+        };
+        if let Some(text) = note.filter(|_| self.state.online) {
+            let out = Outgoing::Text {
+                text,
+                reply_to: None,
+                ping: false,
+            };
+            let (api, db) = (self.api.clone(), self.db);
+            let delivered = self
+                .write_now(async move {
+                    let sent = delivery::send(&api, cid, out, &Default::default())
+                        .await
+                        .ok()
+                        .flatten();
+                    if sent.is_some() && chosen.is_some() {
+                        db.mark_dm_noticed(user as i64, "dm_memory", at)?;
+                    }
+                    Ok(sent)
+                })
+                .await?;
+            if let Some(n) = delivered {
+                self.state.own.insert(n);
+            }
+        }
+        Ok(Some(chosen))
+    }
+
+    fn wait_for_home(&mut self, channel: u64, message: u64, data: &Value, due: f64, tries: usize) {
+        self.state.messages.remove(message);
+        self.waiting_dms.push(Waiting {
+            channel,
+            message,
+            data: data.clone(),
+            due,
+            tries,
+        });
+    }
+
+    async fn retry_dms(&mut self, at: f64) -> Result<()> {
+        let (mut due, rest): (Vec<_>, _) = std::mem::take(&mut self.waiting_dms)
+            .into_iter()
+            .partition(|w| w.due <= at);
+        due.sort_by_key(|w| w.message);
+        self.waiting_dms = rest;
+        for w in due {
+            self.message(w.data, false, at, w.tries)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 快照里没有的频道，用一次查询补上。查不到的隔一阵再查。
+    async fn learn_now(&mut self, gid: u64, cid: u64, at: f64) -> Result<()> {
+        if !self.state.guilds.contains_key(&gid) || !self.state.should_ask(cid, at) {
+            return Ok(());
+        }
+        let path = format!("/channels/{cid}");
+        if let Ok(Ok(channel)) =
+            tokio::time::timeout(ASK_WAIT, self.api.call("GET", &path, None)).await
+            && id(&channel["id"]) == Some(cid)
+            && id(&channel["guild_id"]) == Some(gid)
+        {
+            self.state.adopt(gid, channel, &mut self.engine)?;
+        }
+        Ok(())
+    }
+
     fn restore(&mut self) -> Result<()> {
         for (&cid, p) in &self.state.channels {
             if !self.accepts_channel(cid) {
@@ -546,6 +671,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             && let Some(info) = self.state.info(cid)
         {
             let step = self.engine.start(cid, &info, at)?;
+            if let Step::WaitUntil(until) = step {
+                self.wakes.insert(cid, until);
+            }
             self.enqueue(step)?;
         }
         Ok(())
@@ -559,11 +687,25 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         ));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !*self.stopping.borrow() {
+            let wake = self.wakes.values().copied().fold(f64::INFINITY, f64::min);
+            let pause = Duration::from_secs_f64((wake - now()).clamp(0., 60.));
             tokio::select! {
                 e=rx.recv()=>if let Some(e)=e{self.event(e,now()).await?}else{break},
                 _=interval.tick()=>self.tick(now()).await?,
                 Some(done)=self.jobs.next(),if !self.jobs.is_empty()=>self.completed(done?,now())?,
+                _=tokio::time::sleep(pause),if wake.is_finite()=>self.wake(now())?,
             }
+        }
+        Ok(())
+    }
+
+    fn wake(&mut self, at: f64) -> Result<()> {
+        let due = (self.wakes.iter())
+            .filter_map(|(&cid, &t)| (t <= at).then_some(cid))
+            .collect::<Vec<_>>();
+        for cid in due {
+            self.wakes.remove(&cid);
+            self.start(cid, at)?;
         }
         Ok(())
     }

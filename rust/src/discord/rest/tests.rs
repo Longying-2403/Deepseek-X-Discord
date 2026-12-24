@@ -7,10 +7,27 @@ use tokio::{
 };
 
 async fn fixture(reply: &'static str) -> (Rest, tokio::task::JoinHandle<String>) {
+    let (rest, job) = replies(vec![reply]).await;
+    (rest, tokio::spawn(async move { job.await.unwrap().remove(0) }))
+}
+
+/// 按顺序各回一次，返回收到的请求。
+async fn replies(all: Vec<&'static str>) -> (Rest, tokio::task::JoinHandle<Vec<String>>) {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut rest = Rest::new("test-secret").unwrap();
     rest.loopback = Some(server.local_addr().unwrap());
     let job = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for reply in all {
+            requests.push(serve(&server, reply).await);
+        }
+        requests
+    });
+    (rest, job)
+}
+
+async fn serve(server: &TcpListener, reply: &str) -> String {
+    {
         let (mut sock, _) = server.accept().await.unwrap();
         let mut buf = vec![];
         loop {
@@ -37,8 +54,7 @@ async fn fixture(reply: &'static str) -> (Rest, tokio::task::JoinHandle<String>)
         }
         sock.write_all(reply.as_bytes()).await.unwrap();
         String::from_utf8(buf).unwrap()
-    });
-    (rest, job)
+    }
 }
 
 #[test]
@@ -101,7 +117,7 @@ async fn multipart_upload_preserves_file_and_bot_header() {
     assert!(sent.contains("name=\"payload_json\""));
     assert!(sent.contains("name=\"files[0]\"; filename=\"pic.jpg\""));
     assert!(sent.contains("raw-data"));
-    assert!(sent.contains(r#"{"content":"ok"}"#));
+    assert!(sent.contains(r#""content":"ok""#));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -157,7 +173,7 @@ async fn revoked_delivery_never_leaves_the_rate_limit_queue() {
         )
         .await
         .unwrap();
-        assert!(job.await.unwrap().contains(r#"{"content":"new"}"#));
+        assert!(job.await.unwrap().contains(r#""content":"new""#));
     }
 }
 
@@ -191,8 +207,8 @@ async fn non_success_keeps_codes_but_not_tokens_or_response_text() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn cloned_clients_share_dynamic_cooldowns_and_do_not_resend_messages() {
-    let (api,job)=fixture("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"global\":true,\"retry_after\":45.5}").await;
+async fn cloned_clients_share_dynamic_cooldowns_and_do_not_wait_for_long_ones() {
+    let (api,job)=fixture("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"global\":true,\"retry_after\":95.5}").await;
     let other = api.clone();
     let err = api
         .call("POST", "/channels/12/messages", None)
@@ -236,4 +252,61 @@ async fn cloned_clients_share_dynamic_cooldowns_and_do_not_resend_messages() {
             .await
             .is_ok()
     );
+}
+
+const LIMITED: &str = "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"retry_after\":0.01}";
+const BROKEN: &str = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
+const SENT: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"2\"}";
+
+fn nonce(request: &str) -> String {
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["enforce_nonce"], true);
+    body["nonce"].as_str().unwrap().into()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_is_sent_again_with_the_same_number_after_a_limit_or_a_lost_receipt() {
+    let (api, job) = replies(vec![LIMITED, BROKEN, SENT, SENT]).await;
+    let say = |text: &str| Some(json!({"content":text}));
+    let path = "/channels/123/messages";
+    assert_eq!(api.call("POST", path, say("一")).await.unwrap()["id"], "2");
+    assert_eq!(api.call("POST", path, say("二")).await.unwrap()["id"], "2");
+    let requests = job.await.unwrap();
+    let numbers: Vec<_> = requests.iter().map(|r| nonce(r)).collect();
+    assert_eq!(numbers[0], numbers[1]);
+    assert_eq!(numbers[1], numbers[2]);
+    assert_ne!(numbers[2], numbers[3]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_withdrawn_message_is_not_sent_again_after_a_limit() {
+    use std::cell::Cell;
+    let (api, job) = replies(vec![LIMITED]).await;
+    let asked = Cell::new(0);
+    let valid = || {
+        asked.set(asked.get() + 1);
+        asked.get() < 3
+    };
+    let body = Some(json!({"content":"一"}));
+    let result = api
+        .call_checked("POST", "/channels/123/messages", body, valid)
+        .await;
+    assert_eq!(result, Err(DiscordError::default()));
+    assert_eq!(job.await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_requests_that_cannot_happen_twice_are_repeated() {
+    let (api, job) = replies(vec![BROKEN]).await;
+    let err = api
+        .call("POST", "/interactions/2/token/callback", Some(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, Some(502));
+    assert_eq!(job.await.unwrap().len(), 1);
+    let (api, job) = replies(vec![BROKEN, BROKEN, SENT]).await;
+    let path = "/channels/1/messages/2/reactions/name/@me";
+    assert!(api.call("PUT", path, None).await.is_ok());
+    assert_eq!(job.await.unwrap().len(), 3);
 }

@@ -333,6 +333,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let Some(cid) = id(&event["channel_id"]).or_else(|| id(&event["channel"]["id"])) else {
             return Ok(());
         };
+        if let Some(g) = guild
+            && self.accepts_guild(g)
+            && self.accepts_channel(cid)
+            && id(&event["channel"]["id"]) == Some(cid)
+        {
+            // 归档的帖子不在快照里，交互自带这个频道的资料。
+            let channel = event["channel"].clone();
+            self.state.adopt(g, channel, &mut self.engine)?;
+        }
         let allowed = match guild {
             Some(g) => {
                 self.accepts_guild(g)

@@ -582,8 +582,19 @@ async fn temporary_member_lookup_failure_never_changes_home_or_erases_private_hi
             .iter()
             .all(|v| v[1] == "/guilds/1/members/11")
     );
-    assert_eq!(app.mock.calls.borrow().len(), 5);
+    // 后面几条跟着第一条一起等，不逐条去问。
+    assert_eq!(app.mock.calls.borrow().len(), 2);
     assert!(app.mock.prompts.borrow().is_empty());
+
+    // 查得到了：先前那几条都没丢，一次答完。
+    *app.mock.primary.borrow_mut() = None;
+    bot.tick(now() + 30.).await?;
+    bot.tick(now() + 45.).await?;
+    bot.drain().await?;
+    let prompts = app.mock.prompts.borrow();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].to_string().contains("#5"));
+    assert_eq!(app.mock.sent("/channels/900/messages").len(), 2);
     Ok(())
 }
 

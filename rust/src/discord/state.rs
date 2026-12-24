@@ -16,6 +16,7 @@ use std::time::Duration;
 
 const MEMBER_WAIT: Duration = Duration::from_millis(1350);
 const PROBE_RETRY_SECONDS: f64 = 60.;
+const ASK_AGAIN_SECONDS: f64 = 600.;
 const MAX_CANDIDATES: usize = 50;
 const MEMBER_PARALLELISM: usize = 4;
 
@@ -43,6 +44,21 @@ impl Seen {
         }
         true
     }
+    pub fn remove(&mut self, n: u64) {
+        if self.ids.remove(&n) {
+            self.order.retain(|&m| m != n);
+        }
+    }
+}
+
+/// 一段私信挂在哪个服务器。
+pub(super) enum Home {
+    /// 挂好了，可能还有一句要先说明的话。
+    Bound(u64, Option<String>),
+    /// 没有能用的服务器，要不要告诉他。
+    Nowhere(Option<String>),
+    /// 一时问不到 Discord，或者服务器的快照还没到。过一会儿再看，不能当成没收到。
+    Unsure,
 }
 
 #[derive(Default)]
@@ -67,6 +83,8 @@ pub(super) struct State {
     probes: HashMap<(u64, u64), f64>,
     recent: HashMap<(u64, u64), f64>,
     notices: HashMap<u64, f64>,
+    // 不在快照里的频道（多半是归档了的帖子）上次去问 Discord 的时间。
+    asked: HashMap<u64, f64>,
 }
 
 fn rows(v: &Value) -> impl Iterator<Item = &Value> {
@@ -177,6 +195,12 @@ impl State {
             })
             .unwrap_or_default()
     }
+    /// 位置还记得，但那个服务器的快照还没到（刚重连），或者 Discord 那边暂时出了故障。
+    pub fn paused(&self, cid: u64) -> bool {
+        self.location(cid).is_some_and(|(gid, _)| {
+            self.unavailable.contains(&gid) && !self.guilds.contains_key(&gid)
+        })
+    }
     pub fn valid(&self, cid: u64) -> bool {
         self.location(cid)
             .is_some_and(|(gid, _)| self.guilds.contains_key(&gid))
@@ -189,6 +213,43 @@ impl State {
         self.recent.retain(|_, t| *t > now - 86400.);
         self.members.retain(|_, (_, t)| *t > now - 600.);
         self.notices.retain(|_, t| *t > now - 3600.);
+        self.asked.retain(|_, t| *t > now - ASK_AGAIN_SECONDS);
+    }
+    /// 要不要去问 Discord 这是哪个频道。问过的隔一阵再问。
+    pub fn should_ask(&mut self, cid: u64, now: f64) -> bool {
+        if self.location(cid).is_some()
+            || (self.asked.get(&cid)).is_some_and(|t| t + ASK_AGAIN_SECONDS > now)
+        {
+            return false;
+        }
+        self.asked.insert(cid, now);
+        true
+    }
+    /// 补上快照里没有的频道或帖子。
+    pub fn adopt(&mut self, gid: u64, channel: Value, e: &mut Engine<'_>) -> Result<()> {
+        let Some(cid) = id(&channel["id"]) else {
+            return Ok(());
+        };
+        let Some(g) = self.guilds.get_mut(&gid) else {
+            return Ok(());
+        };
+        if self.channels.contains_key(&cid)
+            || self.homes.contains_key(&cid)
+            || !channel["guild_id"].is_null() && id(&channel["guild_id"]) != Some(gid)
+        {
+            return Ok(());
+        }
+        let key = if matches!(channel["type"].as_u64(), Some(10..=12)) {
+            "threads"
+        } else {
+            "channels"
+        };
+        if !g[key].is_array() {
+            g[key] = json!([]);
+        }
+        g[key].as_array_mut().unwrap().push(channel);
+        self.asked.remove(&cid);
+        self.refresh(gid, e)
     }
 
     pub fn spoke(&mut self, gid: u64, user: u64, at: f64) {
@@ -248,20 +309,17 @@ impl State {
             self.revoke_member_notices(gid, user);
         }
         self.probes.remove(&(gid, user));
+        // 问不到不等于不在：十分钟内确认过的照样算数，和 Python 版一样。
         if let Some(ok) = ok.filter(|_| self.guilds.contains_key(&gid)) {
             self.members.insert((gid, user), (Some(ok), now));
-        } else {
-            self.members.remove(&(gid, user));
         }
     }
-    /// 缓存只供后台调度预筛。绑定、私信编辑和个人命令均重新向 Discord 确认。
+    /// 每次都向 Discord 确认，明确不在就不能用。一时问不到时沿用十分钟内的结果。
     pub async fn member(&mut self, api: &impl Api, gid: u64, user: u64, now: f64) -> Option<bool> {
         self.guilds.get(&gid)?;
-        // 外层有总时限，必须在 await 前移除旧结果，以免取消后恢复使用。
-        self.record_member(gid, user, now, None);
-        let ok = Self::lookup(api, gid, user).await?;
-        self.record_member(gid, user, now, Some(ok));
-        Some(ok)
+        let ok = Self::lookup(api, gid, user).await;
+        self.record_member(gid, user, now, ok);
+        ok.or_else(|| self.cached_member(gid, user, now))
     }
     fn ranked(&self, e: &Engine<'_>, user: u64) -> Vec<(u64, String)> {
         let score = |gid| self.recent.get(&(gid, user)).copied().unwrap_or_default();
@@ -325,7 +383,6 @@ impl State {
                     let Some((idx, &(gid, _))) = remaining.next() else {
                         break;
                     };
-                    self.record_member(gid, user, now, None);
                     pending.push(async move { (idx, gid, Self::lookup(api, gid, user).await) });
                 }
                 let Some((idx, gid, ok)) = pending.next().await else {
@@ -367,43 +424,62 @@ impl State {
         user: u64,
         cid: u64,
         now: f64,
-    ) -> Result<(Option<u64>, Option<String>)> {
+    ) -> Result<Home> {
         let prev = db.dm_home(user as i64)?;
         let old = prev.map(|(g, _)| g as u64);
         if prev.is_some_and(|(_, ch)| ch.is_some_and(|c| c != cid as i64))
             || self.homes.get(&cid).is_some_and(|(u, _)| *u != user)
         {
-            return Ok((None, None));
+            return Ok(Home::Nowhere(None));
         }
         let mut chosen = None;
         if let Some(gid) = old
             && dm_open(e, gid)
         {
             if self.unavailable.contains(&gid) {
-                return Ok((None, None));
+                return Ok(Home::Unsure);
             }
             if self.guilds.contains_key(&gid) {
                 match self.member(api, gid, user, now).await {
-                    None => return Ok((None, None)),
+                    None => return Ok(Home::Unsure),
                     Some(true) => chosen = Some(gid),
                     Some(false) => e.suspend(cid),
                 }
             }
         }
         if chosen.is_none() {
-            for (g, _) in self.ranked(e, user).into_iter().take(MAX_CANDIDATES) {
-                if Some(g) != old && self.member(api, g, user, now).await == Some(true) {
-                    chosen = Some(g);
+            let mut unsure = !self.unavailable.is_empty();
+            let mut ranked = self.ranked(e, user);
+            ranked.retain(|(g, _)| Some(*g) != old);
+            ranked.truncate(MAX_CANDIDATES);
+            // 几个一组同时问，按最近聊过的先后挑。外层到时限就停，问到的已经记下，下次接着问。
+            for group in ranked.chunks(MEMBER_PARALLELISM) {
+                let mut pending = FuturesUnordered::new();
+                for &(gid, _) in group {
+                    if self.cached_member(gid, user, now).is_none() {
+                        pending.push(async move { (gid, Self::lookup(api, gid, user).await) });
+                    }
+                }
+                while let Some((gid, ok)) = pending.next().await {
+                    unsure |= ok.is_none();
+                    self.record_member(gid, user, now, ok);
+                }
+                chosen = (group.iter().map(|(g, _)| *g))
+                    .find(|&g| self.cached_member(g, user, now) == Some(true));
+                if chosen.is_some() {
                     break;
                 }
+            }
+            if chosen.is_none() && unsure {
+                return Ok(Home::Unsure);
             }
         }
         let Some(gid) = chosen else {
             if self.notices.get(&user).is_some_and(|t| *t + 3600. > now) {
-                return Ok((None, None));
+                return Ok(Home::Nowhere(None));
             }
             self.notices.insert(user, now);
-            return Ok((None,Some("暂时没有找到我们共同加入、允许私信的服务器。可以在服务器里用 `/ds-dm 服务器` 选择。".into())));
+            return Ok(Home::Nowhere(Some("暂时没有找到我们共同加入、允许私信的服务器。可以在服务器里用 `/ds-dm 服务器` 选择。".into())));
         };
         let changed = old.is_some_and(|g| g != gid);
         let first = prev.is_none_or(|(_, channel)| channel.is_none());
@@ -441,7 +517,7 @@ impl State {
         {
             note.push_str("\n可用 `/ds-dm 记忆` 查看和管理自己的私信记忆。");
         }
-        Ok((Some(gid), (!note.is_empty()).then_some(note)))
+        Ok(Home::Bound(gid, (!note.is_empty()).then_some(note)))
     }
 
     fn revoke_member_notices(&mut self, gid: u64, user: u64) {
@@ -505,7 +581,6 @@ impl State {
         if kind == "DISCONNECTED" {
             self.online = false;
             self.notice_windows.clear();
-            self.members.clear();
             self.probes.clear();
             return Ok(());
         }
@@ -516,18 +591,26 @@ impl State {
         if kind == "READY" {
             self.notice_windows.clear();
             self.bot = data["user"].take();
+            // 新会话会重新发来每个服务器的快照。到之前先记着频道的位置，等快照到了再对照，
+            // 正在进行的回复和还没回答的点名不因为重连丢掉。只清掉已经不在的服务器。
             self.unavailable = rows(&data["guilds"]).filter_map(|v| id(&v["id"])).collect();
             self.guilds.clear();
-            self.members.clear();
             self.probes.clear();
             self.cache.clear();
             self.name_windows.clear();
             self.order.clear();
-            for cid in self.channels.keys().copied().collect::<Vec<_>>() {
+            self.asked.clear();
+            let gone = (self.channels.iter())
+                .filter(|(_, p)| !self.unavailable.contains(&p.guild_id))
+                .map(|(&cid, _)| cid)
+                .collect::<Vec<_>>();
+            for cid in gone {
                 self.remove_channel(cid, e)?;
             }
-            for &cid in self.homes.keys() {
-                e.suspend(cid);
+            for (&cid, (_, gid)) in &self.homes {
+                if !self.unavailable.contains(gid) {
+                    e.suspend(cid);
+                }
             }
             self.online = true;
             return Ok(());
@@ -545,12 +628,19 @@ impl State {
                 }
                 self.guilds.insert(gid, data);
             }
+            "GUILD_DELETE" | "GUILD_CREATE" if data["unavailable"] == true => {
+                // Discord 那边暂时出故障，不是被移出。先别发，位置和没回答的点名都留着。
+                self.unavailable.insert(gid);
+                self.guilds.remove(&gid);
+                self.probes.retain(|&(g, _), _| g != gid);
+                self.notice_windows.retain(|cid, _| {
+                    self.homes.get(cid).is_none_or(|h| h.1 != gid)
+                        && self.channels.get(cid).is_none_or(|p| p.guild_id != gid)
+                });
+                return Ok(());
+            }
             "GUILD_DELETE" | "GUILD_CREATE" => {
-                if data["unavailable"] == true {
-                    self.unavailable.insert(gid);
-                } else {
-                    self.unavailable.remove(&gid);
-                }
+                self.unavailable.remove(&gid);
                 self.guilds.remove(&gid);
                 self.members.retain(|&(g, _), _| g != gid);
                 self.probes.retain(|&(g, _), _| g != gid);
@@ -573,6 +663,7 @@ impl State {
                             .and_then(|v| v.iter_mut().find(|m| id(&m["user"]["id"]) == Some(user)))
                         {
                             me["roles"] = data["roles"].take();
+                            me["nick"] = data["nick"].take();
                         }
                     }
                 }
@@ -596,6 +687,19 @@ impl State {
                         for key in ["name", "owner_id", "roles", "emojis", "stickers"] {
                             if !data[key].is_null() {
                                 g[key] = data[key].take();
+                            }
+                        }
+                        return self.refresh(gid, e);
+                    }
+                    // 刚能看到某个频道时，把里面的帖子一次补齐。
+                    "THREAD_LIST_SYNC" => {
+                        if let (Some(known), Value::Array(listed)) =
+                            (g["threads"].as_array_mut(), data["threads"].take())
+                        {
+                            for thread in listed {
+                                let cid = id(&thread["id"]);
+                                known.retain(|t| id(&t["id"]) != cid);
+                                known.push(thread);
                             }
                         }
                         return self.refresh(gid, e);

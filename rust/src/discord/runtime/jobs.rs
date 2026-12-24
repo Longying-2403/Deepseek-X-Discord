@@ -24,6 +24,29 @@ async fn until_stop<T>(
     }
 }
 
+/// 办事期间一直显示“正在输入”。没人叫它时不显示，还没决定要不要说话。
+async fn while_typing<T>(
+    api: &impl Api,
+    channel: u64,
+    on: bool,
+    live: impl Fn() -> bool,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    let mut timer = tokio::time::interval(Duration::from_secs(8));
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = timer.tick(), if on && live() => {
+                tokio::select! {
+                    result = &mut work => return result,
+                    _ = delivery::typing(api, channel) => {}
+                }
+            }
+        }
+    }
+}
+
 pub(super) enum Deferred<'a> {
     Next(Step<'a>),
     Receipt(DispatchGuard, Box<Done<'a>>),
@@ -31,6 +54,9 @@ pub(super) enum Deferred<'a> {
 
 pub(super) enum Done<'a> {
     Cancelled,
+    /// 还没提交就作废了。点名还在队列里，马上按现在的情况重新开始。
+    Dropped(u64),
+    Channel(u64, Option<Value>),
     Upload(uploads::Progress),
     Verify(DispatchGuard, Box<Done<'a>>),
     // 已提交的模型调用仍须交还引擎结算。未派发的请求没有回执。
@@ -70,17 +96,19 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     fn protected(&self, guard: DispatchGuard, work: impl Future<Output = Result<Done<'a>>> + 'a) {
         let (api, db) = (self.api.clone(), self.db);
         let mut stop = self.stopping.subscribe();
+        let known = self.confirmed(&guard);
         self.jobs.push(Box::pin(async move {
             if !guard.current(db) {
-                return Ok(Done::Cancelled);
+                return Ok(Done::Dropped(guard.channel()));
             }
             if let Some((user, gid)) = guard.home() {
                 let Some(ok) = until_stop(&mut stop, State::lookup(&api, gid, user)).await else {
                     return Ok(Done::Cancelled);
                 };
                 if !guard.current(db) {
-                    return Ok(Done::Cancelled);
+                    return Ok(Done::Dropped(guard.channel()));
                 }
+                let ok = ok.or(known);
                 if ok != Some(true) {
                     return Ok(Done::Denied(guard, ok, None));
                 }
@@ -97,6 +125,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }));
     }
 
+    /// 十分钟内确认过还在。一时问不到 Discord 时照样算数，不因为一次查询失败丢掉回复。
+    fn confirmed(&self, guard: &DispatchGuard) -> Option<bool> {
+        let (user, gid) = guard.home()?;
+        self.state.cached_member(gid, user, now()).filter(|ok| *ok)
+    }
+
     fn deny_member(&mut self, guard: &DispatchGuard, ok: Option<bool>, at: f64) {
         let cid = guard.channel();
         if let Some((user, gid)) = guard.home()
@@ -104,8 +138,10 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             && guard.current(self.db)
         {
             self.state.record_member(gid, user, at, ok);
-            // 不改变持久化归属和历史，也不让不确定的结果产生新一轮请求。
-            self.engine.suspend(cid);
+            // 不改变持久化归属和历史。只是问不到的，点名留着，确认以后再答。
+            if ok == Some(false) || *self.stopping.borrow() {
+                self.engine.suspend(cid);
+            }
         }
     }
 
@@ -128,16 +164,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         result
     }
 
+    /// 假装打字的时候也显示“正在输入”。
     fn waiting(&mut self, mut out: Box<Outbox>) {
         if let Some(delay) = out.take_delay() {
             let mut stop = self.stopping.subscribe();
+            let api = self.api.clone();
             self.jobs.push(Box::pin(async move {
                 if delay > 0. {
-                    until_stop(
-                        &mut stop,
-                        tokio::time::sleep(Duration::from_secs_f64(delay)),
-                    )
-                    .await;
+                    let (cid, guard, on) = (out.channel(), out.guard(), out.is_message());
+                    let pause = tokio::time::sleep(Duration::from_secs_f64(delay));
+                    let shown = while_typing(&api, cid, on, || guard.live(), pause);
+                    until_stop(&mut stop, shown).await;
                 }
                 Ok(Done::Ready(out))
             }));
@@ -145,7 +182,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     }
     // 同一 Gateway 会话才可续发。长期断线时连仍在等待限流、打字或模型的旧授权也撤销。
     pub(super) fn discard_deferred(&mut self, at: f64) -> Result<()> {
-        if self.disconnected_at.take().is_some() {
+        // 只是个别服务器出故障时，别的服务器的回复不受影响。
+        if self.disconnected_at.take().is_some() && !self.state.online {
             self.engine.expire_session();
         }
         let mut result = Ok(());
@@ -160,7 +198,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         result
     }
 
-    fn expire_deferred(&mut self, at: f64) -> Result<()> {
+    pub(super) fn expire_deferred(&mut self, at: f64) -> Result<()> {
         let limit = self
             .cfg
             .engine
@@ -177,13 +215,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
 
     pub(super) fn resume_deferred(&mut self, at: f64) -> Result<()> {
         self.expire_deferred(at)?;
-        self.disconnected_at = None;
+        let since = self.disconnected_at.take();
         let mut result = Ok(());
         for pending in std::mem::take(&mut self.deferred) {
             result = result.and(match pending {
                 Deferred::Next(step) => self.enqueue(step),
                 Deferred::Receipt(guard, done) => self.verify_receipt(guard, done, at),
             });
+        }
+        // 还有服务器的快照没到：剩下的接着等，期限仍从断线时算起。
+        if !self.deferred.is_empty() {
+            self.disconnected_at = since.or(Some(at));
         }
         result
     }
@@ -192,21 +234,26 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if !guard.current(self.db) {
             return self.completed(*done, at);
         }
+        if self.state.paused(guard.channel())
+            || !self.state.online && self.disconnected_at.is_some()
+        {
+            self.disconnected_at.get_or_insert(at);
+            self.deferred.push(Deferred::Receipt(guard, done));
+            return Ok(());
+        }
         if !self.state.online {
-            if self.disconnected_at.is_some() {
-                self.deferred.push(Deferred::Receipt(guard, done));
-                return Ok(());
-            }
             return self.completed(Done::Denied(guard, None, Some(done)), at);
         }
         let (user, gid) = guard.home().ok_or(Error::InvalidQuery)?;
+        let known = self.confirmed(&guard);
         let api = self.api.clone();
         let mut stop = self.stopping.subscribe();
         let link = std::rc::Rc::downgrade(&self.connection);
         self.jobs.push(Box::pin(async move {
+            // 停机时没等到结果就不算确认过，免得写进记录却发不出去。
             let ok = until_stop(&mut stop, State::lookup(&api, gid, user))
                 .await
-                .flatten();
+                .and_then(|ok| ok.or(known));
             if link.strong_count() == 0 && ok != Some(false) {
                 return Ok(Done::Verify(guard, done));
             }
@@ -230,8 +277,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             Step::Send(out) => out.guard(),
         };
         let cid = guard.channel();
+        let paused = self.state.paused(cid);
         if *self.stopping.borrow()
-            || !self.in_scope(cid)
+            || !paused && !self.in_scope(cid)
             || !guard.current(self.db)
             || self.state.homes.get(&cid).copied() != guard.home()
             || !self.state.online && self.disconnected_at.is_none()
@@ -241,7 +289,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             }
             return Ok(());
         }
-        if !self.state.online {
+        if paused || !self.state.online {
+            self.disconnected_at.get_or_insert_with(now);
             self.deferred.push(Deferred::Next(step));
             return Ok(());
         }
@@ -249,10 +298,13 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         match step {
             Step::Idle | Step::WaitUntil(_) => {}
             Step::Tools(task) => {
-                self.protected(
-                    guard,
-                    async move { Ok(Done::Tools(task.run(svc, now).await?)) },
-                );
+                let api = self.api.clone();
+                self.protected(guard.clone(), async move {
+                    let on = task.mode() == Mode::Mention;
+                    let live = || guard.live();
+                    let ready = while_typing(&api, cid, on, live, task.run(svc, now)).await;
+                    Ok(Done::Tools(ready?))
+                });
             }
             Step::Request(req) => {
                 let api = self.api.clone();
@@ -267,19 +319,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                             &req.hold,
                             now,
                         );
-                        tokio::pin!(request);
-                        let mut timer = tokio::time::interval(Duration::from_secs(8));
-                        loop {
-                            tokio::select! {
-                                result=&mut request=>break result,
-                                _=timer.tick(),if req.mode()==Mode::Mention && guard.live()=>{
-                                    tokio::select!{
-                                        result=&mut request=>break result,
-                                        _=delivery::typing(&api,req.channel())=>{}
-                                    }
-                                }
-                            }
-                        }
+                        let on = req.mode() == Mode::Mention;
+                        while_typing(&api, cid, on, || guard.live(), request).await
                     };
                     Ok(Done::Chat(req, result))
                 });
@@ -314,6 +355,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 self.state.own.insert(mid);
             }
             Done::Cancelled | Done::Sent(None) => {}
+            Done::Dropped(cid) => self.start(cid, at)?,
+            Done::Channel(cid, found) => {
+                if let Some(channel) = found
+                    && id(&channel["id"]) == Some(cid)
+                    && let Some(gid) = id(&channel["guild_id"])
+                    && self.accepts_guild(gid)
+                    && self.accepts_channel(cid)
+                {
+                    self.state.adopt(gid, channel, &mut self.engine)?;
+                }
+            }
             Done::Verify(guard, done) => self.verify_receipt(guard, done, at)?,
             Done::Denied(guard, ok, receipt) => {
                 self.deny_member(&guard, ok, at);
@@ -327,12 +379,14 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     .finish_probe(&mut self.engine, gid, user, start, ok)
             }
             Done::Chat(req, res) => {
+                let cid = req.channel();
                 let step = self.engine.finish(req, res, at)?;
-                self.enqueue(step)?;
+                self.proceed(cid, step, at)?;
             }
             Done::Tools(ready) => {
+                let cid = ready.channel();
                 let step = self.engine.finish_tools(ready, at)?;
-                self.enqueue(step)?;
+                self.proceed(cid, step, at)?;
             }
             Done::Maintenance(task, res) => {
                 if let Some(next) = self.engine.finish_maintenance(*task, res, at)?
@@ -341,7 +395,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     self.maintain(next);
                 }
             }
-            Done::Ready(out) if !self.state.online => {
+            Done::Ready(out) if !self.state.online || self.state.paused(out.channel()) => {
                 self.enqueue(Step::Send(*out))?;
             }
             Done::Ready(mut out) => {
@@ -354,12 +408,13 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 }
                 if let Some((user, gid)) = guard.home() {
                     let api = self.api.clone();
+                    let known = self.confirmed(&guard);
                     let mut stop = self.stopping.subscribe();
                     let link = std::rc::Rc::downgrade(&self.connection);
                     self.jobs.push(Box::pin(async move {
                         let ok = until_stop(&mut stop, State::lookup(&api, gid, user))
                             .await
-                            .flatten();
+                            .and_then(|ok| ok.or(known));
                         if link.strong_count() == 0 {
                             return Ok(Done::Ready(out));
                         }
@@ -399,9 +454,22 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         Ok(())
     }
+    /// 作废的那一轮把点名留了下来：马上按新的内容重新回答，不等下一次定时检查。
+    fn proceed(&mut self, cid: u64, step: Step<'a>, at: f64) -> Result<()> {
+        let idle = matches!(step, Step::Idle);
+        self.enqueue(step)?;
+        if idle {
+            self.start(cid, at)?;
+        }
+        Ok(())
+    }
+
     // 成员查询后回到事件循环，逐段取件。REST 等待限流结束后还要再查一次。
     fn dispatch(&mut self, mut out: Box<Outbox>) -> Result<()> {
         let cid = out.channel();
+        if !self.state.online || self.state.paused(cid) {
+            return self.enqueue(Step::Send(*out));
+        }
         let guard = out.guard();
         if *self.stopping.borrow()
             || !self.permitted(cid)
@@ -472,6 +540,14 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             let r = task.reminder();
             let cid = r.channel_id as u64;
             let Some((gid, owner)) = self.state.location(cid) else {
+                // 设提醒的帖子归档以后不在快照里。查到以后，下一次检查就能发。
+                if !r.private && self.accepts_channel(cid) && self.state.should_ask(cid, at) {
+                    let api = self.api.clone();
+                    self.background(async move {
+                        let path = format!("/channels/{cid}");
+                        Ok(Done::Channel(cid, api.call("GET", &path, None).await.ok()))
+                    });
+                }
                 continue;
             };
             // 私人提醒固定收件人和原私信频道，授权跟随当前归属。群提醒仍绑定原服。
@@ -569,9 +645,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 }
             }
         }
+        self.expire_deferred(at)?;
         if !self.state.online {
-            return self.expire_deferred(at);
+            return Ok(());
         }
+        self.wake(at)?;
+        self.retry_dms(at).await?;
         if at - self.last_prune >= 60. {
             self.engine.housekeep(at)?;
             self.state.prune(at);

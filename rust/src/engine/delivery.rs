@@ -121,6 +121,16 @@ impl Outbox {
             .map(|item| item.delay)
     }
 
+    /// 下一项是要打字、要发图的消息，不是表情或提醒卡。
+    pub(crate) fn is_message(&self) -> bool {
+        self.queue.front().is_some_and(|item| {
+            !matches!(
+                item.message,
+                Outgoing::React { .. } | Outgoing::Card { .. }
+            )
+        })
+    }
+
     /// 每段只模拟一次打字。完成等待后断线重连时直接复核授权。
     pub(crate) fn take_delay(&mut self) -> Option<f64> {
         self.queue

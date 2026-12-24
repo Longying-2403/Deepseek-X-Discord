@@ -168,7 +168,9 @@ async fn background_sensitive_addition_revokes_earlier_excerpts_before_delivery(
     assert!(mem.dm_entries(11)?[0].sensitive);
     app.mock.paused.release.notify_one();
     bot.drain().await?;
-    assert!(app.mock.sent("/channels/100/messages").is_empty());
+    // 旧结果不发，也不能不吭声：马上照撤回以后的内容重新问。
+    assert!(!latest(&app).contains(NOTE));
+    assert_eq!(app.mock.sent("/channels/100/messages").len(), 1);
     ask(&app, &mut bot, 1).await?;
     assert!(!latest(&app).contains(NOTE));
     Ok(())
@@ -291,7 +293,7 @@ async fn cross_server_alone_never_allows_dm_recents_and_a_group_requires_both_gu
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn new_confidentiality_request_or_deleted_source_stops_an_in_flight_guild_reply() -> Test {
+async fn new_confidentiality_request_or_deleted_source_replaces_an_in_flight_guild_reply() -> Test {
     for revoke in ["delete", "secret", "setting", "home"] {
         let app = setup()?;
         let svc = app.services();
@@ -326,11 +328,12 @@ async fn new_confidentiality_request_or_deleted_source_stops_an_in_flight_guild_
         }
         app.mock.paused.release.notify_one();
         bot.drain().await?;
-        assert!(
-            app.mock.sent("/channels/100/messages").is_empty(),
-            "{revoke}"
-        );
-        assert!(app.db.record_turns(100)?.is_empty(), "{revoke}");
+        assert!(!latest(&app).contains(NOTE), "{revoke}");
+        let sent = app.mock.sent("/channels/100/messages");
+        assert_eq!(sent.len(), 1, "{revoke}：叫它的人要有回话");
+        let turns = app.db.record_turns(100)?;
+        assert_eq!(turns.len(), 2, "{revoke}");
+        assert!(!turns[0].content.to_string().contains(NOTE), "{revoke}");
     }
     Ok(())
 }

@@ -162,6 +162,9 @@ impl<'a> Task<'a> {
     pub fn channel(&self) -> u64 {
         self.round.lease.room.id
     }
+    pub fn mode(&self) -> Mode {
+        self.round.mode
+    }
 
     pub(crate) fn guard(&self) -> DispatchGuard {
         self.round.lease.guard()

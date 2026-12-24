@@ -86,7 +86,10 @@ async fn no_replacement_or_uncertain_membership_preserves_home_and_history() -> 
         *app.mock.primary.borrow_mut() = None;
         bot.event(event("MESSAGE_CREATE", dm(513)), app.at + 10.)
             .await?;
-        assert_eq!(bot.engine.pending(900).len(), 1);
+        // 当时问不到的那条没有丢，确认以后按先后一起处理。
+        bot.tick(app.at + 40.).await?;
+        let kept = if err.status == Some(503) { 2 } else { 1 };
+        assert_eq!(bot.engine.pending(900).len(), kept);
     }
     Ok(())
 }
@@ -179,7 +182,7 @@ fn outcomes(db: &Store) -> rusqlite::Result<Vec<String>> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn revocation_during_first_membership_check_blocks_model_and_usage() -> Test {
+async fn deletion_during_first_membership_check_blocks_model_and_usage() -> Test {
     for delete in [true, false] {
         let app = App::new()?;
         let svc = app.services();
@@ -195,7 +198,6 @@ async fn revocation_during_first_membership_check_blocks_model_and_usage() -> Te
             )
             .await?;
         } else {
-            // 即使设置最终恢复，也不能复活先前排队的请求。
             for enabled in [false, true] {
                 bot.engine
                     .settings
@@ -204,16 +206,18 @@ async fn revocation_during_first_membership_check_blocks_model_and_usage() -> Te
         }
         app.mock.paused.release.notify_one();
         bot.drain().await?;
-        assert!(app.mock.prompts.borrow().is_empty());
-        assert!(outcomes(&app.db)?.is_empty());
-        assert!(app.db.record_turns(900)?.is_empty());
-        assert!(app.mock.sent("/channels/900/messages").is_empty());
+        // 删了就不答。只是设置关了又开，照现在的设置重新开始，不能丢掉。
+        let expected = usize::from(!delete);
+        assert_eq!(app.mock.prompts.borrow().len(), expected);
+        assert_eq!(outcomes(&app.db)?.len(), expected);
+        assert_eq!(app.db.record_turns(900)?.len(), expected * 2);
+        assert_eq!(app.mock.sent("/channels/900/messages").len(), expected);
     }
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn temporary_failure_after_generation_preserves_binding_and_previous_history() -> Test {
+async fn temporary_failure_after_generation_still_delivers_the_reply() -> Test {
     let app = App::new()?;
     let svc = app.services();
     let mut bot = queued_dm(&app, &svc).await?;
@@ -229,12 +233,11 @@ async fn temporary_failure_after_generation_preserves_binding_and_previous_histo
     });
     app.mock.paused.release.notify_one();
     bot.drain().await?;
+    // 刚确认过他还在，一次查询失败不能让回复消失。
     assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
-    assert!(app.db.record_turns(900)? == history);
-    assert_eq!(app.mock.sent("/channels/900/messages").len(), 1);
-    let rows = outcomes(&app.db)?;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows.iter().filter(|s| *s == "discarded").count(), 1);
+    assert_eq!(app.db.record_turns(900)?.len(), 4);
+    assert_eq!(app.mock.sent("/channels/900/messages").len(), 2);
+    assert_eq!(outcomes(&app.db)?, ["reply", "reply"]);
     Ok(())
 }
 

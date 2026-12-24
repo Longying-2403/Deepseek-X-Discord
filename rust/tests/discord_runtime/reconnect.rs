@@ -254,7 +254,8 @@ async fn dm_waiting_for_rate_limit_rechecks_membership_after_resume() -> Test {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn expired_session_new_ready_or_shutdown_cancels_the_unsent_confirmation() -> Test {
+async fn expired_session_or_shutdown_cancels_the_unsent_confirmation_but_a_new_session_sends_it() -> Test
+{
     for end in ["expired", "ready", "shutdown"] {
         let app = app()?;
         let svc = app.services();
@@ -280,8 +281,15 @@ async fn expired_session_new_ready_or_shutdown_cancels_the_unsent_confirmation()
             "ready" => {
                 let ready = json!({"user":{"id":"999","bot":true},"guilds":[{"id":"1"}]});
                 bot.event(event("READY", ready), now()).await?;
+                bot.drain().await?;
+                // 服务器的快照还没到，先等着。
+                assert!(app.mock.sent(POSTS).is_empty());
                 bot.event(event("GUILD_CREATE", guild(1)), now()).await?;
                 bot.drain().await?;
+                assert_eq!(app.db.reminder(id)?.unwrap().status, "pending");
+                assert_eq!(app.mock.sent(POSTS).len(), 1);
+                one_model_call(&app)?;
+                continue;
             }
             _ => bot.shutdown().await?,
         }

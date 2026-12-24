@@ -5,16 +5,19 @@ mod tests;
 
 use rate::{Limits, Route};
 use reqwest::{
-    Client, Method, Response, Url,
+    Client, Method, Response, StatusCode, Url,
     header::{AUTHORIZATION, HeaderValue},
     multipart::{Form, Part},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fmt, sync::Arc, time::Duration};
 
 const API: &str = "https://discord.com/api/v10";
 const AGENT: &str = "DiscordBot (https://github.com/Longying-2403/Deepseek-X-Discord, 3.1.0)";
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// 被限流的请求肯定没办，等到时间再发。没等到回执的只重发不会办两次的那几种。
+const MAX_LIMITED: u32 = 5;
+const MAX_UNCERTAIN: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiscordError {
@@ -187,8 +190,8 @@ impl Rest {
         &self,
         method: Method,
         path: &str,
-        body: Option<Value>,
-        file: Option<Form>,
+        mut body: Option<Value>,
+        file: Option<(&str, Vec<u8>)>,
         valid: impl Fn() -> bool,
     ) -> Result<Value, DiscordError> {
         if !valid() {
@@ -201,38 +204,82 @@ impl Rest {
             None => url,
         };
         let route = Route::new(method.as_str(), path);
-        let mut request = self.client.request(method, url);
-        if route.authorized() {
-            request = request.header(AUTHORIZATION, self.auth.clone());
-        }
-        if let Some(form) = file {
-            request = request.multipart(form);
-        } else if let Some(json) = body {
-            request = request.json(&json);
-        }
-        // 独立的路由排队。禁止对超时或拒绝的写入进行透明重放。
-        let _slot = self.limits.acquire(&route).await?;
-        // 等待限流时可能收到撤回或换服。提交后继续读取回执，不再取消请求。
-        if !valid() {
-            return Err(DiscordError::default());
-        }
-        let response = request.send().await.map_err(|_| DiscordError::default())?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let data = read_json(response).await;
-        self.limits
-            .observe(&route, status.as_u16(), &headers, data.as_ref())
-            .await;
-        if status.is_success()
-            && let Some(data) = data
+        if route.sends_message()
+            && let Some(message) = body.as_mut().and_then(Value::as_object_mut)
         {
-            return Ok(data);
+            // 每条消息带一个编号。没等到回执时用同一个编号重发，Discord 认得出是同一条，不会发两遍。
+            let nonce = format!("{:016x}", rand::random::<u64>());
+            message.insert("nonce".into(), nonce.into());
+            message.insert("enforce_nonce".into(), true.into());
         }
-        Err(DiscordError {
-            status: Some(status.as_u16()),
-            code: data.as_ref().and_then(|v| v["code"].as_u64()),
-        })
+        let repeatable =
+            method != Method::POST || route.sends_message() || path == "/users/@me/channels";
+        let (mut limited, mut uncertain) = (0, 0);
+        loop {
+            let mut request = self.client.request(method.clone(), url.clone());
+            if route.authorized() {
+                request = request.header(AUTHORIZATION, self.auth.clone());
+            }
+            request = match (&file, &body) {
+                (Some((name, bytes)), body) => {
+                    request.multipart(form(name, bytes.clone(), body.as_ref())?)
+                }
+                (None, Some(json)) => request.json(json),
+                (None, None) => request,
+            };
+            // 每个路由单独排队。等待限流时可能收到撤回或换服，提交之前再核对一次。
+            let slot = self.limits.acquire(&route).await?;
+            if uncertain == 0 && !valid() {
+                return Err(DiscordError::default());
+            }
+            let (status, error) = match request.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    let headers = response.headers().clone();
+                    let data = read_json(response).await;
+                    self.limits
+                        .observe(&route, status.as_u16(), &headers, data.as_ref())
+                        .await;
+                    let code = data.as_ref().and_then(|v| v["code"].as_u64());
+                    if status.is_success()
+                        && let Some(data) = data
+                    {
+                        return Ok(data);
+                    }
+                    let error = DiscordError {
+                        status: Some(status.as_u16()),
+                        code,
+                    };
+                    (Some(status), error)
+                }
+                Err(_) => (None, DiscordError::default()),
+            };
+            drop(slot);
+            if status == Some(StatusCode::TOO_MANY_REQUESTS) && limited < MAX_LIMITED {
+                limited += 1;
+                continue;
+            }
+            let lost = status.is_none_or(|s| s.is_server_error());
+            if !lost || !repeatable || uncertain >= MAX_UNCERTAIN {
+                return Err(error);
+            }
+            tokio::time::sleep(RETRY_AFTER * (1 + 2 * uncertain)).await;
+            uncertain += 1;
+        }
     }
+}
+
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+fn form(name: &str, bytes: Vec<u8>, body: Option<&Value>) -> Result<Form, DiscordError> {
+    let part = Part::bytes(bytes)
+        .file_name(name.to_owned())
+        .mime_str("application/octet-stream")
+        .map_err(|_| DiscordError::invalid())?;
+    let body = body.cloned().unwrap_or_else(|| json!({}));
+    Ok(Form::new()
+        .text("payload_json", body.to_string())
+        .part("files[0]", part))
 }
 
 impl Api for Rest {
@@ -287,14 +334,8 @@ impl Api for Rest {
         {
             return Err(DiscordError::invalid());
         }
-        let part = Part::bytes(bytes)
-            .file_name(filename.to_owned())
-            .mime_str("application/octet-stream")
-            .map_err(|_| DiscordError::invalid())?;
-        let form = Form::new()
-            .text("payload_json", body.to_string())
-            .part("files[0]", part);
-        self.execute(Method::POST, path, None, Some(form), valid)
+        let file = Some((filename, bytes));
+        self.execute(Method::POST, path, Some(body), file, valid)
             .await
     }
 }

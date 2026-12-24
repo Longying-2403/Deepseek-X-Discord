@@ -318,6 +318,11 @@ pub struct Prepared<'a> {
     task: Box<Task<'a>>,
     news: Option<(String, String)>,
 }
+impl Prepared<'_> {
+    pub fn channel(&self) -> u64 {
+        self.task.channel()
+    }
+}
 
 impl<'a> Engine<'a> {
     pub fn with_tools(mut self, services: &Services<'_, impl Http>) -> Self {
