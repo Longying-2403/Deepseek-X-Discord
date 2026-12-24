@@ -57,6 +57,7 @@ pub(super) enum Done<'a> {
     /// 还没提交就作废了。点名还在队列里，马上按现在的情况重新开始。
     Dropped(u64),
     Channel(u64, Option<Value>),
+    Voice(StdResult<mpsc::Sender<Value>, String>),
     Upload(uploads::Progress),
     Verify(DispatchGuard, Box<Done<'a>>),
     // 已提交的模型调用仍须交还引擎结算。未派发的请求没有回执。
@@ -356,6 +357,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             }
             Done::Cancelled | Done::Sent(None) => {}
             Done::Dropped(cid) => self.start(cid, at)?,
+            Done::Voice(result) => {
+                if let Some(voice) = &self.services.voice {
+                    voice.restarted(result, at);
+                }
+            }
             Done::Channel(cid, found) => {
                 if let Some(channel) = found
                     && id(&channel["id"]) == Some(cid)
@@ -651,12 +657,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if *self.stopping.borrow() {
             return Ok(());
         }
-        if let Some(v) = &self.services.voice {
-            for (cid, text) in v.tick(at) {
-                if self.channel_enabled(cid)? {
-                    self.note(cid, text);
-                }
-            }
+        self.music_events(at)?;
+        if let Some(voice) = &self.services.voice
+            && let Some(work) = voice.restart(at)
+        {
+            self.jobs
+                .push(Box::pin(async move { Ok(Done::Voice(work.await)) }));
         }
         self.expire_deferred(at)?;
         if !self.state.online {

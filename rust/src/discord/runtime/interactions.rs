@@ -1,5 +1,7 @@
 //! 交互令牌只用于这一次回调或编辑原回复，不进聊天记录、确认状态或日志。
 use super::*;
+use crate::actions::{MusicOp, Removal};
+use crate::voice::Ask;
 use crate::discord::{
     admin::AdminInput,
     announce::{self, Plan},
@@ -180,6 +182,82 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         Ok(None)
     }
 
+    /// 点歌的结果大家都看得到。找歌、进语音频道要几秒，先回一个“正在想”，办完再换成结果。
+    fn music_command(&mut self, i: &Interaction, token: &str) -> Result<Option<Value>> {
+        let list = i.kind == 4;
+        let refuse = |text: String| {
+            Ok(Some(if list {
+                commands::choices(vec![])
+            } else {
+                reply(text)
+            }))
+        };
+        let (Some(guild), Some(voice)) = (i.guild, self.services.voice.clone()) else {
+            let why = self.services.music_problem();
+            return refuse(format!("点歌没有启用：{why}"));
+        };
+        // 管理员不让它在这里说话以后，一起听歌的人仍然能叫停。
+        let stop = i.path == "停止" && voice.listens_with(guild, i.user);
+        if !self.channel_enabled(i.channel)? && !stop {
+            return refuse("这个频道不在它回应的区域里，换个频道点歌。".into());
+        }
+        let typed = i.options["歌"].as_str().unwrap_or_default().trim().to_owned();
+        let (api, iid, token) = (self.api.clone(), i.id, token.to_owned());
+        let callback = format!("/interactions/{iid}/{token}/callback");
+        if list {
+            self.background(async move {
+                let all = voice.choices(guild, &typed).await;
+                let all = all.into_iter().map(|(name, value)| json!({"name":name,"value":value}));
+                let body = commands::choices(all.collect());
+                let _ = api.call("POST", &callback, Some(body)).await;
+                Ok(Done::Sent(None))
+            });
+            return Ok(None);
+        }
+        let op = match i.path.as_str() {
+            "播放" => MusicOp::Play(typed),
+            "切歌" => MusicOp::Skip,
+            "暂停" => MusicOp::Pause,
+            "继续" => MusicOp::Resume,
+            "停止" => MusicOp::Stop,
+            "队列" => MusicOp::Queue,
+            "清空" => MusicOp::Clear,
+            "删除" if typed.is_empty() => MusicOp::Remove(Removal::Latest),
+            "删除" => MusicOp::Remove(Removal::Query(typed)),
+            _ => return refuse("请重新选择点歌命令。".into()),
+        };
+        let queue = op == MusicOp::Queue;
+        let ask = Ask {
+            user: i.user,
+            name: i.display_name.clone(),
+            said: String::new(),
+            op,
+        };
+        let channel = i.channel;
+        let original = format!(
+            "/webhooks/{}/{token}/messages/@original",
+            self.policy.application
+        );
+        self.background(async move {
+            if api
+                .call("POST", &callback, Some(json!({"type":5})))
+                .await
+                .is_err()
+            {
+                return Ok(Done::Sent(None));
+            }
+            let (texts, queued) = voice.request(guild, channel, &[ask], false).await;
+            let mut text: String = discord_safe(&texts.join("\n")).chars().take(1900).collect();
+            if queue && queued > 0 {
+                text.push_str("\n-# 删掉某一首：`/ds-music 删除`（会列出队列里的歌）；清空后面排着的：`/ds-music 清空`");
+            }
+            let body = json!({"content":text,"allowed_mentions":{"parse":[]}});
+            let _ = api.call("PATCH", &original, Some(body)).await;
+            Ok(Done::Sent(None))
+        });
+        Ok(None)
+    }
+
     async fn personal_guilds(
         &mut self,
         i: &Interaction,
@@ -243,18 +321,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 return self.announce(i, token, at).await;
             }
         }
-        if i.command == "ds-music"
-            && self.cfg.bot.music
-            && let Some(v) = &self.services.voice
-        {
-            if !self.channel_enabled(i.channel)? && !v.can_stop_here(i) {
-                return Ok(Some(if i.kind == 4 {
-                    commands::choices(vec![])
-                } else {
-                    reply("这个频道不在它回应的区域里，换个频道点歌。")
-                }));
-            }
-            return Ok(Some(v.slash(i, at)));
+        if i.command == "ds-music" {
+            return self.music_command(i, token);
         }
         let Some(candidates) = self.personal_guilds(i, at).await? else {
             return Ok(Some(reply(if i.path == "服务器" {

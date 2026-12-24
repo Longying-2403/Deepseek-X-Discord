@@ -469,7 +469,7 @@ pub fn personal(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Resul
         return Ok(Some(if i.kind == 4 {
             choices(Vec::new())
         } else {
-            reply("点歌没有启用，请检查测试语音频道和已授权的本地曲库。")
+            reply("点歌没有启用。")
         }));
     }
     if i.command == "ds-rp" {

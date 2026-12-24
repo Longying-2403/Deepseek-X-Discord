@@ -248,7 +248,7 @@ impl<'a> Task<'a> {
                 // 先核对当前对话的授权，再读取网络或附件，外部内容不能授权这一轮的操作。
                 let r = &mut self.round;
                 let mut done = Vec::new();
-                r.acted |= super::controls::execute(r, actions, &mut done, &clock).await;
+                r.acted |= super::controls::execute(r, actions, &mut done).await;
                 let mut plan = Plan::requested(r, &reader.web, actions);
                 let file_notes = std::mem::take(&mut plan.notes);
                 let wanted = plan.wanted;

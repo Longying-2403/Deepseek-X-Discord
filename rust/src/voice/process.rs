@@ -1,4 +1,4 @@
-//! 只有语音握手、DAVE 和音频编码在子进程中运行。绝不继承应用密钥或第二份 Discord 登录。
+//! 辅助进程的启动和收发。绝不继承应用密钥或第二份 Discord 登录。
 use crate::discord::gateway::Event;
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
@@ -9,16 +9,22 @@ use tokio::{
     time::timeout,
 };
 
+const MAX_LINE: usize = 1024 * 1024;
+
+/// 就绪以后返回发送端。缺东西、启动不了时返回说给人听的原因。
 pub(super) async fn launch(
     bot: u64,
-    root: Option<&Path>,
+    project: &Path,
+    cache: &Path,
     events: mpsc::Sender<Event>,
-) -> Result<mpsc::Sender<Value>, &'static str> {
+) -> Result<mpsc::Sender<Value>, String> {
     let python = std::env::var_os("DSBOT_TEST_PYTHON").unwrap_or_else(|| "python".into());
+    let absolute = |path: &Path| std::path::absolute(path).map_err(|_| "找不到项目目录".to_owned());
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B", "-X", "utf8", "-c", include_str!("worker.py")])
         .arg(bot.to_string())
-        .arg(root.unwrap_or_else(|| Path::new("")))
+        .arg(absolute(project)?)
+        .arg(absolute(cache)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -32,21 +38,21 @@ pub(super) async fn launch(
     }
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    let mut child = cmd.spawn().map_err(|_| "语音子进程无法启动")?;
-    let mut input = child.stdin.take().ok_or("无法向语音子进程写入")?;
-    let mut lines = BufReader::new(child.stdout.take().ok_or("无法读取语音子进程")?).lines();
-    let line = timeout(Duration::from_secs(15), lines.next_line())
+    let failed = || "辅助进程启动不了".to_owned();
+    let mut child = cmd.spawn().map_err(|_| failed())?;
+    let mut input = child.stdin.take().ok_or_else(failed)?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or_else(failed)?).lines();
+    let first = timeout(Duration::from_secs(60), lines.next_line())
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten();
-    if line
+        .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .is_none_or(|v| v["op"] != "ready")
-    {
-        return Err("语音依赖或曲库不可用，请检查 discord.py[voice]、FFmpeg 和曲库目录");
+        .ok_or_else(failed)?;
+    if first["op"] != "ready" {
+        return Err(first["reason"].as_str().map_or_else(failed, str::to_owned));
     }
-    let (tx, mut rx) = mpsc::channel::<Value>(128);
+    let (tx, mut rx) = mpsc::channel::<Value>(512);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -59,8 +65,8 @@ pub(super) async fn launch(
                 }
                 line=lines.next_line()=>{
                     let Ok(Some(line))=line else{break};
-                    if line.len()>4096{break}
-                    let Ok(data)=serde_json::from_str(&line)else{break};
+                    if line.len()>MAX_LINE{break}
+                    let Ok(data)=serde_json::from_str(&line)else{continue};
                     if events.send(Event{kind:"VOICE_WORKER".into(),data}).await.is_err(){break}
                 }
             }

@@ -1,4 +1,4 @@
-"""语音桥离线测试。使用 discord.py 的握手状态机，不连接 Discord，不启动音频编码。"""
+"""点歌辅助进程的离线测试。语音用 discord.py 的握手状态机，下载用替身，不连 Discord 和 B站，不启动音频编码。"""
 
 import asyncio
 import importlib.util
@@ -15,10 +15,14 @@ import discord
 from discord.gateway import DiscordVoiceWebSocket
 from discord.voice_state import VoiceConnectionState
 
-SOURCE = Path(__file__).resolve().parents[1] / "rust/src/voice/worker.py"
+from dsbot import music
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "rust/src/voice/worker.py"
 spec = importlib.util.spec_from_file_location("rust_voice_worker", SOURCE)
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
+worker.music, worker.MusicError, worker.VoiceNotReady = music, music.MusicError, music.VoiceNotReady
 
 
 class Socket:
@@ -55,8 +59,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         self.sockets = []
         self.allow_reconnect = asyncio.Event()
         self.decoder = MagicMock()
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.bridge = worker.Worker(42, self.root, self, discord.VoiceClient, self.decoder, self.emit)
+        self.bridge = worker.Worker(42, self, discord.VoiceClient, self.decoder, self.emit)
         self.addAsyncCleanup(self.bridge.close)
 
     async def ws_connect(self, url, **kwargs):
@@ -88,7 +91,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             while True:
                 for i, data in enumerate(self.events):
-                    if data["op"] == op and data["guild_id"] == gid:
+                    if data["op"] == op and data.get("guild_id", gid) == gid:
                         return self.events.pop(i)
                 await asyncio.sleep(0.01)
 
@@ -152,74 +155,190 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.expect("connected"))["channel_id"], 12)
         self.assertFalse(any(e["op"] == "disconnected" for e in self.events))
 
-    async def test_reject_foreign_endpoint_and_move(self):
+    async def test_foreign_endpoint_is_rejected_and_a_move_is_followed(self):
         await self.command("join", channel_id=10)
         await self.state()
         await self.server(endpoint="example.discord.media.other.invalid")
         await self.expect("disconnected")
         self.start_patch.assert_not_called()
-        await self.joined()
-        await self.state(channel=999)
+        voice = await self.joined()
+        await self.state(channel="999")  # 管理员把它拖到了别的语音频道
+        self.assertEqual(self.bridge.rooms[1].target, 999)
+        self.assertEqual(voice.channel.id, 999)
+        self.assertTrue(voice.is_connected())
+        await self.command("reset")
         await self.expect("disconnected")
         self.assertNotIn("fake-voice-token", json.dumps(self.events))
         self.assertFalse(self.bridge.rooms)
 
-    async def test_stop_ignores_stale_playback_callback(self):
-        voice = await self.joined()
-        (self.root / "本地.MP3").write_bytes(b"fixture")
-        with patch.object(voice, "play") as play, patch.object(voice, "pause") as pause, patch.object(voice, "resume") as resume:
-            await self.command("play", id=7, path="本地.MP3")
-            first = play.call_args.kwargs["after"]
-            stream = self.decoder.call_args.args[0]
-            self.assertIn("-protocol_whitelist pipe -f mp3", self.decoder.call_args.kwargs["before_options"])
-            self.assertTrue(self.decoder.call_args.kwargs["pipe"])
-            await self.command("pause")
-            await self.command("resume")
-            pause.assert_called_once()
-            resume.assert_called_once()
-            await self.command("stop")
-            await self.command("play", id=8, path="本地.MP3")
-            second = play.call_args.kwargs["after"]
-            await asyncio.to_thread(first, None)
-            self.assertTrue(stream.closed)
-            self.assertFalse(any(e["op"] == "ended" for e in self.events))
-            await asyncio.to_thread(second, RuntimeError("不得回显的解码错误"))
-            self.assertEqual(await self.expect("ended"), {"op": "ended", "guild_id": 1, "id": 8, "ok": False})
 
-    async def test_only_local_regular_files(self):
-        voice = await self.joined()
-        track = self.root / "file.mp3"
-        track.write_bytes(b"fixture")
-        unsafe = ["file.m3u8", "https://example.org/x.mp3", "../file.mp3", r"..\file.mp3", "-test.mp3",
-                  str(track), "file.mp3:ads", "file\n.mp3", ".private.mp3", "list.txt", "missing.webm"]
-        try:
-            (self.root / "sym.mp3").symlink_to(track)
-            unsafe.append("sym.mp3")
-        except OSError:
-            pass
-        if os.name == "posix":
-            (self.root / "hard.mp3").hardlink_to(track)
-            unsafe.extend(["hard.mp3", "file.mp3"])
-        with patch.object(voice, "play") as play:
-            for name in unsafe:
-                await self.command("play", id=9, path=name)
-                self.assertFalse((await self.expect("ended"))["ok"])
-            self.bridge.root = None
-            await self.command("play", id=10, path="file.mp3")
-            self.assertFalse((await self.expect("ended"))["ok"])
-            self.decoder.assert_not_called()
-            play.assert_not_called()
+class Songs:
+    """不碰网络的找歌、下载。"""
+
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.discarded = []
+
+    async def search(self, query, **_):
+        return await SOURCE_TYPE.search(self, query)
+
+    async def _call(self, func, query):
+        return [("https://www.bilibili.com/video/BV1xx411c7mD", f"{query} 自己搜到的")]
+
+    _bilisearch = None
+
+    async def resolve(self, url):
+        return music.Track(url=url, title=f"歌{url[-3:]}", uploader="某人", duration=61, info={})
+
+    async def download(self, track):
+        return f"{track.title}.m4a"
+
+    def discard(self, track):
+        self.discarded.append(track.path)
+
+
+class Player(Gateway):
+    """从 Rust 发来的一行到放出声音，再到回给 Rust 的结果。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        global SOURCE_TYPE
+        SOURCE_TYPE, _ = worker.source_type(self.bridge)
+        self.source = Songs(self.bridge)
+        self.bridge.player = music.MusicPlayer(self.source, worker.Voice(self.bridge), announce=self.bridge.say)
+        self.answers = []
+        await self.command("people", people=[[7, 10, False], [8, 11, False], [9, 10, True]])
+
+    def emit(self, op, **msg):
+        super().emit(op, **msg)
+        if op == "gateway" and msg["channel_id"] is not None:
+            asyncio.create_task(self.enter(msg["guild_id"], msg["channel_id"]))
+
+    async def enter(self, gid, cid):
+        await self.state(gid, str(cid))
+        await self.server(gid)
+
+    async def ask(self, *items, key=5, round=False, user=7):
+        items = [{"user_id": user, "name": "阿明", "query": "", "voice": {"id": 10, "name": "客厅", "problem": None}, **i}
+                 for i in items]
+        await self.command("request", key=key, channel_id=100, round=round, items=items)
+        done = await self.expect("done")
+        self.assertEqual(done["key"], key)
+        return done["texts"], done["queued"]
+
+    def playing(self):
+        """接管 discord.py 的播放，返回每次放的文件和放完时要调的函数。"""
+        plays = []
+
+        def play(voice, source, *, after):
+            plays.append((self.decoder.call_args.args[0], after))
+
+        self.enterContext(patch.object(discord.VoiceClient, "play", play))
+        self.enterContext(patch.object(discord.VoiceClient, "is_playing", lambda _: False))
+        return plays
+
+    async def test_a_link_is_played_then_the_next_one_and_the_status_is_reported(self):
+        plays = self.playing()
+        links = [f"https://www.bilibili.com/video/BV1xx411c7m{c}" for c in "DEF"]
+        texts, queued = await self.ask({"op": "play", "query": links[0]})
+        self.assertEqual((texts, queued), (["开始播放：《歌7mD》（UP主：某人） [1:01]"], 0))
+        self.assertEqual(plays[0][0], "歌7mD.m4a")
+        self.assertEqual(self.decoder.call_args.kwargs, {"bitrate": 128})
+        status = await self.expect("status")
+        self.assertIn("语音频道「客厅」正在放：《歌7mD》", status["text"])
+        texts, queued = await self.ask({"op": "play", "query": links[1]}, {"op": "queue", "sep": "；"}, round=True)
+        self.assertIn("加进队列了（前面还有 1 首）", texts[0])
+        self.assertIn("；1. 《歌7mE》", texts[1])
+        self.assertEqual(queued, 1)
+        # 放完一首自动接下一首，在频道里说一声。
+        await asyncio.to_thread(plays[0][1], None)
+        said = await self.expect("say")
+        self.assertEqual((said["channel_id"], said["text"][:5]), (100, "🎵 现在放"))
+        self.assertEqual(plays[1][0], "歌7mE.m4a")
+        self.assertIn("歌7mD.m4a", self.source.discarded)
+        # 删歌、切歌要在一起听的人才行。
+        texts, _ = await self.ask({"op": "skip"}, user=8)
+        self.assertIn("要在我放歌的「客厅」里才能操作", texts[0])
+        texts, _ = await self.ask({"op": "stop"})
+        self.assertIn("停了，我先离开语音频道", texts[0])
+        self.assertFalse(self.bridge.rooms)
+
+    async def test_numbers_in_one_round_refer_to_the_queue_at_its_start(self):
+        self.playing()
+        for c in "DEFG":
+            await self.ask({"op": "play", "query": f"BV1xx411c7m{c}"})
+        texts, queued = await self.ask({"op": "remove", "targets": ["1"]}, {"op": "remove", "targets": ["2"]}, round=True)
+        self.assertIn("歌7mE", texts[0])
+        self.assertIn("歌7mF", texts[1])
+        self.assertEqual(queued, 1)
+        await self.command("choices", key=6, typed="")
+        choices = (await self.expect("done"))["choices"]
+        self.assertEqual([c[0].split("（")[0] for c in choices], ["正在放：歌7mD", "1. 歌7mG"])
+
+    async def test_searching_by_name_goes_through_rust_and_respects_a_refusal(self):
+        self.playing()
+        task = asyncio.create_task(self.ask({"op": "play", "query": "周杰伦 晴天"}))
+        asked = await self.expect("search")
+        self.assertEqual({k: asked[k] for k in ("guild_id", "channel_id", "user_id", "query")},
+                         {"guild_id": 1, "channel_id": 100, "user_id": 7, "query": "周杰伦 晴天"})
+        found = [["https://example.org/x", "网页"], ["https://www.bilibili.com/video/BV1xx411c7mA", "晴天 翻唱"],
+                 ["https://www.bilibili.com/video/BV1xx411c7mB", "周杰伦《晴天》官方 MV"]]
+        await self.bridge.handle({"op": "found", "key": asked["key"], "results": found})
+        self.assertIn("歌7mB", (await task)[0][0])
+        task = asyncio.create_task(self.ask({"op": "play", "query": "没人听过的歌"}))
+        asked = await self.expect("search")
+        await self.bridge.handle({"op": "found", "key": asked["key"], "results": []})
+        self.assertIn("歌7mD", (await task)[0][0])  # 都没搜到：用 B站自己的搜索
+        task = asyncio.create_task(self.ask({"op": "play", "query": "再来一首"}))
+        asked = await self.expect("search")
+        await self.bridge.handle({"op": "found", "key": asked["key"], "refused": "今天的次数用完了"})
+        self.assertEqual((await task)[0], ["今天的次数用完了"])
+
+    async def test_a_channel_it_cannot_enter_is_explained(self):
+        item = {"op": "play", "query": "BV1xx411c7mD", "voice": {"id": 10, "name": "密室", "problem": "我没有进「密室」的权限"}}
+        texts, _ = await self.ask(item)
+        self.assertEqual(texts, ["我没有进「密室」的权限"])
+        texts, _ = await self.ask({"op": "play", "query": "BV1xx411c7mD"}, user=66)
+        self.assertIn("要先进一个语音频道", texts[0])
+        self.assertFalse(self.bridge.rooms)
+
+    async def test_a_miscopied_link_is_fixed_from_the_original_message(self):
+        self.playing()
+        texts, _ = await self.ask({"op": "play", "query": "BV1xx411c7mX", "said": "放 BV1xx411c7mD 吧"})
+        self.assertIn("歌7mD", texts[0])
+
+    async def test_it_leaves_when_nobody_listens(self):
+        self.playing()
+        clock = [0.0]
+        self.bridge.player.clock = lambda: clock[0]
+        await self.ask({"op": "play", "query": "BV1xx411c7mD"})
+        await self.command("person", user_id=7, channel_id=None)
+        await self.bridge.player.tick()
+        clock[0] = music.ALONE_LEAVE + 1
+        await self.bridge.player.tick()
+        self.assertIn("没人了", (await self.expect("say"))["text"])
+        self.assertFalse(self.bridge.rooms)
 
 
 class Startup(unittest.TestCase):
-    def test_json_lines_and_missing_credentials(self):
-        for bot, want in (("42", "ready"), ("0", "unavailable")):
-            env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR") if k in os.environ}
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", "-X", "utf8", "-c", SOURCE.read_text(encoding="utf-8"), bot, ""],
-                input=b'not-json\n{"op":"state","guild_id":1}\n', env=env, capture_output=True, check=True, timeout=10,
-            )
-            self.assertEqual(json.loads(result.stdout), {"op": want})
+    def test_json_lines_without_credentials_and_a_private_download_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "数据" / "music-cache"
+            cache.mkdir(parents=True)
+            (cache / "上次剩下的.m4a").write_bytes(b"old")
+            for bot in ("42", "0"):
+                env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR") if k in os.environ}
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-X", "utf8", "-c", SOURCE.read_text(encoding="utf-8"), bot, str(ROOT), str(cache)],
+                    input=b'not-json\n{"op":"state","guild_id":1}\n', env=env, capture_output=True, check=True, timeout=60,
+                )
+                first = json.loads(result.stdout.splitlines()[0])
+                if bot == "42" and not music.missing_parts():
+                    self.assertEqual(first, {"op": "ready"})
+                else:
+                    self.assertEqual(first["op"], "unavailable")
+                    self.assertTrue(first["reason"])
+            self.assertEqual(list(cache.iterdir()), [])
 
 
 if __name__ == "__main__":

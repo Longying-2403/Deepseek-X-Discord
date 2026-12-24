@@ -1,432 +1,195 @@
-//! 只验证控制消息。以 mpsc 接收两端指令，不启动真实 Gateway、音频解码或子进程。
 use super::*;
-use tempfile::{TempDir, tempdir};
 
-mod music_scope;
-
-const SCOPE: Scope = Scope {
-    application: 900,
-    guild: 1,
-    channel: 20,
-    text: 10,
-};
-
-#[tokio::test]
-async fn chat_music_uses_only_current_callers_voice_and_local_library()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        config::AppConfig,
-        engine::{Engine, Step, tools::Services},
-        files::Parser,
-        models::{ChannelInfo, Completion, IncomingMessage},
-        net::HttpClient,
-        store::Store,
-    };
-    let mut m = Mock::new(true);
-    m.guild(2);
-    let (db, cfg, parser, client) = (
-        Store::in_memory()?,
-        AppConfig::default(),
-        Parser::default(),
-        HttpClient::new()?,
-    );
-    let svc = Services::new(&client, &cfg, &parser, "dummy", None).with_voice(m.voice.clone());
-    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
-    let now = 1_791_374_400.;
-    e.handle_message(
-        IncomingMessage {
-            message_id: 1,
-            author_id: 7,
-            channel_id: 10,
-            guild_id: 1,
-            author_name: "测试成员".into(),
-            mentions_bot: true,
-            text: "帮我点样例甲".into(),
-            ..Default::default()
-        },
-        now,
-    )?;
-    let Step::Request(ask) = e.start(10, &ChannelInfo::default(), now)? else {
-        panic!("应请求模型")
-    };
-    let prompt = serde_json::to_value(ask.payload())?["messages"].to_string();
-    assert!(prompt.contains("仅限本地曲库") && !prompt.contains("只能放 B站的视频"));
-    let reply = Completion {
-        content: json!({"actions":[{"type":"music","op":"play","query":"样例甲","to":1}]})
-            .to_string(),
-        ..Default::default()
-    };
-    let Step::Tools(task) = e.finish(ask, Ok(reply), now + 1.)? else {
-        panic!("应交给队列")
-    };
-    let prepared = task.run(&svc, || now + 2.).await?;
-    let Step::Request(follow) = e.finish_tools(prepared, now + 3.)? else {
-        panic!("应向模型返回工具结果")
-    };
-    let messages = serde_json::to_value(follow.payload())?["messages"].take();
-    assert!(
-        messages.as_array().unwrap().last().unwrap()["content"]
-            .to_string()
-            .contains("（点歌：")
-    );
-    assert_eq!(m.receive("join")["channel_id"], 20);
-    assert!(m.worker.try_recv().is_err());
-    Ok(())
+fn ask(user: u64, op: MusicOp) -> Ask {
+    Ask {
+        user,
+        name: "阿明".into(),
+        said: String::new(),
+        op,
+    }
+}
+fn sent(rx: &mut mpsc::Receiver<Value>) -> Vec<Value> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
 
-struct Mock {
+struct Rig {
     voice: Voice,
     worker: mpsc::Receiver<Value>,
     gateway: mpsc::Receiver<VoiceState>,
-    _root: TempDir,
+    _events: mpsc::Receiver<Event>,
 }
-impl Mock {
-    fn new(tracks: bool) -> Self {
-        let root = tempdir().unwrap();
-        if tracks {
-            for name in ["样例甲.flac", "样例乙.ogg"] {
-                std::fs::write(root.path().join(name), []).unwrap();
-            }
-        }
-        let (a, worker) = mpsc::channel(64);
-        let (b, gateway) = mpsc::channel(32);
-        let voice = Voice::new(SCOPE, a, b, Player::new(root.path()));
-        voice.observe("READY", &json!({"user":{"id":"900"}}), 0.);
-        Self {
-            voice,
-            worker,
-            gateway,
-            _root: root,
-        }
+/// 甲服（1）里 7 在客厅（10），9 是客厅里的别的 bot。
+fn rig() -> Rig {
+    let (worker, worker_rx) = mpsc::channel(64);
+    let (gateway, gateway_rx) = mpsc::channel(16);
+    let (events, events_rx) = mpsc::channel(16);
+    let voice = Voice::attached(42, worker, gateway, events);
+    voice.observe(
+        "GUILD_CREATE",
+        &json!({"id":"1","voice_states":[
+            {"user_id":"7","channel_id":"10"},{"user_id":"9","channel_id":"10","bot":true}]}),
+        0.,
+    );
+    voice.set_places(
+        1,
+        vec![
+            Place {
+                id: 10,
+                name: "客厅".into(),
+                ..Default::default()
+            },
+            Place {
+                id: 11,
+                name: "小房间".into(),
+                limit: 1,
+                ..Default::default()
+            },
+            Place {
+                id: 12,
+                name: "密室".into(),
+                problem: Some("我没有进「密室」的权限".into()),
+                ..Default::default()
+            },
+        ],
+    );
+    Rig {
+        voice,
+        worker: worker_rx,
+        gateway: gateway_rx,
+        _events: events_rx,
     }
-    fn guild(&self, kind: u8) {
-        self.voice.observe("GUILD_CREATE",&json!({
-            "id":"1","channels":[{"id":"10","type":0},{"id":"20","type":kind},{"id":"21","type":2}],
-            "voice_states":[{"channel_id":"20","user_id":"7"},{"channel_id":"20","user_id":"8","bot":true},{"channel_id":"21","user_id":"9"}]
-        }),1.);
-    }
-    fn receive(&mut self, op: &str) -> Value {
-        let msg = self.worker.try_recv().expect("语音端应有控制指令");
-        assert_eq!(msg["op"], op);
-        assert_eq!(msg["guild_id"], 1);
-        msg
-    }
-    fn join(&mut self) {
-        assert_eq!(self.receive("join")["channel_id"], 20);
-        self.voice.observe(
-            "VOICE_WORKER",
-            &json!({"guild_id":1,"op":"gateway","channel_id":20}),
-            2.,
-        );
-        assert_eq!(
-            self.gateway.try_recv().unwrap(),
-            VoiceState {
-                guild: 1,
-                channel: Some(20)
-            }
-        );
-        self.voice.observe(
-            "VOICE_STATE_UPDATE",
-            &json!({
-                "guild_id":"1","channel_id":"20","session_id":"own-session","user_id":"900",
-                "member":{"nick":"不需要的字段"},"token":"unrelated"
-            }),
-            2.,
-        );
-        assert_eq!(
-            self.receive("state")["data"],
-            json!({"guild_id":"1","channel_id":"20","session_id":"own-session","user_id":"900"})
-        );
-        self.voice.observe(
-            "VOICE_SERVER_UPDATE",
-            &json!({
-                "guild_id":"1","token":"test","endpoint":"example.invalid","secret":"ignored"
-            }),
-            2.,
-        );
-        assert_eq!(
-            self.receive("server")["data"],
-            json!({"guild_id":"1","token":"test","endpoint":"example.invalid"})
-        );
-        self.voice.observe(
-            "VOICE_WORKER",
-            &json!({"guild_id":1,"op":"connected","channel_id":20}),
-            3.,
-        );
-        assert!(self.voice.connected());
-    }
-    fn play(&mut self) -> u64 {
-        self.guild(2);
-        self.voice
-            .request(1, 10, 7, &[MusicOp::Play("样例甲".into())], 2.);
-        self.join();
-        let msg = self.receive("play");
-        assert_eq!(msg["path"], "样例甲.flac");
-        msg["id"].as_u64().unwrap()
-    }
-    fn quiet(&self) {
-        assert!(self.gateway.is_empty() && self.worker.is_empty());
-    }
+}
+fn moved(user: u64, channel: Option<u64>) -> Value {
+    json!({"guild_id":"1","user_id":user.to_string(),"channel_id":channel.map(|c| c.to_string()),
+        "session_id":"会话","member":{"nick":"不该传出去","user":{"bot":false}}})
 }
 
 #[test]
-fn silent_probe_is_limited_to_a_valid_voice_channel_and_one_bot() {
-    let mut mock = Mock::new(false);
-    assert!(mock.voice.probe().is_err());
-    mock.guild(13);
-    assert!(mock.voice.probe().is_err());
-    mock.voice.observe("DISCONNECTED", &Value::Null, 1.);
-    mock.voice.observe("RESUMED", &Value::Null, 1.);
-    assert!(mock.voice.probe().is_err());
-    mock.guild(2);
-    assert!(!mock.voice.enabled(1, 10));
-    mock.voice.probe().unwrap();
-    mock.join();
-    mock.quiet();
-    mock.voice.leave();
-    mock.receive("leave");
-    mock.voice.observe(
-        "VOICE_WORKER",
-        &json!({"op":"gateway","guild_id":"1","channel_id":null}),
-        4.,
-    );
+fn the_helper_learns_who_is_where_but_nothing_else_about_them() {
+    let mut r = rig();
+    let first = sent(&mut r.worker);
+    assert_eq!(first[0]["op"], "people");
+    assert_eq!(first[0]["people"].as_array().unwrap().len(), 2);
+    r.voice
+        .observe("VOICE_STATE_UPDATE", &moved(8, Some(11)), 1.);
+    r.voice
+        .observe("VOICE_STATE_UPDATE", &moved(42, Some(10)), 1.);
+    assert!(r.voice.active() && r.voice.listens_with(1, 7) && !r.voice.listens_with(1, 8));
+    let msgs = sent(&mut r.worker);
     assert_eq!(
-        mock.gateway.try_recv().unwrap(),
-        VoiceState {
-            guild: 1,
-            channel: None
-        }
+        msgs[0],
+        json!({"op":"person","guild_id":1,"user_id":8,"channel_id":11,"bot":false})
     );
-    mock.voice.observe(
-        "VOICE_STATE_UPDATE",
-        &json!({"guild_id":"1","user_id":"900","channel_id":null}),
-        5.,
-    );
-    mock.receive("state");
-    assert!(!mock.voice.active() && !mock.voice.connected());
-    mock.quiet();
-    let wrong = Mock::new(false);
-    wrong
-        .voice
-        .observe("READY", &json!({"user":{"id":"901"}}), 3.);
-    wrong.guild(2);
-    assert!(wrong.voice.failed() && wrong.voice.probe().is_err());
-    wrong.quiet();
+    assert_eq!(msgs[1]["op"], "state");
+    assert_eq!(msgs[1]["data"]["session_id"], "会话");
+    assert!(!json!(msgs).to_string().contains("不该传出去"));
+    r.voice.observe("VOICE_STATE_UPDATE", &moved(42, None), 2.);
+    assert!(!r.voice.active());
+    // 别的服务器的语音事件不理。
+    let other = json!({"guild_id":"5","user_id":"7","channel_id":"10"});
+    sent(&mut r.worker);
+    r.voice.observe("VOICE_STATE_UPDATE", &other, 3.);
+    assert!(sent(&mut r.worker).is_empty() && !r.voice.enabled(5));
 }
 
-#[test]
-fn refuses_foreign_guild_rooms_third_party_sessions_and_unrelated_tokens() {
-    let mut m = Mock::new(true);
-    m.guild(2);
-    assert!(m.voice.probe().is_err());
-    assert!(m.voice.enabled(1, 10));
-    assert!(!m.voice.enabled(1, 11) && !m.voice.enabled(2, 10));
-    for (g, c, u) in [(1, 11, 7), (2, 10, 7), (1, 10, 8), (1, 10, 9), (1, 10, 77)] {
-        m.voice
-            .request(g, c, u, &[MusicOp::Play("样例甲".into())], 2.);
+#[tokio::test(flavor = "current_thread")]
+async fn a_round_is_sent_as_one_request_with_merged_removals_and_channel_facts() {
+    let mut r = rig();
+    for (user, channel) in [(8, 11), (6, 11), (5, 12)] {
+        r.voice
+            .observe("VOICE_STATE_UPDATE", &moved(user, Some(channel)), 1.);
     }
-    m.voice.observe(
-        "VOICE_SERVER_UPDATE",
-        &json!({"guild_id":"1","token":"unsolicited"}),
-        2.,
-    );
-    m.quiet();
-    m.play();
-    for (kind, msg) in [
-        (
-            "VOICE_SERVER_UPDATE",
-            json!({"guild_id":"2","token":"other-server"}),
-        ),
-        (
-            "VOICE_STATE_UPDATE",
-            json!({"guild_id":"2","user_id":"900","channel_id":"20","session_id":"foreign"}),
-        ),
-        (
-            "VOICE_STATE_UPDATE",
-            json!({"guild_id":"1","user_id":"11","channel_id":"20","session_id":"third-party"}),
-        ),
-        (
-            "VOICE_WORKER",
-            json!({"op":"gateway","guild_id":"1","channel_id":"21"}),
-        ),
-        (
-            "VOICE_WORKER",
-            json!({"op":"gateway","guild_id":"2","channel_id":"20"}),
-        ),
-        (
-            "VOICE_WORKER",
-            json!({"op":"gateway","guild_id":"1","channel_id":"malformed"}),
-        ),
-    ] {
-        m.voice.observe(kind, &msg, 3.)
-    }
-    m.quiet();
-    m.voice.observe(
-        "VOICE_STATE_UPDATE",
-        &json!({"guild_id":"1","user_id":"900","channel_id":"21","session_id":"moved"}),
-        4.,
-    );
-    m.receive("leave");
-    assert_eq!(
-        m.gateway.try_recv().unwrap(),
-        VoiceState {
-            guild: 1,
-            channel: None
-        }
-    );
-    assert!(m.voice.status(1).is_none());
-    m.quiet();
-}
-
-#[test]
-fn slash_and_chat_share_a_queue_and_stale_callbacks_are_inert() {
-    let mut m = Mock::new(true);
-    let first = m.play();
-    let slash = |path: &str, q: &str, kind: u64| Interaction {
-        id: 801,
-        kind,
-        user: 7,
-        guild: Some(1),
-        channel: 10,
-        display_name: "小林".into(),
-        command: "ds-music".into(),
-        path: path.into(),
-        options: json!({"歌":q}),
-        focus: None,
-        custom_id: String::new(),
+    sent(&mut r.worker);
+    let link = Ask {
+        said: "放这个 https://b23.tv/abc".into(),
+        ..ask(7, MusicOp::Play("https://b23.tv/abd".into()))
     };
-    let reply = m.voice.slash(&slash("播放", "样例乙", 2), 4.);
-    assert_eq!(reply["data"]["flags"], 64);
-    let choices = m.voice.slash(&slash("删除", "乙", 4), 4.);
-    assert_eq!(choices["type"], 8);
-    let token = choices["data"]["choices"][0]["value"].as_str().unwrap();
-    assert!(token.starts_with("id:"));
-    assert!(
-        m.voice
-            .request(1, 10, 7, &[MusicOp::Queue], 4.)
-            .contains("样例乙")
-    );
-    m.voice.request(1, 10, 7, &[MusicOp::Pause], 5.);
-    m.receive("pause");
-    m.voice.slash(&slash("继续", "", 2), 5.);
-    m.receive("resume");
-    m.voice.slash(&slash("切歌", "", 2), 5.);
-    m.receive("stop");
-    let next = m.receive("play");
-    assert_eq!(next["path"], "样例乙.ogg");
-    m.voice.observe(
-        "VOICE_WORKER",
-        &json!({"op":"ended","id":first,"guild_id":1,"ok":true}),
-        6.,
-    );
-    assert!(m.voice.status(1).unwrap().contains("样例乙"));
-    m.quiet();
-    m.voice.slash(&slash("删除", token, 2), 7.);
-    m.receive("stop");
-    assert!(m.voice.status(1).is_none());
-    assert!(m.voice.tick(308.).is_empty());
-    m.receive("leave");
-    m.quiet();
+    let plain = Ask {
+        said: "放首晴天".into(),
+        ..ask(8, MusicOp::Play("晴天".into()))
+    };
+    let asks = [
+        link,
+        ask(7, MusicOp::Remove(Removal::Index(2))),
+        ask(7, MusicOp::Remove(Removal::Query("稻香".into()))),
+        ask(8, MusicOp::Remove(Removal::Latest)),
+        plain,
+        ask(5, MusicOp::Play("七里香".into())),
+    ];
+    let work = r.voice.request(1, 100, &asks, true);
+    let msg = sent(&mut r.worker).pop().unwrap();
+    assert_eq!((&msg["op"], &msg["round"]), (&json!("request"), &json!(true)));
+    let items = msg["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["said"], "放这个 https://b23.tv/abc");
+    assert_eq!(items[0]["voice"]["name"], "客厅");
+    assert!(items[0]["voice"]["problem"].is_null());
+    assert_eq!(items[1]["targets"], json!(["2", "稻香"]));
+    assert_eq!(items[2]["targets"], json!([""]));
+    // 没有链接的话不带原文。满员的、没权限的写明原因。
+    assert!(items[3].get("said").is_none());
+    assert_eq!(items[3]["voice"]["problem"], "「小房间」满员了，我进不去");
+    assert_eq!(items[4]["voice"]["problem"], "我没有进「密室」的权限");
+
+    let done = json!({"op":"done","key":msg["key"],"texts":["甲","乙"],"queued":3});
+    r.voice.observe("VOICE_WORKER", &done, 2.);
+    assert_eq!(work.await, (vec!["甲".to_owned(), "乙".into()], 3));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dead_helper_answers_everyone_leaves_voice_and_is_started_again_later() {
+    let mut r = rig();
+    r.voice
+        .observe("VOICE_STATE_UPDATE", &moved(42, Some(10)), 1.);
+    let playing = json!({"op":"status","guild_id":1,"text":"语音频道「客厅」正在放：《晴天》"});
+    r.voice.observe("VOICE_WORKER", &playing, 1.);
+    assert!(r.voice.status(1).unwrap().contains("晴天"));
+    let work = r.voice.request(1, 100, &[ask(7, MusicOp::Skip)], false);
+    r.voice.observe("VOICE_WORKER_EXIT", &Value::Null, 10.);
+    assert_eq!(work.await.0, [BROKEN]);
+    assert!(r.voice.status(1).is_none() && r.voice.failed());
+    let left = r.gateway.try_recv().unwrap();
+    assert_eq!((left.guild, left.channel), (1, None));
+    let again = r.voice.request(1, 100, &[ask(7, MusicOp::Skip)], false);
+    assert_eq!(again.await.0, [BROKEN]);
+
+    assert!(r.voice.restart(12.).is_none(), "别马上重启");
+    assert!(r.voice.restart(16.).is_some());
+    assert!(r.voice.restart(16.).is_none(), "一次只启动一个");
+    r.voice.restarted(Err("缺少 ffmpeg".into()), 17.);
+    assert!(r.voice.restart(40.).is_none(), "越失败隔得越久");
+    assert!(r.voice.restart(48.).is_some());
+    let (tx, mut rx) = mpsc::channel(8);
+    r.voice.restarted(Ok(tx), 50.);
+    assert_eq!(sent(&mut rx)[0]["op"], "people");
+    assert!(!r.voice.failed());
 }
 
 #[test]
-fn voice_reconnect_retains_queue_and_abandoned_room_leaves_once() {
-    let mut m = Mock::new(true);
-    let old = m.play();
-    m.voice.observe(
-        "VOICE_WORKER",
-        &json!({"op":"reconnecting","guild_id":1}),
-        5.,
-    );
-    m.receive("stop");
-    assert!(!m.voice.connected());
-    m.voice.observe(
-        "VOICE_WORKER",
-        &json!({"op":"connected","guild_id":1,"channel_id":20}),
-        6.,
-    );
-    let resumed = m.receive("play");
-    assert_ne!(resumed["id"], old);
-    m.voice.observe(
-        "VOICE_WORKER",
-        &json!({"op":"ended","guild_id":1,"id":old,"ok":false}),
-        7.,
-    );
-    m.voice.observe(
-        "VOICE_STATE_UPDATE",
-        &json!({"guild_id":"1","user_id":"7","channel_id":null}),
-        8.,
-    );
-    m.voice.request(1, 10, 7, &[MusicOp::Stop], 8.);
-    assert!(m.voice.tick(8.).is_empty() && m.voice.tick(127.).is_empty());
-    m.quiet();
-    let notices = m.voice.tick(128.);
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].0, 10);
-    m.receive("stop");
-    m.receive("leave");
-    assert!(m.voice.tick(129.).is_empty());
-    m.quiet();
-}
-
-#[test]
-fn gateway_outage_blocks_commands_until_resume_and_invalidates_changed_channels() {
-    let mut m = Mock::new(true);
-    let id = m.play();
-    m.voice.observe("DISCONNECTED", &Value::Null, 4.);
-    m.receive("stop");
-    assert!(!m.voice.enabled(1, 10) && !m.voice.connected());
-    m.voice.observe(
-        "VOICE_WORKER",
-        &json!({"op":"connected","guild_id":"1","channel_id":"20"}),
-        5.,
-    );
-    m.voice
-        .request(1, 10, 7, &[MusicOp::Play("样例乙".into())], 5.);
-    m.quiet();
-    m.voice.observe("RESUMED", &Value::Null, 6.);
-    assert!(m.voice.connected());
-    let restarted = m.receive("play");
-    assert_ne!(restarted["id"], id);
-    assert_eq!(restarted["path"], "样例甲.flac");
-    m.voice.observe(
-        "CHANNEL_UPDATE",
-        &json!({"guild_id":"1","id":"20","type":13}),
-        7.,
-    );
-    m.receive("leave");
-    assert!(!m.voice.enabled(1, 10) && !m.voice.connected());
-    m.voice.observe("DISCONNECTED", &Value::Null, 8.);
-    m.voice.observe("RESUMED", &Value::Null, 9.);
-    assert!(!m.voice.enabled(1, 10));
-    m.quiet();
-}
-
-#[test]
-fn worker_failure_drops_queue_and_requests_disconnect_without_retry() {
-    let mut m = Mock::new(true);
-    m.play();
-    m.voice.observe("VOICE_WORKER_EXIT", &Value::Null, 10.);
-    assert!(m.voice.failed());
-    assert!(!m.voice.enabled(1, 10));
-    assert!(m.voice.status(1).is_none());
-    assert_eq!(
-        m.gateway.try_recv().unwrap(),
-        VoiceState {
-            guild: 1,
-            channel: None
+fn requests_from_the_helper_are_limited_to_known_guilds() {
+    let mut r = rig();
+    for guild in [1, 5] {
+        for msg in [
+            json!({"op":"gateway","guild_id":guild,"channel_id":10}),
+            json!({"op":"search","guild_id":guild,"channel_id":100,"user_id":7,"key":3,"query":"周杰伦\n晴天"}),
+        ] {
+            r.voice.observe("VOICE_WORKER", &msg, 1.);
         }
-    );
-    assert_eq!(m.voice.tick(11.).len(), 1);
-    m.voice.observe("VOICE_WORKER_EXIT", &Value::Null, 12.);
-    assert!(m.voice.tick(13.).is_empty());
-    for user_id in [7, SCOPE.application] {
-        m.voice.observe(
-            "VOICE_STATE_UPDATE",
-            &json!({"guild_id":1,"user_id":user_id,"channel_id":null}),
-            14.,
-        );
-        assert_eq!(m.voice.active(), user_id != SCOPE.application);
     }
-    m.quiet();
+    let join = r.gateway.try_recv().unwrap();
+    assert_eq!((join.guild, join.channel), (1, Some(10)));
+    assert!(r.gateway.try_recv().is_err());
+    let searches = r.voice.take_searches();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].query, "周杰伦 晴天");
+    r.voice
+        .found(3, Ok(vec![("https://x".into(), "标题".into())]));
+    r.voice.found(3, Err("次数用完了".into()));
+    let msgs = sent(&mut r.worker);
+    let tail = &msgs[msgs.len() - 2..];
+    assert_eq!(tail[0]["results"], json!([["https://x", "标题"]]));
+    assert_eq!(tail[1]["refused"], "次数用完了");
+    let say = json!({"op":"say","channel_id":100,"text":"🎵 现在放：《晴天》"});
+    r.voice.observe("VOICE_WORKER", &say, 1.);
+    assert_eq!(r.voice.take_notices(), [(100, "🎵 现在放：《晴天》".into())]);
 }

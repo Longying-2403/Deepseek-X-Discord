@@ -20,6 +20,8 @@ pub(super) struct Meter<'a> {
     limits: Limits,
     call: Call<'static>,
     clock: Option<&'a dyn Fn() -> f64>,
+    /// 按歌名找歌：共用搜索次数，单独记成 music。超了预算不拒绝，只是不用收费的搜索。
+    song: bool,
 }
 
 /// 为什么这次不办。
@@ -70,7 +72,13 @@ impl<'a> Meter<'a> {
             limits,
             call,
             clock: None,
+            song: false,
         }
+    }
+
+    pub(super) fn for_songs(mut self) -> Self {
+        self.song = true;
+        self
     }
 
     /// 时钟只借给当前任务，取消时也能按结束时刻结算。
@@ -114,6 +122,7 @@ impl<'a> Meter<'a> {
         }
         // 已结算支出达到日限就停止搜索。仅因在途预留或余款不足时仍可改用免费搜索。
         if matches!(kind, "search" | "autosearch" | "image")
+            && !self.song
             && self.budget.over(call.guild_id, self.limits, now)?.0
         {
             return Ok(Err(Refused::Budget));
@@ -190,6 +199,7 @@ impl Ticket<'_> {
             ));
         }
         let outcome = match (ok, self.kind) {
+            _ if self.meter.song => "music",
             (false, _) => "error",
             (true, "autosearch") => "search",
             (true, kind) => kind,

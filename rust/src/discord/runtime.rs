@@ -19,6 +19,7 @@ use crate::{
     net::{Http, HttpClient},
     settings::Context,
     store::Store,
+    textutil::discord_safe,
 };
 use futures_util::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use jobs::Done;
@@ -199,6 +200,38 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         };
         self.aside(cid, text);
     }
+    /// 点歌那边要搜歌、要在频道里说话。
+    fn music_events(&mut self, at: f64) -> Result<()> {
+        let Some(voice) = self.services.voice.clone() else {
+            return Ok(());
+        };
+        for (cid, text) in voice.take_notices() {
+            if self.channel_enabled(cid)? {
+                self.note(cid, discord_safe(&text));
+            }
+        }
+        for s in voice.take_searches() {
+            let paid = self.services.paid_search();
+            let ticket = if self.channel_enabled(s.channel)? {
+                self.engine.song_search(&s, paid, at)?
+            } else {
+                Err("这里不能点歌".into())
+            };
+            match ticket {
+                Err(why) => voice.found(s.key, Err(why)),
+                Ok(ticket) => {
+                    let (svc, voice) = (self.services, voice.clone());
+                    self.background(async move {
+                        let found = svc.find_songs(ticket, &s.query, now).await?;
+                        voice.found(s.key, Ok(found));
+                        Ok(Done::Sent(None))
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 不属于某一轮回话的消息或反应，在后台发，发不出去就算了。
     fn aside(&mut self, cid: u64, out: Outgoing) {
         let api = self.api.clone();
@@ -251,6 +284,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         if let Some(voice) = &self.services.voice {
             voice.observe(&kind, &data, at);
+            if kind.starts_with("VOICE_WORKER") {
+                self.music_events(at)?;
+            }
         }
         if matches!(
             kind.as_str(),
@@ -340,7 +376,26 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     _ => false,
                 };
                 self.uploads.observe(&kind, &data);
+                let changed = gid.or_else(|| id(&data["id"]));
                 self.state.structure(&kind, data, &mut self.engine)?;
+                // 点歌要知道语音频道的名字，以及自己进不进得去。
+                if let (Some(voice), Some(gid), Some(bot)) = (&self.services.voice, changed, me)
+                    && matches!(
+                        kind.as_str(),
+                        "GUILD_CREATE"
+                            | "GUILD_UPDATE"
+                            | "GUILD_MEMBER_UPDATE"
+                            | "GUILD_ROLE_CREATE"
+                            | "GUILD_ROLE_UPDATE"
+                            | "GUILD_ROLE_DELETE"
+                            | "CHANNEL_CREATE"
+                            | "CHANNEL_UPDATE"
+                            | "CHANNEL_DELETE"
+                    )
+                    && let Some(guild) = self.state.guilds.get(&gid)
+                {
+                    voice.set_places(gid, super::admin::voice_places(guild, bot));
+                }
                 if matches!(
                     kind.as_str(),
                     "GUILD_CREATE" | "CHANNEL_CREATE" | "THREAD_CREATE" | "READY" | "RESUMED"

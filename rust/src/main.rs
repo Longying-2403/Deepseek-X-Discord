@@ -15,6 +15,7 @@ use dsbot::{
     models::{ChatMessage, Role},
     net::HttpClient,
     store::{CardStore, MemoryStore, Store},
+    voice::Voice,
 };
 use serde_json::{Value, json};
 use std::{
@@ -291,51 +292,35 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     let (tx, rx) = mpsc::channel(512);
     let (voice_tx, voice_rx) = mpsc::channel(16);
     let check_voice = mode == "--voice-check";
-    let voice_scope = if cfg.bot.music && production && env::var_os("DSBOT_MUSIC_DIR").is_some() {
-        let guild = required("DSBOT_MUSIC_GUILD_ID")?;
-        let text = required("DSBOT_MUSIC_TEXT_ID")?;
-        if !r.guilds.contains(&guild) {
-            return Err("点歌目标服务器不在应用范围内".into());
-        }
-        verified(&api, &s, app, guild, text).await?;
-        Some((guild, text, required("DSBOT_MUSIC_VOICE_ID")?))
-    } else if check_voice
-        || (mode == "--run" && cfg.bot.music && env::var_os("DSBOT_TEST_VOICE_ID").is_some())
-    {
-        Some((r.guilds[0], r.channels[0], required("DSBOT_TEST_VOICE_ID")?))
+    let folder = Path::new(if deployed { "data" } else { "test-data" });
+    // 演练不连语音，免得和正式的抢同一个语音会话。
+    let voice = if !cfg.bot.music {
+        Err("config.toml 里关掉了（[bot] music = false）".to_owned())
+    } else if mode == "--rehearse" {
+        Err("演练时不连语音".into())
     } else {
-        None
-    };
-    let voice = if let Some((guild, text, channel)) = voice_scope {
-        let scope = dsbot::voice::Scope {
-            application: app,
-            guild,
-            channel,
-            text,
-        };
-        let root = if check_voice {
-            None
-        } else {
-            Some(PathBuf::from(
-                env::var_os("DSBOT_MUSIC_DIR").ok_or("点歌需要挂载本地授权曲库 DSBOT_MUSIC_DIR")?,
-            ))
-        };
+        fs::create_dir_all(folder)?;
+        let cache = folder.join("music-cache");
         tokio::select! {
             biased;
             _=&mut shutdown=>return Ok(()),
-            v=launch::voice(&api, scope, root.as_deref(), production, voice_tx, tx.clone())=>v?,
+            v=Voice::launch(app, parser.project(), &cache, voice_tx, tx.clone())=>v,
         }
-    } else {
-        None
     };
+    match &voice {
+        Ok(_) => dsbot::info!("点歌：开（B站）"),
+        Err(why) => dsbot::warning!("点歌用不了：{why}"),
+    }
     let mut rx = rx;
     let listener = gateway::listen_with_voice(&s.discord_token, tx, voice_rx);
     tokio::pin!(listener);
     if check_voice {
-        let v = voice.as_ref().ok_or("语音验证未启动")?;
+        let v = voice.as_ref().map_err(|why| format!("语音验证未启动：{why}"))?;
+        let channel = required("DSBOT_TEST_VOICE_ID")?;
+        launch::voice_channel(&api, r.guilds[0], channel).await?;
         return tokio::select! {
             out=&mut listener=>out.map_err(Into::into),
-            out=launch::probe(v,&mut rx,app,r.guilds[0])=>out,
+            out=launch::probe(v,&mut rx,app,r.guilds[0],channel)=>out,
             _=&mut shutdown=>tokio::select! {
                 out=&mut listener=>out.map_err(Into::into),
                 out=launch::close(v,rx)=>out
@@ -391,9 +376,10 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     if let Some((hub, _)) = &desktop {
         services = services.with_desktop(hub.clone());
     }
-    if let Some(v) = &voice {
-        services = services.with_voice(v.clone());
-    }
+    services = match &voice {
+        Ok(v) => services.with_voice(v.clone()),
+        Err(why) => services.without_voice(why.as_str()),
+    };
     if production && cfg.bot.sync_commands_on_start {
         tokio::select! {
             biased;
@@ -416,7 +402,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         },
         owner_dm,
         desktop.is_some(),
-        voice.is_some()
+        voice.is_ok()
     );
     let (done, gateway_open): (Result<()>, bool) = tokio::select! {
         biased;
@@ -426,7 +412,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         v=launch::serve(desktop)=>(v,true),
     };
     let leave = async {
-        if let Some(v) = &voice {
+        if let Ok(v) = &voice {
             if gateway_open {
                 return tokio::select! {
                     out=&mut listener=>out.map_err(Into::into),

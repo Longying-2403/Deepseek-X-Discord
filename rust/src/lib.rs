@@ -21,7 +21,6 @@ pub mod llm;
 pub mod log;
 pub mod memory;
 pub mod models;
-pub mod music;
 pub mod net;
 pub mod pricing;
 pub mod prompts;

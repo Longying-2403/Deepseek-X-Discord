@@ -1,9 +1,9 @@
 //! 工具调用和聊天请求一样分两步执行。等待网络或解析时，事件循环仍可处理编辑和隐私变更。
 mod controls;
 mod media;
-pub(super) use controls::local_prompt;
 mod meter;
 mod run;
+mod songs;
 
 use super::{
     Engine, Round, Step,
@@ -33,6 +33,8 @@ use std::collections::VecDeque;
 
 pub struct Services<'a, H: Http> {
     pub(crate) voice: Option<crate::voice::Voice>,
+    /// 点歌用不了的原因，状态里会写。
+    music_problem: String,
     desktop: Option<crate::desktop::Hub>,
     pub chat: DeepSeekClient<'a, H>,
     web: Web<'a, H>,
@@ -41,6 +43,7 @@ pub struct Services<'a, H: Http> {
 
 pub struct Features {
     pub(super) voice: Option<crate::voice::Voice>,
+    pub(super) music_problem: String,
     pub(super) desktop: Option<crate::desktop::Hub>,
     mode: &'static str,
     search: bool,
@@ -62,6 +65,12 @@ impl<'a, H: Http> Services<'a, H> {
     pub(crate) fn http(&self) -> &H {
         self.web.http()
     }
+    pub(crate) fn paid_search(&self) -> bool {
+        self.web.paid_search()
+    }
+    pub(crate) fn music_problem(&self) -> &str {
+        &self.music_problem
+    }
 
     pub fn new(
         http: &'a H,
@@ -81,6 +90,7 @@ impl<'a, H: Http> Services<'a, H> {
         Self {
             desktop: None,
             voice: None,
+            music_problem: "没有启动".into(),
             chat: DeepSeekClient::new(http, &cfg.deepseek, key),
             web,
             parser,
@@ -93,6 +103,10 @@ impl<'a, H: Http> Services<'a, H> {
     }
     pub fn with_voice(mut self, voice: crate::voice::Voice) -> Self {
         self.voice = Some(voice);
+        self
+    }
+    pub fn without_voice(mut self, why: impl Into<String>) -> Self {
+        self.music_problem = why.into();
         self
     }
     /// 驱动到待发送、等待下一 tick 或空闲为止。事件循环也可以分别运行各 Step。
@@ -338,7 +352,8 @@ impl<'a> Engine<'a> {
     pub fn with_tools(mut self, services: &Services<'_, impl Http>) -> Self {
         let w = &services.web;
         self.tools = Some(Features {
-            voice: services.voice.clone().filter(|_| self.cfg.bot.music),
+            voice: services.voice.clone(),
+            music_problem: services.music_problem.clone(),
             desktop: services
                 .desktop
                 .clone()

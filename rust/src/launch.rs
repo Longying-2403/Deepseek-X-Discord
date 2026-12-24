@@ -4,13 +4,13 @@ use dsbot::{
     config::{AppConfig, Secrets},
     desktop::Hub,
     discord::{
-        gateway::{Event, VoiceState},
+        gateway::Event,
         id, now,
         rest::Api,
     },
-    voice::{Scope, Voice},
+    voice::Voice,
 };
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 use tokio::{
     net::TcpListener,
     sync::mpsc,
@@ -77,32 +77,28 @@ pub async fn serve(desktop: Option<(Hub, TcpListener)>) -> Result<()> {
     }
 }
 
-pub async fn voice(
-    api: &impl Api,
-    scope: Scope,
-    root: Option<&Path>,
-    production: bool,
-    gateway: mpsc::Sender<VoiceState>,
-    events: mpsc::Sender<Event>,
-) -> Result<Option<Voice>> {
-    let channel = scope.channel;
+/// 语音联调只连指定服务器里的一个普通语音频道。
+pub async fn voice_channel(api: &impl Api, guild: u64, channel: u64) -> Result<()> {
     let room = api
         .call("GET", &format!("/channels/{channel}"), None)
         .await?;
     if id(&room["id"]) != Some(channel)
-        || id(&room["guild_id"]) != Some(scope.guild)
+        || id(&room["guild_id"]) != Some(guild)
         || room["type"] != 2
     {
         return Err("需要指定同一服务器内的普通语音频道".into());
     }
-    optional("语音组件", production && root.is_some(), || {
-        Voice::launch(scope, root, gateway.clone(), events.clone())
-    })
-    .await
+    Ok(())
 }
 
 /// 验证同一个应用的身份、语音会话就绪和主网关的离开回执。不会处理聊天或使用模型。
-pub async fn probe(v: &Voice, rx: &mut mpsc::Receiver<Event>, app: u64, guild: u64) -> Result<()> {
+pub async fn probe(
+    v: &Voice,
+    rx: &mut mpsc::Receiver<Event>,
+    app: u64,
+    guild: u64,
+    channel: u64,
+) -> Result<()> {
     let mut verified = false;
     let mut requested = false;
     let mut leaving = false;
@@ -131,7 +127,7 @@ pub async fn probe(v: &Voice, rx: &mut mpsc::Receiver<Event>, app: u64, guild: u
             return Err("语音子进程已退出".into());
         }
         if e.kind == "GUILD_CREATE" && verified && id(&e.data["id"]) == Some(guild) && !requested {
-            v.probe()?;
+            v.probe(guild, channel);
             requested = true;
             println!("测试语音频道已核对，开始静音连接测试");
         }

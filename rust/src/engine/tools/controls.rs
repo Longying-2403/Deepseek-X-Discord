@@ -7,7 +7,7 @@ use crate::{
     desktop::Hub,
     models::IncomingMessage,
     prompts as p,
-    voice::Voice,
+    voice::{Ask, Voice},
 };
 use regex::Regex;
 use std::{
@@ -36,7 +36,7 @@ impl Controls {
         let voice = f
             .voice
             .clone()
-            .filter(|v| room.dm.is_none() && v.enabled(room.guild, room.id));
+            .filter(|v| room.dm.is_none() && v.enabled(room.guild));
         sys.music = voice.is_some();
         let desktop = f.desktop.clone().filter(|_| {
             mode == Mode::Mention
@@ -209,31 +209,43 @@ pub(super) async fn execute(
     r: &Round,
     actions: &[Action],
     sections: &mut Vec<String>,
-    clock: &impl Fn() -> f64,
 ) -> bool {
     let mut acted = false;
     if r.mode != Mode::Mention {
         return acted;
     }
     let room = r.lease.room;
-    let mut music = vec![];
+    let mut music = Vec::new();
+    let mut unknown = false;
     for action in actions {
-        if let Action::Music { to, op } = action
-            && let Some(m) = caller(r, *to)
-        {
-            music.push((m.author_id, op.clone()));
+        if let Action::Music { to, op } = action {
+            if let Some(m) = caller(r, *to) {
+                music.push(Ask {
+                    user: m.author_id,
+                    name: m.author_name.clone(),
+                    said: m.text.clone(),
+                    op: op.clone(),
+                });
+            } else {
+                unknown = true;
+            }
         }
     }
     let guard = r.lease.guard();
     if !guard.live() || r.tools.controls.grant.upgrade().is_none() {
         return acted;
     }
-    for batch in music.chunk_by(|a, b| a.0 == b.0) {
+    let result = |text: &str| p::MUSIC_RESULT.replace("{text}", &neutralize(&one_line(text, 800)));
+    if unknown {
+        sections.push(result("不知道是谁要点歌，这次没点"));
+    }
+    if !music.is_empty() {
+        // 看队列放在最后，“放 X，再看看队列”看到的是放好以后的。
+        music.sort_by_key(|ask| matches!(ask.op, MusicOp::Queue));
         if let Some(v) = &r.tools.controls.voice {
-            let ops = batch.iter().map(|(_, op)| op.clone()).collect::<Vec<_>>();
-            acted |= ops.iter().any(|op| !matches!(op, MusicOp::Queue));
-            let text = v.request(room.guild, room.id, batch[0].0, &ops, clock());
-            sections.push(p::MUSIC_RESULT.replace("{text}", &neutralize(&one_line(&text, 800))));
+            acted |= music.iter().any(|ask| !matches!(ask.op, MusicOp::Queue));
+            let (texts, _) = v.request(room.guild, room.id, &music, true).await;
+            sections.extend(texts.iter().map(|text| result(text)));
         } else {
             sections.push(p::MUSIC_OFF.into());
         }
@@ -248,15 +260,4 @@ pub(super) async fn execute(
         }
     }
     acted || !attempted.is_empty()
-}
-
-/// Python 的对照模板仍保留原版说明。只在接入本地曲库时替换点歌段落。
-pub(in crate::engine) fn local_prompt(mut s: String) -> String {
-    if let Some(start) = s.find("## 点歌\n")
-        && let Some(end) = s[start..].find("- 有人要从队列里删歌")
-    {
-        s.replace_range(start..start+end,"## 点歌\n- 只在被叫到时操作指定语音频道。只能点已获授权的本地曲库里的音频，不能下载外部链接。query 写文件名或歌曲名。播放、跳过、暂停、继续、停止和修改队列都要求发起人在该语音频道内。查看队列用 queue。\n");
-    }
-    s.replace("能用（只能放 B站的视频，不放直播）", "能用（仅限本地曲库）")
-        .replace("歌名 歌手，或者 B站链接", "本地曲目名称")
 }

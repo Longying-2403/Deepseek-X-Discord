@@ -20,7 +20,8 @@ use crate::{
         preferences::PersonaChange,
         reminders::{Reminder, ReminderScope},
     },
-    textutil::split_for_discord,
+    textutil::{one_line, split_for_discord},
+    voice::Place,
 };
 use rusqlite::Result;
 use serde_json::{Value, json};
@@ -578,6 +579,48 @@ pub(super) fn can_view(guild: &Value, channel: &Value, bot: u64) -> bool {
         return false;
     };
     has_permissions(guild, channel, bot, &roles, VIEW_CHANNEL) == Some(true)
+}
+
+/// 每个语音频道的名字，以及 bot 进不去、放不出声音的原因。
+pub(super) fn voice_places(guild: &Value, bot: u64) -> Vec<Place> {
+    const CONNECT: u64 = 1 << 20;
+    const SPEAK: u64 = 1 << 21;
+    const MOVE_MEMBERS: u64 = 1 << 24;
+    let roles: Option<Vec<_>> =
+        bot_roles(guild, bot).and_then(|ids| ids.iter().map(id).collect());
+    rows(&guild["channels"])
+        .filter(|c| matches!(c["type"].as_u64(), Some(2 | 13)))
+        .filter_map(|c| {
+            let name = one_line(c["name"].as_str().unwrap_or("语音频道"), 60);
+            // 资料不全时先试着进，进不去再说。
+            let may = |bits| {
+                roles
+                    .as_ref()
+                    .and_then(|roles| has_permissions(guild, c, bot, roles, bits))
+                    .unwrap_or(true)
+            };
+            let problem = if c["type"] == 13 {
+                Some(format!(
+                    "「{name}」是舞台频道，那里放不了歌，换个普通的语音频道"
+                ))
+            } else if !may(VIEW_CHANNEL | CONNECT) {
+                Some(format!("我没有进「{name}」的权限（要给 bot「连接」权限）"))
+            } else if !may(SPEAK) {
+                Some(format!(
+                    "我在「{name}」里没有「说话」权限，放不出声音"
+                ))
+            } else {
+                None
+            };
+            let limit = c["user_limit"].as_u64().unwrap_or(0) as usize;
+            Some(Place {
+                id: id(&c["id"])?,
+                name,
+                problem,
+                limit: if may(MOVE_MEMBERS) { 0 } else { limit },
+            })
+        })
+        .collect()
 }
 
 fn can_send(input: &AdminInput<'_>, channel: &Value, here: bool) -> Option<bool> {

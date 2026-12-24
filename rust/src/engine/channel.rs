@@ -581,6 +581,7 @@ impl Engine<'_> {
     pub fn housekeep(&mut self, at: f64) -> Result<()> {
         let ec = &self.cfg.engine;
         self.limiter.prune(60., at);
+        self.songs.prune(60., at);
         self.sources.prune();
         self.recent.prune(at, ec.share_recent_hours);
         let mut idle = Vec::new();

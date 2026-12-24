@@ -60,6 +60,7 @@ pub struct Engine<'a> {
     owner: Option<u64>,
     channels: HashMap<u64, Channel>,
     limiter: SlidingWindow<(u64, u64)>,
+    songs: SlidingWindow<(u64, u64)>,
     paused_until: f64,
     /// 不等回话就要加的反应：频道、消息、表情。
     marks: Vec<(u64, u64, &'static str)>,
@@ -134,6 +135,7 @@ impl<'a> Engine<'a> {
             checked_privacy: None,
             channels: HashMap::new(),
             limiter: SlidingWindow::default(),
+            songs: SlidingWindow::default(),
             settings: Settings::with_store(&cfg.defaults, store)
                 .map_err(|_| Error::InvalidQuery)?,
             reminders: Reminders::new(store, cfg),

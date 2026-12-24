@@ -12,8 +12,10 @@ WORKDIR /app
 ENV DSBOT_TEST_PYTHON=/usr/local/bin/python \
     PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/* \
-    && python -m pip install --no-cache-dir 'Pillow>=10.0' 'pypdf[crypto]>=5.0' 'charset-normalizer>=3.0' 'discord.py[voice]>=2.7,<3'
+    && rm -rf /var/lib/apt/lists/*
+# 和 Python 版用同一份依赖清单：读附件的 Pillow、pypdf，点歌的 yt-dlp、语音库。
+COPY requirements.txt .
+RUN python -m pip install --no-cache-dir -r requirements.txt
 # 官方镜像删掉了标准库的 .pyc，上面又关掉了运行时写 .pyc。不先编译，每读一个附件都要从头编译一遍，NAS 上多花约 1 秒。
 RUN python -m compileall -q -x site-packages "$(python -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" || true
 COPY --from=build /app/rust/target/release/dsbot /usr/local/bin/dsbot

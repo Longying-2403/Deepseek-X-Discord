@@ -80,47 +80,8 @@ impl Api for Room {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn missing_music_mount_disables_voice_without_joining_but_wrong_guild_fails() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let missing = dir.path().join("missing");
-    let scope = Scope {
-        application: 1,
-        guild: 2,
-        text: 3,
-        channel: 4,
-    };
-    let (tx, mut rx) = mpsc::channel(1);
-    let (events, mut pending) = mpsc::channel(1);
-    assert!(
-        voice(
-            &Room(9),
-            scope,
-            Some(&missing),
-            true,
-            tx.clone(),
-            events.clone()
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        voice(
-            &Room(2),
-            scope,
-            Some(&missing),
-            false,
-            tx.clone(),
-            events.clone()
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        voice(&Room(2), scope, Some(&missing), true, tx, events)
-            .await?
-            .is_none()
-    );
-    assert!(rx.recv().await.is_none());
-    assert!(pending.recv().await.is_none());
+async fn voice_check_only_accepts_a_voice_channel_of_the_test_guild() -> Result<()> {
+    assert!(voice_channel(&Room(9), 2, 4).await.is_err());
+    assert!(voice_channel(&Room(2), 2, 4).await.is_ok());
     Ok(())
 }

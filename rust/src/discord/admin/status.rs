@@ -5,27 +5,13 @@ use crate::{
     engine::{Engine, budget::Budget, status::Status},
     render::now_text,
     store::cards::SHARED,
-    textutil::one_line,
+    textutil::{discord_safe, one_line},
 };
 use rusqlite::Result;
 use serde_json::Value;
 
-/// 服务器名、频道名是外面来的：转义 Markdown，拆开 @，不让它们改版式或提醒人。
 fn safe(text: &str) -> String {
-    let mut out = String::new();
-    for c in one_line(text, 60).chars() {
-        if matches!(
-            c,
-            '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '#' | '[' | ']' | '<'
-        ) {
-            out.push('\\');
-        }
-        out.push(c);
-        if c == '@' {
-            out.push('\u{200b}');
-        }
-    }
-    out
+    discord_safe(&one_line(text, 60))
 }
 
 fn server(e: &Engine<'_>, guild: i64) -> String {
@@ -515,14 +501,14 @@ pub(super) fn panel(
     });
     lines.push(announcements(ctx, guild)?);
     lines.push(match &s.music {
-        Some(playing) => format!(
-            "点歌：开（/ds-music）{}",
+        Ok(playing) => format!(
+            "点歌：开（/ds-music，只能放 B站的，按歌名找算一次联网搜索）{}",
             playing
                 .as_ref()
-                .map(|p| format!(" · 现在{}", safe(p)))
+                .map(|p| format!(" · 现在{}", discord_safe(&one_line(p, 200))))
                 .unwrap_or_default()
         ),
-        None => "点歌：没启用".into(),
+        Err(why) => format!("点歌：没启用（{why}）"),
     });
     // 上面没单独说到的参数，免得改了却看不到。
     let rest = config::SPECS

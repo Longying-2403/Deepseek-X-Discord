@@ -152,6 +152,24 @@ pub fn truncate(text: &str, limit: usize) -> String {
     }
 }
 
+/// 歌名、频道名之类外面来的文字，发到 Discord 之前转义 Markdown，拆开 @，不会变成加粗、剧透或提醒所有人。
+pub fn discord_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '#' | '[' | ']' | '<'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+        if c == '@' {
+            out.push('\u{200b}');
+        }
+    }
+    out
+}
+
 pub fn typing_delay(text: &str, cps: f64, low: f64, high: f64) -> f64 {
     typing_delay_with_factor(text, cps, low, high, rand::random_range(0.8..=1.2))
 }

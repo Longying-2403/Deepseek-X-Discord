@@ -9,7 +9,6 @@ use crate::{actions::Action, models::Completion, settings::Context, textutil::on
 use rusqlite::Result;
 use serde_json::Value;
 
-#[derive(Default)]
 pub struct Status {
     pub following: bool,
     pub bubble: Option<BubbleStatus>,
@@ -26,26 +25,48 @@ pub struct Status {
     pub links_mode: &'static str,
     /// 本服务器的、通用的各有几张。
     pub memes: (usize, usize),
-    /// 点歌开着时，现在在放什么。
-    pub music: Option<Option<String>>,
+    /// 点歌开着时，现在在放什么。用不了时是原因。
+    pub music: std::result::Result<Option<String>, String>,
     /// 平时整理记忆时会不会把这里聊的记进人设卡、长期记忆。
     pub review_here: bool,
     pub sync_paused: bool,
 }
 
+impl Status {
+    fn new() -> Self {
+        Self {
+            following: false,
+            bubble: None,
+            next_check_in: None,
+            pending: 0,
+            last_speak_ago: None,
+            last_decision: String::new(),
+            paused: false,
+            send_blocked: false,
+            media_blocked_for: 0.,
+            can_search: false,
+            can_find_images: false,
+            links_mode: "off",
+            memes: (0, 0),
+            music: Err(String::new()),
+            review_here: false,
+            sync_paused: false,
+        }
+    }
+}
+
 impl Engine<'_> {
     pub fn status(&mut self, place: Context, now: f64) -> Result<Status> {
         let (Some(channel), Some(guild)) = (place.channel_id, place.guild_id) else {
-            return Ok(Status::default());
+            return Ok(Status::new());
         };
         let view = self.settings.view(place);
         let on = |key| view.get(key).and_then(Value::as_bool) == Some(true);
         let number = |key| view.get(key).and_then(Value::as_u64).unwrap_or(0);
         let ec = &self.cfg.engine;
         let mut s = Status {
-            links_mode: "off",
             paused: now < self.paused_until,
-            ..Default::default()
+            ..Status::new()
         };
         if let Some(f) = &self.tools {
             f.describe(guild, &mut s);
@@ -59,9 +80,11 @@ impl Engine<'_> {
             if !on("links") || ec.max_links_per_round == 0 || ec.daily_link_limit == 0 {
                 s.links_mode = "off";
             }
-            s.music = (f.voice.as_ref())
-                .filter(|v| v.enabled(guild, channel))
-                .map(|v| v.status(guild));
+            s.music = match &f.voice {
+                Some(v) if v.failed() => Err("点歌的程序正在重启".into()),
+                Some(v) => Ok(v.status(guild)),
+                None => Err(f.music_problem.clone()),
+            };
         }
         let policy = Policy::new(self.store, self.cfg, &view, sql_id(channel)?, false)?;
         if let Some(st) = self.channels.get_mut(&channel) {

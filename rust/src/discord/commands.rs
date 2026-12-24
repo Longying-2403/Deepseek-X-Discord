@@ -46,22 +46,7 @@ fn registration(scope: &str, shared: bool) -> Value {
 
 /// 仅四个全局命令。主人命令不能随全局同步发布。
 pub fn global(shared: bool) -> Value {
-    let mut list = registration("global", shared);
-    // 不改变 Python 对照清单的参数结构。Rust 测试程序只开放本地曲库。
-    if let Some(group) = list
-        .as_array_mut()
-        .and_then(|groups| groups.iter_mut().find(|g| g["name"] == "ds-music"))
-    {
-        group["description"] = "在指定语音频道播放已授权的本地音频".into();
-        if let Some(play) = group["options"]
-            .as_array_mut()
-            .and_then(|ops| ops.iter_mut().find(|c| c["name"] == "播放"))
-        {
-            play["description"] = "按名称从本地曲库点歌".into();
-            play["options"][0]["description"] = "输入曲名或本地曲库中的文件名".into();
-        }
-    }
-    list
+    registration("global", shared)
 }
 /// 每个已配置的控制服务器独立安装一份。
 pub fn control(shared: bool) -> Value {

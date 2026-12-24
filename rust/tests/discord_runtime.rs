@@ -43,6 +43,8 @@ mod idle_review;
 mod interruptions;
 #[path = "discord_runtime/membership.rs"]
 mod membership;
+#[path = "discord_runtime/music.rs"]
+mod music;
 #[path = "discord_runtime/named_mentions.rs"]
 mod named_mentions;
 #[path = "discord_runtime/reconnect.rs"]
@@ -256,6 +258,13 @@ impl Http for Mock {
         _: f64,
     ) -> Result<(u16, Value), FetchError> {
         assert_eq!(method, "POST");
+        if url.ends_with("/tools/search") {
+            // 按歌名找歌。
+            let query = body.unwrap()["query"].as_str().unwrap_or_default();
+            assert!(query.ends_with(" site:bilibili.com"));
+            let hit = json!({"title":"周杰伦《晴天》","url":"https://www.bilibili.com/video/BV1xx411c7mD"});
+            return Ok((200, json!({"results":[hit]})));
+        }
         assert!(url.ends_with("/chat/completions"));
         self.prompts.borrow_mut().push(body.unwrap().clone());
         self.paused.hold("model").await;

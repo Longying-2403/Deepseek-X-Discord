@@ -69,6 +69,11 @@ impl Parser {
         }
     }
 
+    /// 包含 dsbot 包的目录，点歌的辅助进程也从这里取代码。
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
     /// 以正式解析时的权限验证代码和依赖是否可读，返回实际身份及资源限制。
     pub fn probe(&self) -> Option<Value> {
         let body = self.run(json!({"op":"probe"}), &[]).ok()?;

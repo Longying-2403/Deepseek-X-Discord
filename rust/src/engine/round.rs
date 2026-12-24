@@ -378,11 +378,7 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        let system = if system.music {
-            super::tools::local_prompt(build_system_prompt(&system))
-        } else {
-            build_system_prompt(&system)
-        };
+        let system = build_system_prompt(&system);
         let history = std::mem::take(&mut conv.turns)
             .into_iter()
             .map(|t| {
