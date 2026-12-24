@@ -42,8 +42,14 @@ pub(super) struct Round {
     pub memory: MemoryRound,
     pub shared: Shared,
     pub bot_name: String,
-    pub rewrite: Option<Vec<crate::actions::Action>>,
-    pub lookup: Option<(Value, String)>,
+    /// 照念了人设卡、正在让它重说：原来的动作，和那次请求的记账行。
+    pub rewrite: Option<(Vec<crate::actions::Action>, i64)>,
+    /// 先去办的每一步：问了什么、它要办什么。最后和回话一起写进记录。
+    pub steps: Vec<(Value, String)>,
+    /// 看完主人指的文件以后，还能照着改一次人设。
+    pub persona_next: bool,
+    /// 已经点了歌、操作了电脑、改了人设：这一轮作废时不从头再来，免得办两次。
+    pub acted: bool,
     pub thinking: Thinking,
 }
 
@@ -415,7 +421,9 @@ impl<'a> Engine<'a> {
             shared,
             bot_name: info.bot_name.clone(),
             rewrite: None,
-            lookup: None,
+            steps: Vec::new(),
+            persona_next: false,
+            acted: false,
             thinking,
             mode,
             conv,

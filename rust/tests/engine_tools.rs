@@ -282,7 +282,7 @@ async fn check_revocation(before_dispatch: bool) -> Test {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn revoked_while_search_pending_keeps_charge_without_fallback_or_next_query() -> Test {
+async fn revoked_while_searches_pending_keeps_each_charge_without_fallback() -> Test {
     let (db, cfg, parser) = (Store::in_memory()?, AppConfig::default(), Parser::default());
     let http = Mock {
         delayed_unusable_hits: true,
@@ -295,19 +295,20 @@ async fn revoked_while_search_pending_keeps_charge_without_fallback_or_next_quer
     let actions = json!([{"type":"search","query":"班次"},{"type":"search","query":"路线"}]);
     let step = e.finish(req, Ok(completion(actions)), T + 1.)?;
     let mut work = std::pin::pin!(task(step).run(&svc, || T + 2.));
+    // 几个搜索同时发出。
     assert!(futures_util::poll!(&mut work).is_pending());
-    assert_eq!(http.calls.borrow().len(), 1);
+    assert_eq!(http.calls.borrow().len(), 2);
     e.handle_delete(100, &[1])?;
     let ready = work.await?;
-    assert_eq!(http.calls.borrow().len(), 1);
+    assert_eq!(http.calls.borrow().len(), 2, "撤回后不再换备用接口");
     assert!(matches!(e.finish_tools(ready, T + 3.)?, Step::Idle));
-    assert_eq!(db.count_usage(DAY, 1, "search")?, 1);
-    let cost: f64 =
-        db.connection()
-            .query_row("SELECT cost FROM usage WHERE kind='search'", [], |row| {
-                row.get(0)
-            })?;
-    assert_eq!(cost, cfg.pricing.search_cost(1));
+    assert_eq!(db.count_usage(DAY, 1, "search")?, 2);
+    let cost: f64 = db.connection().query_row(
+        "SELECT SUM(cost) FROM usage WHERE kind='search'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!((cost - cfg.pricing.search_cost(2)).abs() < 1e-12);
     Ok(())
 }
 
@@ -385,7 +386,7 @@ async fn proactive_read_is_one_url_no_attachment_and_has_own_search_quota() -> T
     let mut m = msg(1, "https://example.org/first https://example.org/second");
     m.mentions_bot = false;
     m.files.push(FileAttachment {
-        filename: "message.txt".into(),
+        filename: "笔记.txt".into(),
         size: 8,
         fetch: Some(Arc::new(|| panic!("主动回复不允许读附件"))),
         ..Default::default()

@@ -22,6 +22,39 @@ pub(super) struct Meter<'a> {
     clock: Option<&'a dyn Fn() -> f64>,
 }
 
+/// 为什么这次不办。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    Limit,
+    Budget,
+    Cooldown,
+}
+
+type Begun<'a> = std::result::Result<Ticket<'a>, Refused>;
+
+/// 用账期索引缩小查询范围，冷却仍可跨越午夜。
+pub(super) fn image_cooling(
+    store: &Store,
+    budget: &Budget<'_>,
+    cfg: &AppConfig,
+    guild: i64,
+    channel: i64,
+    now: f64,
+) -> Result<bool> {
+    let cooldown = cfg.engine.image_cooldown_seconds;
+    if cooldown <= 0. {
+        return Ok(false);
+    }
+    let since = now - cooldown;
+    let day = budget.day(since)?;
+    store.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage
+         WHERE day>=? AND guild_id=? AND channel_id=? AND kind='image' AND ts>?)",
+        params![day, guild, channel, since],
+        |row| row.get(0),
+    )
+}
+
 impl<'a> Meter<'a> {
     pub(super) fn new(
         budget: Budget<'a>,
@@ -56,7 +89,7 @@ impl<'a> Meter<'a> {
         paid: bool,
         free: bool,
         now: f64,
-    ) -> Result<Option<Ticket<'a>>> {
+    ) -> Result<Begun<'a>> {
         // 工具始终使用普通预算，即使本轮点名回复能用硬上限。
         let call = Call {
             kind,
@@ -65,16 +98,25 @@ impl<'a> Meter<'a> {
         };
         let day = self.budget.day(now)?;
         if limit > 0 && self.store.count_usage(&day, call.guild_id, kind)? >= limit {
-            return Ok(None);
+            return Ok(Err(Refused::Limit));
+        }
+        if kind == "image"
+            && image_cooling(
+                self.store,
+                &self.budget,
+                self.cfg,
+                call.guild_id,
+                call.channel_id,
+                now,
+            )?
+        {
+            return Ok(Err(Refused::Cooldown));
         }
         // 已结算支出达到日限就停止搜索。仅因在途预留或余款不足时仍可改用免费搜索。
-        if matches!(kind, "search" | "autosearch")
+        if matches!(kind, "search" | "autosearch" | "image")
             && self.budget.over(call.guild_id, self.limits, now)?.0
         {
-            return Ok(None);
-        }
-        if kind == "image" && self.image_cooling(now)? {
-            return Ok(None);
+            return Ok(Err(Refused::Budget));
         }
 
         let hold = if paid {
@@ -84,7 +126,7 @@ impl<'a> Meter<'a> {
             None
         };
         if paid && hold.is_none() && !free {
-            return Ok(None);
+            return Ok(Err(Refused::Budget));
         }
         let row = self.store.record_usage(&UsageRecord {
             ts: now,
@@ -95,7 +137,7 @@ impl<'a> Meter<'a> {
             outcome: "pending",
             ..Default::default()
         })?;
-        Ok(Some(Ticket {
+        Ok(Ok(Ticket {
             pay: hold.is_some(),
             paid: Arc::default(),
             meter: self.clone(),
@@ -105,22 +147,6 @@ impl<'a> Meter<'a> {
             finished: false,
             _hold: hold,
         }))
-    }
-
-    fn image_cooling(&self, now: f64) -> Result<bool> {
-        let cooldown = self.cfg.engine.image_cooldown_seconds;
-        if cooldown <= 0. {
-            return Ok(false);
-        }
-        let since = now - cooldown;
-        // 用账期索引缩小查询范围，冷却仍可跨越午夜。
-        let day = self.budget.day(since)?;
-        self.store.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM usage
-             WHERE day>=? AND guild_id=? AND channel_id=? AND kind='image' AND ts>?)",
-            params![day, self.call.guild_id, self.call.channel_id, since],
-            |row| row.get(0),
-        )
     }
 
     fn cost(&self, kind: &str, paid: u64, usage: Usage, now: f64) -> f64 {
@@ -223,8 +249,8 @@ mod tests {
         other.call.channel_id += 1;
         let search = m.begin("search", 1, true, false, 10.)?.unwrap();
         assert!(search.pay);
-        assert!(other.begin("search", 1, false, true, 10.)?.is_none());
-        assert!(other.begin("link", 0, true, false, 10.)?.is_none());
+        assert!(other.begin("search", 1, false, true, 10.)?.is_err());
+        assert!(other.begin("link", 0, true, false, 10.)?.is_err());
         let link = other.begin("link", 0, true, true, 10.)?.unwrap();
         assert!(!link.pay);
         link.finish(true, 0, Usage::default(), 11.)?;
@@ -272,8 +298,8 @@ mod tests {
         assert!(!free.pay);
         free.finish(true, 0, Usage::default(), 2.)?;
         t.finish(true, 1, Usage::default(), 3.)?;
-        assert!(m.begin("search", 0, false, true, 4.)?.is_none());
-        assert!(m.begin("autosearch", 0, true, true, 4.)?.is_none());
+        assert!(m.begin("search", 0, false, true, 4.)?.is_err());
+        assert!(m.begin("autosearch", 0, true, true, 4.)?.is_err());
         assert!(!m.begin("link", 0, true, true, 4.)?.unwrap().pay);
         Ok(())
     }
@@ -309,8 +335,8 @@ mod tests {
             stats.cost,
             cfg.pricing.search_cost(1) + cfg.pricing.cost(&usage, 86401.)
         );
-        assert!(m.begin("autosearch", 1, true, false, 86402.)?.is_none());
-        assert!(m.begin("search", 1, true, false, 86402.)?.is_some());
+        assert!(m.begin("autosearch", 1, true, false, 86402.)?.is_err());
+        assert!(m.begin("search", 1, true, false, 86402.)?.is_ok());
         Ok(())
     }
 
@@ -322,13 +348,13 @@ mod tests {
         cfg.engine.image_cooldown_seconds = 60.;
         let m = meter(&db, &cfg)?;
         let t = m.begin("image", 1, false, true, 86390.)?.unwrap();
-        assert!(m.begin("image", 0, false, true, 86392.)?.is_none());
+        assert!(m.begin("image", 0, false, true, 86392.)?.is_err());
         t.finish(false, 0, Usage::default(), 86400.)?;
         let mut other = m.clone();
         other.call.channel_id += 1;
-        assert!(other.begin("image", 1, false, true, 86401.)?.is_some());
-        assert!(m.begin("image", 0, false, true, 86449.)?.is_none());
-        assert!(m.begin("image", 0, false, true, 86450.)?.is_some());
+        assert!(other.begin("image", 1, false, true, 86401.)?.is_ok());
+        assert!(m.begin("image", 0, false, true, 86449.)?.is_err());
+        assert!(m.begin("image", 0, false, true, 86450.)?.is_ok());
         Ok(())
     }
 
@@ -339,7 +365,7 @@ mod tests {
         cfg.pricing.fetch_per_1000 = 500.;
         let mut m = meter(&db, &cfg)?;
         m.call.private = true;
-        assert!(m.begin("link", 0, true, false, 0.)?.is_none());
+        assert!(m.begin("link", 0, true, false, 0.)?.is_err());
         m.call.owner = true;
         let t = m.begin("link", 0, true, false, 1.)?.unwrap();
         t.finish(false, 1, Usage::default(), 2.)?;

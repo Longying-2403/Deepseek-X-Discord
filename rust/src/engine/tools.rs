@@ -19,7 +19,7 @@ use crate::{
     models::{ChatMessage, Picture, Role},
     net::Http,
     prompts::SystemPrompt,
-    render::{RoundOptions, neutralize, render_round},
+    render::{RoundOptions, ToolOptions, neutralize, render_round, render_tool_result},
     settings::View,
     store::{Store, chat::Conversation},
     textutil::one_line,
@@ -132,8 +132,11 @@ pub(super) struct RoundTools {
     auto_search: bool,
     links: bool,
     files: bool,
+    pastes: bool,
     vision: bool,
     images: bool,
+    /// 最近连着发不出图：先不找，找到了也发不了。
+    blocked: bool,
     memes: bool,
     search_limit: u64,
     auto_limit: u64,
@@ -200,8 +203,10 @@ impl RoundTools {
                 auto && sys.auto_links
             },
             files: mention && on("files"),
+            pastes: on("files"),
             vision,
             images: sys.images,
+            blocked: at < st.media_blocked_until,
             memes,
             search_limit,
             image_limit,
@@ -212,14 +217,18 @@ impl RoundTools {
         }
     }
 
-    pub fn external(&self, actions: &[Action]) -> bool {
-        actions.iter().any(|a| match a {
-            Action::Read { .. } => self.links || self.files,
-            Action::Search { .. } => self.auto_search || self.search && self.left.mention,
-            Action::Image { .. } => self.images,
-            Action::Music { .. } | Action::Desktop { .. } => self.left.mention,
-            _ => false,
-        })
+    /// 搜索、找图只看开关和名额，不和同时进行的读取抢同一份状态。
+    fn rules(&self) -> Self {
+        Self {
+            search: self.search,
+            auto_search: self.auto_search,
+            images: self.images,
+            blocked: self.blocked,
+            search_limit: self.search_limit,
+            auto_limit: self.auto_limit,
+            image_limit: self.image_limit,
+            ..Default::default()
+        }
     }
 
     pub fn select(&mut self, a: &Action, guild: u64, features: Option<&Features>) -> bool {
@@ -263,6 +272,21 @@ impl RoundTools {
             }
         }
     }
+}
+
+/// 要先去办、办完再回话的动作。
+pub(super) fn is_tool(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Read { .. }
+            | Action::Search { .. }
+            | Action::Recall { .. }
+            | Action::Persona { .. }
+            | Action::Image { .. }
+            | Action::Who { .. }
+            | Action::Music { .. }
+            | Action::Desktop { .. }
+    )
 }
 
 pub(super) struct Discovery {
@@ -453,65 +477,144 @@ impl<'a> Engine<'a> {
         let thinking = round.thinking;
         self.request(round, input, thinking, at)
     }
-    pub(super) fn followup(
+    /// 这一次先去办哪些动作。被叫到时都去办，用不了的会照实告诉它，不能让叫它的人什么都等不到。
+    /// 没人叫它时只有现在就能办的几种，各一个，不为办不成的多问一次模型。
+    pub(super) fn pick(&self, round: &Round, actions: &[Action], at: f64) -> Result<Vec<Action>> {
+        let take = |kind: &str, limit: usize| {
+            actions
+                .iter()
+                .filter(|a| a.kind() == kind)
+                .take(limit)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        if !round.steps.is_empty() {
+            return Ok(take("persona", usize::from(round.persona_next)));
+        }
+        let mention = round.mode == Mode::Mention;
+        let mut picked = Vec::new();
+        for (kind, limit) in [
+            ("read", 3),
+            ("search", self.cfg.engine.max_searches_per_round.max(1)),
+            ("recall", 2),
+            ("who", 2),
+            ("image", 1),
+            ("music", usize::MAX),
+            ("desktop", usize::MAX),
+        ] {
+            let found = take(kind, if mention { limit } else { 1 });
+            let outside = !matches!(kind, "recall" | "who");
+            if found.is_empty()
+                || outside && self.tools.is_none()
+                || !mention && !self.ready(round, kind, at)?
+            {
+                continue;
+            }
+            picked.extend(found);
+        }
+        // 改人设要单独来。和看文件放在一起时先不改，看完那一步还能改。和搜索、翻记录一起时不改，
+        // 免得照着没看过的内容，或者网页、别的频道里别人写的东西去改。
+        if picked.is_empty() && mention {
+            picked = take("persona", 1);
+        }
+        Ok(picked)
+    }
+
+    fn ready(&self, round: &Round, kind: &str, at: f64) -> Result<bool> {
+        let t = &round.tools;
+        let (on, usage, limit) = match kind {
+            "image" => (t.images, "image", t.image_limit),
+            "search" => (t.auto_search, "autosearch", t.auto_limit),
+            "read" => (t.links, "link", self.cfg.engine.daily_link_limit as u64),
+            _ => return Ok(false),
+        };
+        let room = round.lease.room;
+        let gid = sql_id(room.guild)?;
+        if !on
+            || limit > 0
+                && self
+                    .store
+                    .count_usage(&self.budget.day(at)?, gid, usage)?
+                    >= limit
+        {
+            return Ok(false);
+        }
+        Ok(match kind {
+            "image" => !meter::image_cooling(
+                self.store,
+                &self.budget,
+                self.cfg,
+                gid,
+                sql_id(room.id)?,
+                at,
+            )?,
+            "search" => {
+                let limits = Limits::from_settings(&self.settings, room.context())?;
+                !self.budget.over(gid, limits, at)?.0
+            }
+            _ => true,
+        })
+    }
+
+    /// 先去办，办完再问它一次。历史里只记真正去办的动作，同批夹带的写卡、写记忆和说的话都不算。
+    pub(super) fn tool_step(
         &mut self,
         mut round: Round,
         mut input: Vec<ChatMessage>,
-        mut actions: Vec<Action>,
+        actions: Vec<Action>,
         row: i64,
         at: f64,
     ) -> Result<Step<'a>> {
-        let mention = round.mode == Mode::Mention;
-        let t = &round.tools;
-        let mut reads = if mention { 3 } else { 1 };
-        let mut searches = if mention {
-            self.cfg.engine.max_searches_per_round
-        } else {
-            1
-        };
-        let mut image = 1;
-        let mut who = 2;
-        let mut recalls = 2;
-        actions.retain(|a| {
-            let left = match a {
-                Action::Read { .. } if t.files || t.links => &mut reads,
-                Action::Search { .. } if t.auto_search || mention && t.search => &mut searches,
-                Action::Image { .. } if t.images => &mut image,
-                Action::Who { .. } if mention => &mut who,
-                Action::Recall { .. } if mention => &mut recalls,
-                Action::Music { .. } | Action::Desktop { .. } if mention => return true,
-                _ => return false,
-            };
-            if *left == 0 {
-                return false;
-            }
-            *left -= 1;
-            true
-        });
         let kinds = actions
             .iter()
             .map(Action::kind)
             .collect::<std::collections::BTreeSet<_>>();
         self.store
             .set_outcome(row, &kinds.into_iter().collect::<Vec<_>>().join("+"))?;
-        let sections = if who < 2 || recalls < 2 {
-            self.lookup(&mut round, &actions)?
-        } else {
-            Vec::new()
-        };
-        // 只把允许的工具参数放回上下文。丢掉模型同批夹带的写记忆、写卡及原始 JSON 额外字段。
+        round.persona_next = round.steps.is_empty()
+            && round.owner
+            && actions.iter().any(|a| matches!(a, Action::Read { .. }));
+        let mut sections = self.lookup(&mut round, &actions)?;
+        if let Some(change @ Action::Persona { .. }) = actions.first() {
+            sections.push(self.change_persona(&mut round, change, at)?);
+        }
         let raw = actions::dump_actions(&actions);
-        round.lookup = Some((
+        round.steps.push((
             input.last().ok_or(Error::InvalidQuery)?.content.clone(),
             raw.clone(),
         ));
         input.push(ChatMessage::new(Role::Assistant, raw));
         round.memory.untrusted();
         round.retried = false;
-        if !self.current(&round, at)? {
-            return Ok(self.stopped(round));
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Read { .. }
+                    | Action::Search { .. }
+                    | Action::Image { .. }
+                    | Action::Music { .. }
+                    | Action::Desktop { .. }
+            )
+        }) {
+            if !self.current(&round, at)? {
+                return Ok(self.stopped(round));
+            }
+            return self.tool_task(round, input, Stage::Followup { actions, sections });
         }
-        self.tool_task(round, input, Stage::Followup { actions, sections })
+        let next = render_tool_result(
+            &[],
+            &[],
+            &sections,
+            &[],
+            &ToolOptions {
+                targets: &round.targets,
+                kind: round.kind(),
+                ..Default::default()
+            },
+        );
+        input.push(ChatMessage::new(Role::User, next));
+        let thinking = round.thinking;
+        self.request(round, input, thinking, at)
     }
     pub fn finish_tools(&mut self, ready: Prepared<'a>, at: f64) -> Result<Step<'a>> {
         let Task {

@@ -171,6 +171,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             })
     }
     fn note(&mut self, cid: u64, text: String) {
+        let text = Outgoing::Text {
+            text,
+            reply_to: None,
+            ping: false,
+        };
+        self.aside(cid, text);
+    }
+    /// 不属于某一轮回话的消息或反应，在后台发，发不出去就算了。
+    fn aside(&mut self, cid: u64, out: Outgoing) {
         let api = self.api.clone();
         let stop = self.stopping.subscribe();
         let valid = self.state.notice_guard(cid, &self.engine);
@@ -178,11 +187,6 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             if *stop.borrow() || !valid() {
                 return Ok(Done::Sent(None));
             }
-            let out = Outgoing::Text {
-                text,
-                reply_to: None,
-                ping: false,
-            };
             let result = delivery::send_checked(&api, cid, out, &Default::default(), &[], || {
                 !*stop.borrow() && valid()
             })

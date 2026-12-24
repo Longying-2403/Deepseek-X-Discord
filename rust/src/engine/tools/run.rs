@@ -1,15 +1,21 @@
 use super::{
-    Action, ChatMessage, Http, Prepared, Role, RoundTools, Services, Stage, Task,
+    Action, ChatMessage, Http, Mode, Prepared, Role, Round, RoundTools, Services, Stage, Task,
     media::{self, Plan, Reader},
+    meter::Refused,
 };
 use crate::{
     engine::DispatchGuard,
-    models::{DocSource, Usage},
+    models::{Picture, Usage},
     net::FetchError,
+    prompts::{
+        IMAGE_BLOCKED, IMAGE_BUDGET, IMAGE_COOLDOWN, IMAGE_FAILED, IMAGE_LIMIT, IMAGE_NONE,
+        IMAGE_OFF, format_prompt,
+    },
     render::{Gallery, ToolOptions, neutralize, render_search, render_tool_result},
     store::Store,
     textutil::one_line,
 };
+use futures_util::future::join_all;
 use rusqlite::Result;
 use serde_json::Value;
 
@@ -62,23 +68,34 @@ impl<H: Http> Http for GuardedHttp<'_, H> {
     }
 }
 
+const ANSWER_ANYWAY: &str = "凭你已有的知识回答，拿不准就直说。）";
+
 impl<H: Http> Reader<'_, '_, H> {
+    /// 返回给模型看的结果，以及有没有搜到东西。
     async fn search(&self, query: &str, t: &RoundTools, auto: bool) -> Result<(String, bool)> {
+        let shown = neutralize(&one_line(query, 60));
+        let refuse = |why: String| Ok((format!("（想搜「{shown}」，但{why}。{ANSWER_ANYWAY}"), false));
+        if !(t.search || auto) {
+            return refuse("这里不能上网搜".into());
+        }
         let (kind, limit) = if auto {
             ("autosearch", t.auto_limit)
         } else {
             ("search", t.search_limit)
         };
         let w = &self.web;
-        let Some(ticket) = self.meter.begin(
+        let ticket = match self.meter.begin(
             kind,
             limit,
             w.paid_search(),
             w.free_search(),
             (self.clock)(),
-        )?
-        else {
-            return Ok(("（今天的搜索次数或预算已用完，拿不准就直说）".into(), false));
+        )? {
+            Ok(ticket) => ticket,
+            Err(Refused::Limit) => {
+                return refuse(format!("今天这个服务器的搜索次数用完了（{limit} 次）"));
+            }
+            Err(_) => return refuse("今天的预算用完了".into()),
         };
         let cap = self.cfg.search_max_chars;
         let result = w
@@ -88,34 +105,39 @@ impl<H: Http> Reader<'_, '_, H> {
         match result {
             Ok(got) => {
                 ticket.finish(true, got.paid, got.usage, (self.clock)())?;
-                let ok = !got.summary.trim().is_empty() || !got.sources.is_empty();
+                let ok = !got.sources.is_empty() || !got.summary.trim().is_empty();
                 Ok((render_search(query, &got.summary, &got.sources, cap), ok))
             }
             Err(err) => {
                 ticket.finish(false, err.paid, Usage::default(), (self.clock)())?;
-                Ok((
-                    format!(
-                        "（这次没搜成：{}。拿不准就直说）",
-                        neutralize(&one_line(&err.message, 140))
-                    ),
-                    false,
-                ))
+                Ok((format!("（搜「{shown}」失败了。{ANSWER_ANYWAY}"), false))
             }
         }
     }
 
+    /// 找到了返回候选图，没找成返回给模型看的说明。
     async fn pictures(
         &self,
         query: &str,
-        t: &mut RoundTools,
-        notes: &mut Vec<String>,
-    ) -> Result<Option<Gallery>> {
-        let Some(ticket) = self
+        t: &RoundTools,
+    ) -> Result<std::result::Result<Vec<Picture>, String>> {
+        let limit = t.image_limit.to_string();
+        let shown = neutralize(&one_line(query, 60));
+        let note = |text| Ok(Err(format_prompt(text, &[("query", &shown), ("limit", &limit)])));
+        if t.blocked {
+            return note(IMAGE_BLOCKED);
+        }
+        if !t.images {
+            return note(IMAGE_OFF);
+        }
+        let begun = self
             .meter
-            .begin("image", t.image_limit, false, true, (self.clock)())?
-        else {
-            notes.push("（频道还在找图冷却中，或今天的次数已用完）".into());
-            return Ok(None);
+            .begin("image", t.image_limit, false, true, (self.clock)())?;
+        let ticket = match begun {
+            Ok(ticket) => ticket,
+            Err(Refused::Limit) => return note(IMAGE_LIMIT),
+            Err(Refused::Cooldown) => return note(IMAGE_COOLDOWN),
+            Err(Refused::Budget) => return note(IMAGE_BUDGET),
         };
         let ec = self.cfg;
         let result = self
@@ -128,19 +150,11 @@ impl<H: Http> Reader<'_, '_, H> {
             )
             .await;
         ticket.finish(result.is_ok(), 0, Usage::default(), (self.clock)())?;
-        t.gallery = result.unwrap_or_default();
-        if t.gallery.is_empty() {
-            notes.push("（这次没找到能发的图片）".into());
-            return Ok(None);
+        match result {
+            Ok(found) if found.is_empty() => note(IMAGE_NONE),
+            Ok(found) => Ok(Ok(found)),
+            Err(_) => note(IMAGE_FAILED),
         }
-        Ok(Some(Gallery {
-            query: query.to_owned(),
-            items: t
-                .gallery
-                .iter()
-                .map(|pic| (pic.description.clone(), pic.uri.clone()))
-                .collect(),
-        }))
     }
 }
 
@@ -180,7 +194,9 @@ impl<'a> Task<'a> {
             meter: &self.meter.with_clock(&clock),
             clock: &clock,
         };
-        let r = &mut self.round;
+        let Round {
+            tools, numbered, ..
+        } = &mut self.round;
         let mut news = None;
         match &mut self.stage {
             Stage::Initial {
@@ -189,15 +205,28 @@ impl<'a> Task<'a> {
                 plan,
                 ..
             } => {
-                let plan = std::mem::take(plan);
-                let blocks = reader.read(&mut r.tools, plan).await?;
+                // 看图和读文件、打开链接互不相干，同时办。
+                let vision = tools.vision;
+                let pictures = async {
+                    if vision {
+                        media::images(numbered, &guard, services.parser, self.cfg).await
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let (blocks, pictures) =
+                    futures_util::join!(reader.read(tools, std::mem::take(plan)), pictures);
+                let blocks = blocks?;
+                let r = &mut self.round;
                 if !blocks.is_empty() {
                     r.memory.untrusted();
                 }
                 for (mid, block) in blocks {
                     render.docs.entry(mid).or_default().push(block);
                 }
-                media::images(r, render, services.parser, self.cfg).await;
+                for (mid, picture) in pictures {
+                    render.images.entry(mid).or_default().push(picture);
+                }
                 if let Some(plan) = scout {
                     for query in plan.queries.iter().take(self.cfg.max_searches_per_round) {
                         if !guard.current(store) {
@@ -214,53 +243,74 @@ impl<'a> Task<'a> {
             }
             Stage::Followup { actions, sections } => {
                 // 先核对当前对话的授权，再读取网络或附件，外部内容不能授权这一轮的操作。
-                super::controls::execute(r, actions, sections, &clock).await;
-                let mut plan = Plan::requested(r, actions);
+                let r = &mut self.round;
+                let mut done = Vec::new();
+                r.acted |= super::controls::execute(r, actions, &mut done, &clock).await;
+                let mut plan = Plan::requested(r, &reader.web, actions);
                 let file_notes = std::mem::take(&mut plan.notes);
-                let blocks = reader
-                    .read(&mut r.tools, plan)
-                    .await?
-                    .into_iter()
-                    .map(|(_, b)| b)
-                    .collect::<Vec<_>>();
-                let mut notes = Vec::new();
-                let mut gallery = None;
-                for a in actions.iter() {
-                    if !guard.current(store) {
-                        break;
+                let wanted = plan.wanted;
+                let auto = r.mode == Mode::Proactive;
+                let mut tools = std::mem::take(&mut r.tools);
+                // 上网搜、找图只是去拿资料，和读文件、打开链接互不相干，同时去办。
+                // 名额仍照它写的顺序先占。
+                let rules = tools.rules();
+                let searches = join_all(actions.iter().filter_map(|a| {
+                    let Action::Search { query } = a else {
+                        return None;
+                    };
+                    Some(reader.search(query, &rules, auto))
+                }));
+                let wanted_image = actions.iter().find_map(|a| match a {
+                    Action::Image { query } => Some(query.as_str()),
+                    _ => None,
+                });
+                let pictures = async {
+                    match wanted_image {
+                        Some(query) => reader.pictures(query, &rules).await.map(Some),
+                        None => Ok(None),
                     }
-                    match a {
-                        Action::Search { query } => {
-                            let (section, _) =
-                                reader.search(query, &r.tools, r.tools.auto_search).await?;
-                            sections.push(section);
-                        }
-                        Action::Image { query } => {
-                            gallery = reader.pictures(query, &mut r.tools, &mut notes).await?
-                        }
-                        _ => {}
-                    }
-                }
-                let files = actions.iter().any(|a| matches!(a, Action::Read { .. }));
-                let links = blocks.iter().any(|b| b.source == DocSource::Link);
-                let header = if !links {
-                    None
-                } else if blocks.iter().any(|b| b.source == DocSource::File) {
-                    Some("（你要看的文件和链接：）")
-                } else {
-                    Some("（你要打开的链接：）")
                 };
+                let (blocks, searches, pictures) =
+                    futures_util::join!(reader.read(&mut tools, plan), searches, pictures);
+                let blocks: Vec<_> = blocks?.into_iter().map(|(_, b)| b).collect();
+                let mut all = Vec::new();
+                for found in searches {
+                    all.push(found?.0);
+                }
+                all.append(sections);
+                let mut gallery = None;
+                match pictures? {
+                    Some(Ok(found)) => {
+                        gallery = Some(Gallery {
+                            query: wanted_image.unwrap_or_default().to_owned(),
+                            items: found
+                                .iter()
+                                .map(|pic| (pic.description.clone(), pic.uri.clone()))
+                                .collect(),
+                        });
+                        tools.gallery = found;
+                    }
+                    Some(Err(note)) => all.push(note),
+                    None => {}
+                }
+                all.append(&mut done);
+                r.tools = tools;
+                let files = actions.iter().any(|a| matches!(a, Action::Read { .. }));
                 let next = render_tool_result(
                     &blocks,
                     &file_notes,
-                    sections,
-                    &notes,
+                    &all,
+                    &[],
                     &ToolOptions {
                         files,
                         targets: &r.targets,
                         kind: r.kind(),
                         gallery: gallery.as_ref(),
-                        header,
+                        header: match wanted {
+                            (false, true) => Some("（你要打开的链接：）"),
+                            (true, true) => Some("（你要看的文件和链接：）"),
+                            _ => None,
+                        },
                         hint: None,
                     },
                 );

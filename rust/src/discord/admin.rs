@@ -7,13 +7,14 @@ use super::{
 use crate::{
     config::{self, Kind, Level, PRESETS, RESET_WORDS, format_value},
     engine::{
+        persona,
         Engine,
         budget::Budget,
         reminders::{when_text, where_text, whom_text},
     },
     files::{MemeLibrary, Parser},
     net::HttpClient,
-    prompts::{DEFAULT_PERSONA, PERSONA_MAX_CHARS},
+    prompts::PERSONA_MAX_CHARS,
     settings::{Context as Room, Scope},
     store::{
         Store,
@@ -209,26 +210,6 @@ fn configure(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>, room: Room)
         text.push_str("\n仅共享确认所有人都能看到的频道记忆。");
     }
     Ok(reply(text))
-}
-
-fn inherited(e: &Engine<'_>, room: Room, scope: Scope) -> String {
-    let parent = match scope {
-        Scope::Channel(_) => Room {
-            channel_id: None,
-            ..room
-        },
-        Scope::Category(_) => Room {
-            guild_id: room.guild_id,
-            ..Room::default()
-        },
-        _ => Room::default(),
-    };
-    e.settings
-        .get("persona", parent)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_PERSONA)
-        .into()
 }
 
 fn save_persona(
@@ -877,7 +858,7 @@ impl Admin {
                 let Some(scope) = scope(i, place, "persona") else {
                     return Ok(reply("这里没有类别，请选别的范围。"));
                 };
-                let base = inherited(e, place, scope);
+                let base = persona::inherited(&e.settings, place, scope);
                 let current = e.settings.overrides(scope);
                 let text = current
                     .get("persona")

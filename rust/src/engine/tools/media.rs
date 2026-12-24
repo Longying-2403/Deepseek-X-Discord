@@ -1,5 +1,8 @@
 //! 只保留本频道最近的下载入口。模型只能用当前会话中可见的短编号选择消息。
-use super::{Meter, Round, RoundTools};
+use super::{
+    Meter, Round, RoundTools,
+    meter::{Refused, Ticket},
+};
 use crate::{
     actions::Action,
     config::EngineConfig,
@@ -9,12 +12,20 @@ use crate::{
         DocBlock, DocSource, FileAttachment, FileText, ImageKind, IncomingMessage, LinkRef, Usage,
     },
     net::Http,
-    render::RoundOptions,
+    render::neutralize,
     store::chat::Conversation,
+    textutil::one_line,
     web,
 };
+use futures_util::future::join_all;
 use rusqlite::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+// Discord 把太长的消息自动转成附件，没人叫它时也给它看个开头，就像普通的长消息。
+const PASTE_NAME: &str = "message.txt";
+const PASTE_MAX_BYTES: u64 = 1_000_000;
+const MAX_PASTE_PREVIEWS: usize = 3;
+const MAX_DOC_IMAGES: usize = 4;
 
 /// 下载可能先等连接池、再跟随重定向。撤回后不再轮询这些不计费的读操作。
 /// 收费 API 仍需等已提交的请求返回，由工具账本按实际结果结算。
@@ -108,7 +119,8 @@ pub(super) struct Remaining {
     files: usize,
     links: usize,
     chars: usize,
-    pages: usize,
+    images: usize,
+    vision: bool,
 }
 impl Remaining {
     pub fn new(cfg: &EngineConfig, mention: bool, vision: bool) -> Self {
@@ -117,7 +129,8 @@ impl Remaining {
             files: cfg.max_files_per_round,
             links: if mention { cfg.max_links_per_round } else { 1 },
             chars: cfg.file_round_max_chars,
-            pages: if vision { 4 } else { 0 },
+            images: MAX_DOC_IMAGES,
+            vision,
         }
     }
 }
@@ -139,75 +152,49 @@ pub(super) struct Plan {
     files: Vec<Item>,
     links: Vec<Item>,
     pub notes: Vec<String>,
+    /// 它要看的是文件还是链接，决定结果开头怎么写。
+    pub wanted: (bool, bool),
 }
 
 impl Plan {
     pub fn needed(&self, r: &Round) -> bool {
         !self.files.is_empty()
             || !self.links.is_empty()
-            || r.tools.vision
-                && r.tools.left.mention
-                && r.numbered.iter().any(|(_, m)| !m.images.is_empty())
+            || r.tools.vision && r.numbered.iter().any(|(_, m)| !m.images.is_empty())
     }
-    fn add(&mut self, r: &Round, e: &Entry, anchor: u64, explicit: bool) {
+    /// 不用它开口就直接附上的：只要还没看过、也没确定读不了的。
+    fn add(&mut self, r: &Round, e: &Entry, anchor: u64) {
         let label = r
             .messages
             .iter()
             .find(|(_, mid)| **mid == e.mid as i64)
             .map_or_else(|| "之前".into(), |(sid, _)| format!("#{sid}"));
-        let t = &r.tools;
-        let mut skip = |key: &Key| {
-            if let Some(mark) = e.seen.get(key)
-                && (!explicit || mark.is_some())
-            {
-                if explicit {
-                    self.notes
-                        .push(format!("（{label} 的内容前面已经给你看过了，往上翻就有）"));
-                }
-                true
-            } else {
-                false
-            }
+        let item = |key, source| Item {
+            anchor,
+            mid: e.mid,
+            label: label.clone(),
+            key,
+            source,
         };
-        if t.files {
+        if r.tools.files {
             for file in &e.files {
                 let key = Key::File(file.filename.clone(), file.size);
-                if !skip(&key) {
-                    self.files.push(Item {
-                        anchor,
-                        mid: e.mid,
-                        label: label.clone(),
-                        key,
-                        source: Source::File(file.clone(), false),
-                    });
+                if !e.seen.contains_key(&key) {
+                    self.files.push(item(key, Source::File(file.clone(), false)));
                 }
             }
         }
-        if t.links {
+        if r.tools.links {
             for link in &e.links {
                 let key = Key::Link(link.url.clone());
-                if !skip(&key) {
-                    self.links.push(Item {
-                        anchor,
-                        mid: e.mid,
-                        label: label.clone(),
-                        key,
-                        source: Source::Link(link.clone()),
-                    });
+                if !e.seen.contains_key(&key) {
+                    self.links.push(item(key, Source::Link(link.clone())));
                 }
             }
-        } else if explicit && !e.links.is_empty() {
-            self.notes.push("（打开链接的功能被关掉了）".into());
-        }
-        if !t.files && explicit && !e.files.is_empty() {
-            self.notes.push(format!("（这次不能读 {label} 的文件）"));
         }
     }
     pub fn initial(r: &Round) -> Self {
         let mut plan = Self::default();
-        if !r.tools.left.mention || (!r.tools.links && !r.tools.files) {
-            return plan;
-        }
         let entries = &r.tools.recent.0;
         let mut selected = HashSet::new();
         let shown = r
@@ -232,17 +219,20 @@ impl Plan {
                 } else {
                     m.message_id
                 };
-                plan.add(r, e, anchor, false);
+                plan.add(r, e, anchor);
             }
         }
-        if r.tools.files {
+        if r.tools.pastes {
             let mut previews = 0;
             for (sid, m) in &r.numbered {
                 if selected.contains(&m.message_id) {
                     continue;
                 }
                 for file in &m.files {
-                    if file.filename == "message.txt" && file.size <= 1024 * 1024 && previews < 3 {
+                    if file.filename == PASTE_NAME
+                        && file.size <= PASTE_MAX_BYTES
+                        && previews < MAX_PASTE_PREVIEWS
+                    {
                         plan.files.push(Item {
                             anchor: m.message_id,
                             mid: m.message_id,
@@ -257,22 +247,97 @@ impl Plan {
         }
         plan
     }
-    pub fn requested(r: &Round, actions: &[Action]) -> Self {
+    /// 它自己要看的。看不了的逐个说明原因，免得它以为看过了。
+    pub fn requested(r: &Round, web: &web::Web<'_, impl Http>, actions: &[Action]) -> Self {
+        let t = &r.tools;
+        let mention = t.left.mention;
         let mut plan = Self::default();
+        let mut off = (false, false);
         for a in actions {
             let Action::Read { to } = a else { continue };
-            if let Some(&mid) = r.messages.get(&i64::from(*to))
-                && let Some(e) = r.tools.recent.0.iter().find(|e| e.mid == mid as u64)
-            {
-                plan.add(r, e, e.mid, true);
-            } else {
+            let entry = r
+                .messages
+                .get(&i64::from(*to))
+                .and_then(|&mid| t.recent.0.iter().find(|e| e.mid == mid as u64));
+            let (mut files, links) =
+                entry.map_or((false, false), |e| (!e.files.is_empty(), !e.links.is_empty()));
+            if !mention && files {
+                plan.notes
+                    .push(format!("（#{to} 的文件要有人叫你才能看，这次没看）"));
+                files = false;
+                if !links {
+                    continue;
+                }
+            }
+            let Some(e) = entry.filter(|_| files || links) else {
                 plan.notes.push(format!(
                     "（#{to} 里没有能读的文件或链接，或者太久已经拿不到了）"
                 ));
+                continue;
+            };
+            plan.wanted.0 |= files;
+            plan.wanted.1 |= links;
+            let label = format!("#{to}");
+            let item = |key, source| Item {
+                anchor: e.mid,
+                mid: e.mid,
+                label: label.clone(),
+                key,
+                source,
+            };
+            let seen = |key: &Key| e.seen.get(key).is_some_and(Option::is_some);
+            if files && !t.files {
+                if !std::mem::replace(&mut off.0, true) {
+                    plan.notes
+                        .push("（读文件的功能被关掉了，看不了文件）".into());
+                }
+            } else if files {
+                for file in &e.files {
+                    let key = Key::File(file.filename.clone(), file.size);
+                    if seen(&key) {
+                        let name = neutralize(&one_line(&file.filename, 60));
+                        plan.notes.push(format!(
+                            "（#{to} 的文件「{name}」前面已经给你看过了，往上翻就有）"
+                        ));
+                    } else {
+                        plan.files.push(item(key, Source::File(file.clone(), false)));
+                    }
+                }
+            }
+            if links && !t.links {
+                if !std::mem::replace(&mut off.1, true) {
+                    plan.notes
+                        .push("（打开链接的功能被关掉了，链接只看得到 Discord 的预览）".into());
+                }
+                continue;
+            }
+            for link in &e.links {
+                let name = neutralize(&one_line(&link_name(link), 40));
+                let key = Key::Link(link.url.clone());
+                if seen(&key) {
+                    plan.notes.push(format!(
+                        "（#{to} 的链接「{name}」前面已经给你看过了，往上翻就有）"
+                    ));
+                } else if !web.readable(&link.url) {
+                    plan.notes.push(format!("（#{to} 的链接「{name}」打不开：这里只能打开 X 的推文，别的网站只看得到 Discord 的预览）"));
+                } else if !mention && !plan.links.is_empty() {
+                    plan.notes.push(format!(
+                        "（没人叫你时一次只打开一个链接，#{to} 的「{name}」没打开）"
+                    ));
+                } else {
+                    plan.links.push(item(key, Source::Link(link.clone())));
+                }
             }
         }
         plan
     }
+}
+
+fn link_name(link: &LinkRef) -> String {
+    link.title
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| web::site_name(&link.url))
 }
 
 fn skipped(error: &str) -> FileText {
@@ -303,10 +368,14 @@ impl<H: Http> Reader<'_, '_, H> {
             return (result, false);
         }
         if !preview && b.files == 0 {
-            return (skipped("这一轮读的文件已经太多了"), false);
+            let most = ec.max_files_per_round;
+            return (
+                skipped(&format!("一次最多读 {most} 个文件，这个没读")),
+                false,
+            );
         }
         if b.chars < 500 {
-            return (skipped("这一轮读的内容已经太多了"), false);
+            return (skipped("这一轮读的内容已经太多了，这个没读"), false);
         }
         let max = if preview {
             ec.max_chars_per_message
@@ -315,7 +384,7 @@ impl<H: Http> Reader<'_, '_, H> {
         }
         .max(1);
         let cap = b.chars.min(max);
-        let Some(result) = download(
+        let Some(mut result) = download(
             self.guard,
             self.parser.attachment(att, ec.file_max_bytes, cap),
         )
@@ -327,135 +396,200 @@ impl<H: Http> Reader<'_, '_, H> {
             b.files -= 1;
         }
         b.chars = b.chars.saturating_sub(result.text.chars().count());
-        let partial = preview || result.truncated && cap < max;
+        let trimmed = fit_images(&mut result, b, false);
+        let partial = preview || result.truncated && cap < max || trimmed;
         (result, partial)
     }
-    async fn link(&self, link: &LinkRef, b: &mut Remaining) -> Result<(String, FileText, bool)> {
-        let url = &link.url;
-        let name = link
-            .title
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| web::site_name(url));
+
+    /// 先占好名额、字数和当天的次数，再去打开。别的频道同时在打开时也不会一起超过上限。
+    fn reserve_link(
+        &self,
+        url: &str,
+        b: &mut Remaining,
+    ) -> Result<std::result::Result<(Ticket<'_>, usize), FileText>> {
+        let ec = self.cfg;
+        if b.links == 0 {
+            let most = if b.mention { ec.max_links_per_round } else { 1 };
+            return Ok(Err(skipped(&format!(
+                "一次最多打开 {most} 个链接，这个没打开"
+            ))));
+        }
+        if b.chars < 500 {
+            return Ok(Err(skipped("这一轮读的内容已经太多了，这个没打开")));
+        }
         let w = &self.web;
-        if !w.readable(url) {
-            return Ok((name, skipped("这里只能看到链接预览"), false));
-        }
-        if b.links == 0 || b.chars < 500 {
-            return Ok((name, skipped("这一轮打开的链接或内容太多了"), false));
-        }
         let paid = w.paid_fetch(url);
-        let Some(ticket) = self.meter.begin(
-            "link",
-            self.cfg.daily_link_limit as u64,
-            paid,
-            !paid || w.free_search(),
-            (self.clock)(),
-        )?
-        else {
-            return Ok((name, skipped("今天的链接次数或预算已用完"), false));
-        };
-        let max = self.cfg.link_max_chars.max(1);
-        let cap = b.chars.min(max);
-        b.links -= 1;
-        let side = (b.pages > 0 && !link.preview_image).then_some(self.cfg.image_max_side);
-        let got = w
-            .metered(ticket.paid.clone())
-            .read(url, cap, side, ticket.pay)
-            .await;
-        ticket.finish(
-            got.result.error.is_empty(),
-            got.paid,
-            Usage::default(),
-            (self.clock)(),
-        )?;
-        b.chars = b.chars.saturating_sub(got.result.text.chars().count());
-        let partial = got.result.truncated && cap < max;
-        Ok((
-            if got.title.is_empty() {
-                name
-            } else {
-                got.title
+        let limit = ec.daily_link_limit as u64;
+        let free = !paid || w.free_search();
+        Ok(
+            match self
+                .meter
+                .begin("link", limit, paid, free, (self.clock)())?
+            {
+                Ok(ticket) => {
+                    let cap = b.chars.min(ec.link_max_chars.max(1));
+                    b.chars -= cap;
+                    b.links -= 1;
+                    Ok((ticket, cap))
+                }
+                Err(Refused::Limit) => Err(skipped(&format!(
+                    "今天这个服务器打开链接的次数用完了（{limit} 个）"
+                ))),
+                Err(_) => Err(skipped("今天的预算用完了，这个没打开")),
             },
-            got.result,
-            partial,
-        ))
+        )
     }
+
+    /// 文件一个一个读，解析很占内存。链接只是等网络，同时打开。
     pub async fn read(&self, t: &mut RoundTools, plan: Plan) -> Result<Vec<(u64, DocBlock)>> {
         let mut out = Vec::new();
         let b = &mut t.left;
-        for item in plan.files.into_iter().chain(plan.links) {
-            if !self.guard.current(self.meter.store) {
-                break;
-            }
-            let (source, name, mut result, partial) = match item.source {
-                Source::File(att, preview) => {
-                    let (res, partial) = self.file(&att, preview, b).await;
-                    (DocSource::File, att.filename, res, partial)
-                }
-                Source::Link(link) => {
-                    let (name, res, partial) = self.link(&link, b).await?;
-                    (DocSource::Link, name, res, partial)
-                }
-            };
-            let trimmed = result.images.len() > b.pages;
-            if trimmed {
-                result.images.truncate(b.pages);
-                result.detail.push_str("（部分页面图片未附上）");
-            }
-            b.pages -= result.images.len();
+        let mut note = |item: Item, name: String, result: FileText, partial: bool| {
             if !partial
-                && !(trimmed && t.vision)
                 && !result.transient
                 && let Some(e) = t.recent.0.iter_mut().find(|e| e.mid == item.mid)
             {
                 e.seen
                     .insert(item.key, result.error.is_empty().then_some(0));
             }
-            out.push((
-                item.anchor,
-                DocBlock {
-                    label: item.label,
-                    filename: name,
-                    result,
-                    source,
-                },
-            ));
+            let source = if matches!(item.source, Source::File(..)) {
+                DocSource::File
+            } else {
+                DocSource::Link
+            };
+            let block = DocBlock {
+                label: item.label,
+                filename: name,
+                result,
+                source,
+            };
+            out.push((item.anchor, block));
+        };
+        let live = || self.guard.current(self.meter.store);
+        for item in plan.files {
+            if !live() {
+                break;
+            }
+            if let Source::File(att, preview) = &item.source {
+                let (result, partial) = self.file(att, *preview, b).await;
+                let name = att.filename.clone();
+                note(item, name, result, partial);
+            }
+        }
+        let mut jobs = Vec::new();
+        for item in plan.links {
+            let Source::Link(link) = &item.source else {
+                continue;
+            };
+            // 打不开的网页就只看预览。它自己要看的，前面已经说明过了。
+            if self.web.readable(&link.url) && live() {
+                let slot = self.reserve_link(&link.url, b)?;
+                let link = link.clone();
+                jobs.push((item, link, slot));
+            }
+        }
+        let vision = b.vision;
+        let opened = join_all(jobs.into_iter().map(|(item, link, slot)| async move {
+            let name = link_name(&link);
+            let (ticket, cap) = match slot {
+                Ok(slot) => slot,
+                Err(result) => return Ok((item, name, result, None)),
+            };
+            let side = (vision && !link.preview_image).then_some(self.cfg.image_max_side);
+            let got = self
+                .web
+                .metered(ticket.paid.clone())
+                .read(&link.url, cap, side, ticket.pay)
+                .await;
+            let ok = got.result.error.is_empty();
+            ticket.finish(ok, got.paid, Usage::default(), (self.clock)())?;
+            let name = if got.title.is_empty() { name } else { got.title };
+            Result::<_>::Ok((item, name, got.result, Some(cap)))
+        }))
+        .await;
+        for done in opened {
+            let (item, name, mut result, cap) = done?;
+            let mut partial = false;
+            if let Some(cap) = cap {
+                // 先按上限占的字数，没用完的还回去。
+                b.chars += cap.saturating_sub(result.text.chars().count());
+                let trimmed = fit_images(&mut result, b, true);
+                partial = result.truncated && cap < self.cfg.link_max_chars.max(1) || trimmed;
+            }
+            note(item, name, result, partial);
         }
         Ok(out)
     }
 }
 
-pub(super) async fn images(r: &Round, opts: &mut RoundOptions, parser: &Parser, ec: &EngineConfig) {
-    if !r.tools.vision || !r.tools.left.mention {
-        return;
+/// 返回是不是因为这一轮图太多，少附了几张。
+fn fit_images(result: &mut FileText, b: &mut Remaining, link: bool) -> bool {
+    if result.images.is_empty() {
+        return false;
     }
-    let mut left = ec.max_images_per_round;
-    let guard = r.lease.guard();
+    let (what, unit) = if link {
+        ("图", "张")
+    } else {
+        ("页面图", "页")
+    };
+    let total = result.images.len();
+    let keep = if b.vision { b.images.min(total) } else { 0 };
+    result.images.truncate(keep);
+    b.images -= keep;
+    let note = if !b.vision {
+        format!("看图功能关着，没附{what}")
+    } else if keep == total {
+        return false;
+    } else if keep > 0 {
+        format!("这一轮图太多，只附了 {keep} {unit}")
+    } else {
+        format!("这一轮图太多，{what}没附上")
+    };
+    if !result.detail.is_empty() {
+        result.detail.push('；');
+    }
+    result.detail.push_str(&note);
+    b.vision
+}
+
+/// 先看群友发的图、贴图，从最近的开始，名额还有剩才看链接预览的图。
+/// 还剩几个名额就同时下载几张，没下成的不占名额，再拿后面的补。
+pub(super) async fn images(
+    numbered: &[(i32, IncomingMessage)],
+    guard: &DispatchGuard,
+    parser: &Parser,
+    ec: &EngineConfig,
+) -> Vec<(u64, (String, String))> {
+    let mut queue = VecDeque::new();
     for preview in [false, true] {
-        for (_, m) in r.numbered.iter().rev() {
+        for (_, m) in numbered.iter().rev() {
             for att in &m.images {
-                if left == 0 || !guard.live() {
-                    return;
-                }
-                if (att.kind == ImageKind::Preview) != preview {
-                    continue;
-                }
-                let (side, detail) = if m.trigger {
-                    (ec.image_max_side, "auto")
-                } else {
-                    (ec.low_detail_max_side, "low")
-                };
-                if let Some(Some(uri)) =
-                    download(&guard, parser.image(att, files::MAX_RAW_BYTES, side)).await
-                {
-                    opts.images
-                        .entry(m.message_id)
-                        .or_default()
-                        .push((uri, detail.into()));
-                    left -= 1;
+                if (att.kind == ImageKind::Preview) == preview {
+                    queue.push_back((m, att));
                 }
             }
         }
     }
+    let mut left = ec.max_images_per_round;
+    let mut out = Vec::new();
+    while left > 0 && !queue.is_empty() && guard.live() {
+        let wave: Vec<_> = queue.drain(..left.min(queue.len())).collect();
+        let loaded = join_all(wave.iter().map(|(m, att)| {
+            let side = if m.trigger {
+                ec.image_max_side
+            } else {
+                ec.low_detail_max_side
+            };
+            download(guard, parser.image(att, files::MAX_RAW_BYTES, side))
+        }))
+        .await;
+        for ((m, _), uri) in wave.into_iter().zip(loaded) {
+            if let Some(Some(uri)) = uri {
+                let detail = if m.trigger { "auto" } else { "low" };
+                out.push((m.message_id, (uri, detail.into())));
+                left -= 1;
+            }
+        }
+    }
+    out
 }

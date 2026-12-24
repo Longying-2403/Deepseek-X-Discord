@@ -3,7 +3,11 @@ use super::{
     Action, Channel, Engine, Features, Mode, Round, Store, SystemPrompt, View, neutralize, one_line,
 };
 use crate::{
-    actions::DesktopOp, desktop::Hub, models::IncomingMessage, prompts as p, voice::Voice,
+    actions::{DesktopOp, MusicOp},
+    desktop::Hub,
+    models::IncomingMessage,
+    prompts as p,
+    voice::Voice,
 };
 use regex::Regex;
 use std::{
@@ -206,9 +210,10 @@ pub(super) async fn execute(
     actions: &[Action],
     sections: &mut Vec<String>,
     clock: &impl Fn() -> f64,
-) {
+) -> bool {
+    let mut acted = false;
     if r.mode != Mode::Mention {
-        return;
+        return acted;
     }
     let room = r.lease.room;
     let mut music = vec![];
@@ -221,11 +226,12 @@ pub(super) async fn execute(
     }
     let guard = r.lease.guard();
     if !guard.live() || r.tools.controls.grant.upgrade().is_none() {
-        return;
+        return acted;
     }
     for batch in music.chunk_by(|a, b| a.0 == b.0) {
         if let Some(v) = &r.tools.controls.voice {
             let ops = batch.iter().map(|(_, op)| op.clone()).collect::<Vec<_>>();
+            acted |= ops.iter().any(|op| !matches!(op, MusicOp::Queue));
             let text = v.request(room.guild, room.id, batch[0].0, &ops, clock());
             sections.push(p::MUSIC_RESULT.replace("{text}", &neutralize(&one_line(&text, 800))));
         } else {
@@ -241,6 +247,7 @@ pub(super) async fn execute(
             sections.push(desktop(r, *to, *op, target, &mut attempted).await);
         }
     }
+    acted || !attempted.is_empty()
 }
 
 /// Python 的对照模板仍保留原版说明。只在接入本地曲库时替换点歌段落。

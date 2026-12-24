@@ -764,10 +764,6 @@ impl Engine<'_> {
                 render_who(name, &list)
             });
         }
-        if sections.is_empty() {
-            return Err(Error::InvalidQuery);
-        }
-        r.memory.untrusted();
         Ok(sections)
     }
 }

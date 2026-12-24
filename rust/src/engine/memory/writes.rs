@@ -60,6 +60,12 @@ impl MemoryRound {
         quotes_card(&text.join("\n"), &cards, &Said::new(|| &self.said))
     }
 
+    /// 要存进管理员看得到的地方的文字，照抄了这一轮看得到的人设卡。
+    pub fn quotes_seen_card(&self, text: &str, said: &[String]) -> bool {
+        let cards: Vec<_> = self.seen.iter().map(String::as_str).collect();
+        !cards.is_empty() && quotes_card(text, &cards, &Said::new(|| said))
+    }
+
     fn secrets(&self, actions: &[Action]) -> Vec<String> {
         if self.snapshot.dm.is_none() {
             return Vec::new();

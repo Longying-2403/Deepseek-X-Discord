@@ -219,6 +219,10 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     }
 
     pub(super) fn enqueue(&mut self, step: Step<'a>) -> Result<()> {
+        for (cid, message_id, emoji) in self.engine.take_marks() {
+            let emoji = emoji.to_owned();
+            self.aside(cid, Outgoing::React { message_id, emoji });
+        }
         let guard = match &step {
             Step::Idle | Step::WaitUntil(_) => return Ok(()),
             Step::Tools(task) => task.guard(),

@@ -10,6 +10,7 @@ pub mod tools;
 
 mod channel;
 mod delivery;
+pub mod persona;
 mod privacy;
 mod round;
 mod sharing;
@@ -59,6 +60,8 @@ pub struct Engine<'a> {
     channels: HashMap<u64, Channel>,
     limiter: SlidingWindow<(u64, u64)>,
     paused_until: f64,
+    /// 不等回话就要加的反应：频道、消息、表情。
+    marks: Vec<(u64, u64, &'static str)>,
     roll: fn() -> f64,
 }
 
@@ -130,8 +133,13 @@ impl<'a> Engine<'a> {
             budget: Budget::new(store, cfg)?,
             tools: None,
             paused_until: 0.,
+            marks: Vec::new(),
             roll: rand::random::<f64>,
         })
+    }
+
+    pub fn take_marks(&mut self) -> Vec<(u64, u64, &'static str)> {
+        std::mem::take(&mut self.marks)
     }
 
     /// 接入已有的两个独立库。启动时先完成三库的恢复及隐私清理。
@@ -206,6 +214,21 @@ impl<'a> Engine<'a> {
                 let thinking = round.thinking;
                 return self.request(round, input, thinking, at);
             }
+            // 这批消息已经答过：重说没成就不发照念的那些话，别的照办。
+            Err(Failure::Ledger(err)) => return Err(err),
+            Err(failure @ (Failure::Timeout | Failure::Rejected { .. }))
+                if round.rewrite.is_some() && self.round_live(&round, at)? =>
+            {
+                if let Failure::Rejected { status, usage } = failure {
+                    hold.fail(usage, at)?;
+                    self.pause_on(status, at);
+                } else {
+                    hold.timeout(at)?;
+                }
+                input.truncate(input.len().saturating_sub(2));
+                let row = round.rewrite.as_ref().map_or(0, |(_, row)| *row);
+                return self.close(round, input, Completion::default(), row, at);
+            }
             Err(failure) => return self.failed(round, hold, failure, at),
         };
         let live = self.round_live(&round, at);
@@ -235,12 +258,19 @@ impl<'a> Engine<'a> {
             round.retried = true;
             return self.request(round, input, Thinking::Off, at);
         }
-        let (actions, raw) = interpret(&round, &completion);
+        let (actions, _) = interpret(&round, &completion);
+        let picked = if round.rewrite.is_none() {
+            self.pick(&round, &actions, at)?
+        } else {
+            Vec::new()
+        };
         if round.rewrite.is_some() {
             input.truncate(input.len().saturating_sub(2));
+        } else if !picked.is_empty() {
+            return self.tool_step(round, input, picked, receipt.row, at);
         } else if round.mode == Mode::Mention && round.memory.recited(&actions) {
             self.store.set_outcome(receipt.row, "recited")?;
-            round.rewrite = Some(actions);
+            round.rewrite = Some((actions, receipt.row));
             input.push(ChatMessage::new(
                 Role::Assistant,
                 Value::String(completion.content),
@@ -251,67 +281,26 @@ impl<'a> Engine<'a> {
             ));
             let thinking = round.thinking;
             return self.request(round, input, thinking, at);
-        } else if round.lookup.is_none() && round.tools.external(&actions) {
-            return self.followup(round, input, actions, receipt.row, at);
-        } else if round.mode == Mode::Mention
-            && round.lookup.is_none()
-            && actions
-                .iter()
-                .any(|a| matches!(a, Action::Recall { .. } | Action::Who { .. }))
-        {
-            let kinds = actions
-                .iter()
-                .map(Action::kind)
-                .filter(|&k| matches!(k, "recall" | "who"))
-                .collect::<std::collections::BTreeSet<_>>();
-            self.store.set_outcome(
-                receipt.row,
-                &kinds.into_iter().collect::<Vec<_>>().join("+"),
-            )?;
-            // 查询和写入不能混用。拒绝把夹带的写卡、记忆原文带进二次请求或共享历史。
-            let raw = if actions
-                .iter()
-                .all(|a| matches!(a, Action::Recall { .. } | Action::Who { .. }))
-                && !actions::mentions_kinds(&raw, &["memory", "card", "dm_memory"])
-            {
-                raw
-            } else {
-                actions::dump_actions(
-                    &actions
-                        .iter()
-                        .filter(|a| matches!(a, Action::Recall { .. } | Action::Who { .. }))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            };
-            let sections = self.lookup(&mut round, &actions)?;
-            let next = crate::render::render_tool_result(
-                &[],
-                &[],
-                &sections,
-                &[],
-                &crate::render::ToolOptions {
-                    files: false,
-                    targets: &round.targets,
-                    ..Default::default()
-                },
-            );
-            round.lookup = Some((
-                input.last().ok_or(Error::InvalidQuery)?.content.clone(),
-                raw.clone(),
-            ));
-            input.push(ChatMessage::new(Role::Assistant, Value::String(raw)));
-            input.push(ChatMessage::new(Role::User, next));
-            round.retried = false;
-            let thinking = round.thinking;
-            return self.request(round, input, thinking, at);
         }
+
+        self.close(round, input, completion, receipt.row, at)
+    }
+
+    /// 这一轮不用再问了：写进记录，准备发送。
+    fn close(
+        &mut self,
+        round: Round,
+        mut input: Vec<ChatMessage>,
+        completion: Completion,
+        row: i64,
+        at: f64,
+    ) -> Result<Step<'a>> {
         self.retire(&round, &Ok(true));
         let content = input.pop().ok_or(Error::InvalidQuery)?.content;
         let id = round.lease.room.id;
-        let result = self.commit(round, content, completion, receipt.row, at);
+        let result = self.commit(round, content, completion, row, at);
         if result.is_err() {
-            self.store.set_outcome(receipt.row, "error")?;
+            self.store.set_outcome(row, "error")?;
             if let Some(st) = self.channels.get_mut(&id) {
                 st.error_until = at + 60.;
             }
@@ -337,7 +326,7 @@ impl<'a> Engine<'a> {
         }
         if matches!(live, Ok(false)) {
             st.forget_context();
-            if st.restarts < MAX_RESTARTS {
+            if st.restarts < MAX_RESTARTS && !round.acted {
                 st.restarts += 1;
                 return None;
             }
@@ -386,10 +375,10 @@ impl<'a> Engine<'a> {
                 self.vet(origin, false)?;
             }
         }
+        self.pause_on(status, at);
         let st = self.channels.get_mut(&room.id).unwrap();
         match status {
-            Some(401) => self.paused_until = at + 3600.,
-            Some(402) => self.paused_until = at + 600.,
+            Some(401 | 402) => {}
             Some(400 | 413 | 422) => {
                 st.queue
                     .messages
@@ -417,6 +406,15 @@ impl<'a> Engine<'a> {
         Ok(Step::Idle)
     }
 
+    /// key 不对或余额不足：先停一阵，别一直白问。
+    fn pause_on(&mut self, status: Option<u16>, at: f64) {
+        match status {
+            Some(401) => self.paused_until = at + 3600.,
+            Some(402) => self.paused_until = at + 600.,
+            _ => {}
+        }
+    }
+
     fn commit(
         &mut self,
         mut round: Round,
@@ -434,8 +432,9 @@ impl<'a> Engine<'a> {
             self.vet(cid, true)?;
         }
         let (mut actions, mut stored) = interpret(&round, &completion);
-        let recited = round.memory.recited(&actions);
-        if let Some(mut original) = round.rewrite.take() {
+        let unanswered = round.rewrite.is_some() && completion.content.trim().is_empty();
+        let recited = unanswered || round.memory.recited(&actions);
+        if let Some((mut original, _)) = round.rewrite.take() {
             let chat = |a: &Action| {
                 matches!(
                     a,
@@ -457,6 +456,11 @@ impl<'a> Engine<'a> {
                 });
             }
             actions = original;
+            stored = actions::dump_actions(&actions);
+        }
+        // 没去办的查询不写进记录，免得它以为自己查过了。
+        if actions.iter().any(tools::is_tool) {
+            actions.retain(|a| !tools::is_tool(a));
             stored = actions::dump_actions(&actions);
         }
         let view = self.settings.view(room.context());
@@ -500,11 +504,10 @@ impl<'a> Engine<'a> {
             })
             .collect::<Vec<_>>();
         let mut shown = self.channels[&room.id].shown.clone();
-        let (mut first, raw, extra) = if let Some((user, lookup)) = round.lookup.take() {
-            (user, lookup, Some((content, stored)))
-        } else {
-            (content, stored, None)
-        };
+        let mut steps = std::mem::take(&mut round.steps);
+        steps.push((content, stored));
+        let rest = steps.split_off(1);
+        let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
         round.shared.strip_dm_context(&mut first)?;
         self.store.append_round_with(
             &mut round.conv,
@@ -515,7 +518,7 @@ impl<'a> Engine<'a> {
             round.sync.origin,
             |turn, _| {
                 round.memory.mark(self.store, &mut shown, turn)?;
-                if let Some((user, answer)) = extra {
+                for (user, answer) in rest {
                     self.store.append_lookup(
                         round.sync.key,
                         &user,
@@ -527,8 +530,10 @@ impl<'a> Engine<'a> {
                 Ok(())
             },
         )?;
-        self.maintenance
-            .observe(round.sync.key, completion.usage.prompt_tokens, at);
+        if !unanswered {
+            self.maintenance
+                .observe(round.sync.key, completion.usage.prompt_tokens, at);
+        }
         let st = self.channels.get_mut(&room.id).unwrap();
         st.media.commit(&round.tools, &round.conv);
         st.shown = shown;
