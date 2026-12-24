@@ -1,5 +1,7 @@
 //! 控制服专用命令。公告由 announce 处理，外围路由还会核对控制服务器。
 //! 按钮只带一次性编号，目标、状态和权限不从客户端传回的字符串恢复。
+mod texts;
+
 use super::{
     commands::{Context, Interaction, choices, reply},
     delivery::reminder_response,
@@ -145,6 +147,9 @@ fn overview(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Result<Value>
             )
         ));
     }
+    if e.paused(ctx.now) {
+        lines.push("⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）".into());
+    }
     Ok(reply(lines.join("\n")))
 }
 
@@ -267,17 +272,6 @@ fn unlinked_notices(members: &[(u64, String)], gone: u64) -> Vec<(u64, String)> 
         .collect()
 }
 
-fn channel_label(guilds: &Guilds, cid: i64) -> String {
-    match locate(guilds, cid as u64) {
-        Some(p) if p.public => format!(
-            "{} #{}（{cid}）",
-            guild_name(guilds, p.guild_id as i64),
-            neutralize(&one_line(&p.name, 48))
-        ),
-        _ => format!("频道 {cid}（已暂停）"),
-    }
-}
-
 fn resolve(guilds: &Guilds, raw: &str) -> Result<u64, String> {
     let text = raw
         .strip_prefix("<#")
@@ -363,43 +357,11 @@ fn autocomplete(i: &Interaction, db: &Store, guilds: &Guilds) -> Result<Value> {
 }
 
 fn list(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds, sync: bool) -> Result<Value> {
-    let groups = if sync {
-        ctx.db.syncs()?
+    Ok(reply(if sync {
+        texts::syncs(ctx, guilds)?
     } else {
-        ctx.db.groups()?
-    };
-    let mut lines = vec![];
-    if groups.is_empty() {
-        lines.push(
-            if sync {
-                "还没有连通的频道。"
-            } else {
-                "还没有服务器组。"
-            }
-            .to_string(),
-        );
-    }
-    for (group, members) in groups {
-        let name = group_name(group);
-        lines.push(if sync {
-            let members = members
-                .into_iter()
-                .map(|cid| channel_label(guilds, cid))
-                .collect::<Vec<_>>();
-            format!("连通{name}　{}", members.join("、"))
-        } else {
-            format!("{name}　{}", guild_list(guilds, &members))
-        });
-    }
-    if !sync && let Some((cards, memory)) = e.cards.zip(e.memory) {
-        for (group, (cards, notes)) in groups::leftovers(ctx.db, cards, memory)? {
-            lines.push(format!(
-                "⚠️ {} 缺少成员记录，仍有 {cards} 张人设卡和 {notes} 条记忆，请检查备份。",
-                group_name(group)
-            ));
-        }
-    }
-    Ok(reply(lines.join("\n")))
+        texts::groups(e, ctx, guilds)?
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -490,39 +452,14 @@ impl Action {
                 if plan.members.iter().any(|g| !available(guilds, *g as u64)) {
                     return Err("该组有不可用的服务器，请先检查服务器组。".into());
                 }
-                let from = guild_name(guilds, plan.joining);
-                let to = guild_list(guilds, &plan.members);
-                let mut text = format!(
-                    "把{from}加入{to}所在的服务器组？\n合并后共用 {} 条长期记忆，开启记忆共享的频道可以互相查阅记录。",
-                    plan.memory_total
-                );
-                if plan.renumbered {
-                    text.push_str("记忆编号会改变。");
-                }
-                if !ctx.cfg.bot.shared_cards {
-                    text.push_str(&format!("\n组内共用人设卡。冲突时以目标组为准，加入方有 {} 张冲突卡，其中 {} 张已被目标组删除。",plan.cards_kept,plan.cards_deleted));
-                }
+                let text = texts::join(&plan, ctx.cfg, guilds);
                 (text, json!(plan))
             }
             Self::Leave(gid) => {
                 let (cards, memory) = stores()?;
                 let plan =
                     groups::plan_unlink(db, cards, memory, gid).map_err(|e| e.to_string())?;
-                let mut text = format!(
-                    "让{}退出{}？该服会带走 {} 条长期记忆。",
-                    guild_name(guilds, gid),
-                    group_name(plan.group_id),
-                    plan.memories
-                );
-                if !ctx.cfg.bot.shared_cards {
-                    text.push_str(&format!(
-                        "带走 {} 张人设卡，其中 {} 张会从组中移除。",
-                        plan.cards_taken, plan.cards_moved_out
-                    ));
-                }
-                if plan.rest.len() < 2 {
-                    text.push_str("剩余服务器不足两个，组会解散。");
-                }
+                let text = texts::leave(&plan, gid, ctx.cfg, guilds);
                 (text, json!(plan))
             }
             Self::Connect(a, b) => {
@@ -547,7 +484,7 @@ impl Action {
                             .map(|v| v as u64),
                     );
                 }
-                let mut labels = vec![];
+                let members = channels.clone();
                 let mut places = vec![];
                 for cid in [a, b] {
                     if !channels.contains(&cid) {
@@ -555,26 +492,16 @@ impl Action {
                     }
                 }
                 for &cid in &channels {
+                    if let Some(why) = texts::blocked(db, guilds, cid).map_err(database)? {
+                        return Err(why);
+                    }
                     let p = locate(guilds, cid)
                         .filter(|p| p.public)
                         .ok_or_else(|| SyncError::Unavailable.to_string())?;
-                    let mut label = channel_label(guilds, cid as i64);
-                    if !enabled(e, cid, &p) {
-                        label.push_str("（未开启允许回应）");
-                    }
-                    labels.push(label);
                     places.push(p);
                 }
-                let mut text = format!(
-                    "连通这些公开文字频道？\n{}\n连通后在任一频道叫它，都可能用到其他频道的聊天记录。连通前各自的记录和私信记忆不会共享。设置、预算仍分开计算。",
-                    labels.join("、")
-                );
-                if left.is_some() || right.is_some() {
-                    text.push_str(
-                        "新成员也能用到组内已有的共享记录和摘要，包括已退出频道在连通期间的发言。",
-                    );
-                }
-                text.push_str("\n会向允许回应的公开频道发送说明。");
+                let text = texts::connect(e, ctx, guilds, [a, b], left.or(right), &members)
+                    .map_err(database)?;
                 (text, json!([left, right, places]))
             }
             Self::Disconnect(cid) => {
@@ -588,16 +515,7 @@ impl Action {
                     .into_iter()
                     .map(|v| v as u64)
                     .collect();
-                let mut text = format!(
-                    "让{}退出连通{}？该频道会保留本次连通期间自己的聊天记录。",
-                    channel_label(guilds, cid as i64),
-                    group_name(key)
-                );
-                text.push_str(if channels.len() <= 2 {
-                    "组会解散。"
-                } else {
-                    "其他频道继续连通，之前的共享记录仍保留。"
-                });
+                let text = texts::disconnect(db, guilds, cid, key, &channels).map_err(database)?;
                 (text, json!(key))
             }
         };
@@ -621,11 +539,12 @@ struct Pending {
 #[derive(Default)]
 pub struct Owner {
     pending: HashMap<u64, Pending>,
-    notices: Vec<(u64, String)>,
+    notices: Vec<(u64, String, String)>,
 }
 
 impl Owner {
-    pub fn take_notices(&mut self) -> Vec<(u64, String)> {
+    /// 连通、断开以后要在各频道发的说明：频道、它的名字、内容。
+    pub fn take_notices(&mut self) -> Vec<(u64, String, String)> {
         std::mem::take(&mut self.notices)
     }
 
@@ -733,7 +652,7 @@ impl Owner {
             before.push((cid, notice_label(guilds, ctx.db, cid)?));
         }
         let mut notices = Vec::new();
-        let msg = match pending.action {
+        let mut msg = match pending.action {
             Action::Delete(uid) => {
                 let Some(cards) = e.cards else {
                     return Ok(update("未启用人设卡。"));
@@ -741,19 +660,15 @@ impl Owner {
                 let (count, versions) = cards.delete_user(uid, ctx.now)?;
                 let notes = e.clear_dm_memory(uid, ctx.now)?;
                 format!(
-                    "已删除用户 {uid} 的 {count} 张人设卡、{versions} 个旧版本和 {notes} 条私信记忆。"
+                    "已删除用户 {uid} 的 {count} 张人设卡、{versions} 个旧版本和 {notes} 条私信记忆。\n之后整理聊天时，也不会拿删掉之前的聊天把它们重新写回来。"
                 )
             }
             Action::Join(a, b) => match e.link_guilds(a, b, ctx.now) {
-                Ok(plan) => format!(
-                    "已加入{}，共 {} 个服务器。",
-                    group_name(plan.group_id),
-                    plan.members.len()
-                ),
+                Ok(done) => texts::joined(&done, ctx.cfg, guilds),
                 Err(err) => err.to_string(),
             },
             Action::Leave(gid) => match e.unlink_guild(gid, ctx.now) {
-                Ok(plan) => format!("已退出{}。", group_name(plan.group_id)),
+                Ok(done) => texts::left(&done, ctx.cfg, guilds),
                 Err(err) => err.to_string(),
             },
             Action::Connect(a, b) => {
@@ -782,7 +697,7 @@ impl Owner {
                         }
                         notices = linked_notices(&names, &joined);
                         format!(
-                            "已经连通：连通{}现在有 {}。",
+                            "已经连通：连通{} 现在有 {}。",
                             group_name(group),
                             join(names.iter().map(|(_, n)| n.as_str()))
                         )
@@ -790,20 +705,35 @@ impl Owner {
                     Err(err) => return Ok(update(&err.to_string())),
                 }
             }
-            Action::Disconnect(cid) => match e.unlink_channel(cid, ctx.now) {
-                Ok(_) => {
-                    notices = unlinked_notices(&before, cid);
-                    "已断开连通。".into()
+            Action::Disconnect(cid) => {
+                let stale = ctx.db.stale_syncs()?;
+                match e.unlink_channel(cid, ctx.now) {
+                    Ok((group, left, rest)) => {
+                        notices = unlinked_notices(&before, cid);
+                        texts::disconnected(&before, cid, group, (&left, &rest), &stale)
+                    }
+                    Err(err) => return Ok(update(&err.to_string())),
                 }
-                Err(err) => return Ok(update(&err.to_string())),
-            },
+            }
         };
         crate::info!("bot 主人的操作：{}", one_line(&msg, 300));
-        // 说明要写清楚和谁共用。这里只发到现在仍然公开、允许回应的频道。
+        // 说明要写清楚和谁共用。只发到现在仍然公开、允许回应的频道，别的地方请主人自己去说。
+        let mut silent = Vec::new();
         for (cid, notice) in notices {
-            if locate(guilds, cid).is_some_and(|p| p.public && enabled(e, cid, &p)) {
-                self.notices.push((cid, notice));
+            let name = notice_label(guilds, ctx.db, cid)?;
+            match locate(guilds, cid) {
+                Some(p) if p.public && enabled(e, cid, &p) => {
+                    self.notices.push((cid, name, notice));
+                }
+                Some(p) if p.public => silent.push(name),
+                _ => {}
             }
+        }
+        if !silent.is_empty() {
+            msg.push_str(&format!(
+                "\n⚠️ 在{}没发说明（那里没开“允许回应”）：最好自己跟那边的人说一声。",
+                silent.join("、")
+            ));
         }
         Ok(update(&msg))
     }

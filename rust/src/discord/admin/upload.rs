@@ -5,6 +5,7 @@ use crate::{
     discord::commands::Interaction,
     files::{MemeLibrary, Parser},
     net::Http,
+    textutil::discord_safe,
 };
 use serde_json::Value;
 use std::{io::ErrorKind, path::Path};
@@ -109,6 +110,7 @@ impl Prepared {
         self,
         guild: u64,
         cfg: &AppConfig,
+        quiet: bool,
         valid: impl Fn() -> bool + Send + 'static,
     ) -> Value {
         let library = MemeLibrary::new(
@@ -116,13 +118,25 @@ impl Prepared {
             &cfg.bot.server_meme_dir,
             cfg.engine.image_max_bytes,
         );
+        let folder = cfg.bot.meme_dir.clone();
         tokio::task::spawn_blocking(move || {
             if !valid() {
                 return denied();
             }
             match self {
                 Self::Upload(name, data) => match library.add_checked(guild, &name, &data, valid) {
-                    Ok(m) => reply(format!("已加入这个服务器的表情包库「{}」。", m.name)),
+                    Ok(m) => {
+                        let mut text = format!(
+                            "已加入这个服务器的表情包库：「{}」。它看名字决定什么时候发，名字写清楚是什么意思最好。",
+                            discord_safe(&m.name)
+                        );
+                        if quiet {
+                            text.push_str(
+                                "\n⚠️ 但这里关掉了发图，它不会发：`/dsadmin 设置 参数:发图 值:开`",
+                            );
+                        }
+                        reply(text)
+                    }
                     Err(err) if err.kind() == ErrorKind::PermissionDenied => denied(),
                     Err(err)
                         if matches!(err.kind(), ErrorKind::Other | ErrorKind::AlreadyExists) =>
@@ -133,8 +147,14 @@ impl Prepared {
                 },
                 Self::Delete(name) => match library.remove_checked(guild, &name, valid) {
                     Ok("removed") => reply(format!("已删除表情包「{name}」。")),
-                    Ok("shared") => reply("通用表情包不能在这里删除。"),
-                    Ok(_) => reply("本服务器没有这张表情包。"),
+                    Ok("shared") => reply(format!(
+                        "「{}」是通用库里的，要在 NAS 上的 `{folder}/` 文件夹里删。",
+                        discord_safe(&name)
+                    )),
+                    Ok(_) => reply(format!(
+                        "这个服务器没有叫「{}」的表情包（`/dsadmin 表情包 查看` 能看到全部）。",
+                        discord_safe(&name)
+                    )),
                     Err(err) if err.kind() == ErrorKind::PermissionDenied => denied(),
                     Err(_) => reply("删除表情包失败。"),
                 },

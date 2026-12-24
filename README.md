@@ -24,12 +24,13 @@ This branch runs a Rust Discord bot with DeepSeek, opt-in conversation starters,
 
 ## 先看看 Rust 版适不适合你
 
-群聊、私信、个人提示词、人设卡、长期记忆、提醒、搜索、读链接和 B 站点歌都已接入，命令和说话方式与 Python 版相同。切换前有两处差别要先看。
+群聊、私信、个人提示词、人设卡、长期记忆、提醒、搜索、读链接和 B 站点歌都已接入，命令和说话方式与 Python 版相同。切换前有三处差别要先看。
 
 | 你在用的功能 | Rust 版的做法 |
 | --- | --- |
 | 通过代理连接 Discord | 暂不支持 `DISCORD_PROXY`。填了代理地址会停止启动 |
 | 在 Discord 的「整合」页面把 `/dsadmin` 开放给别的身份组 | 不生效。使用者本人必须有「管理服务器」权限 |
+| 私信里叫它操作你的电脑 | 一条消息只办一件事，要说得直接，比如「帮我打开 Steam」。「打开记事本和 Steam」它不会办，会请你说清楚 |
 
 Rust 负责 Discord 连接、对话、工具调度和数据存储。镜像里仍然带有 Python 和 FFmpeg，供文件解析、图片处理和点歌使用。
 
@@ -92,6 +93,14 @@ rust_bot logs --tail 50 -f dsbot
 ```
 
 看到 `Discord 网关与服务器已就绪` 后，按 Ctrl+C 退出日志查看，容器会继续运行。到目标频道执行 `/dsadmin 状态` 检查设置。最后 @ 它问一句「今天想聊点什么？」这会实际调用模型。
+
+想确认搜索、读链接和找图的密钥真的能用，可以各试一次，会花一点点钱。
+
+```sh
+rust_bot exec dsbot python -m dsbot --test-search "台北 今天 天气"
+rust_bot exec dsbot python -m dsbot --test-link https://example.com/
+rust_bot exec dsbot python -m dsbot --test-image "水豚"
+```
 
 重新打开终端后，进入仓库目录，重新定义上面的 `rust_bot` 函数即可。改完 `.env` 或 `config.toml` 后用 `rust_bot up -d --force-recreate dsbot` 让配置生效。停服用 `rust_bot stop -t 45 dsbot`。
 

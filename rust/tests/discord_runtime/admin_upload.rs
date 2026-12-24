@@ -281,6 +281,10 @@ async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
         let (app, net) = setup(tmp.path())?;
         let svc = Services::new(&net, &app.cfg, &app.parser, "fake", None);
         let mut bot = paused_upload(&app, &net, &svc).await?;
+        // 存得进去，但这里关着发图：要说一声它不会发。
+        let guild = dsbot::settings::Scope::Guild(1);
+        let off = json!("关");
+        bot.engine.settings.set(guild, "images", &off).unwrap();
         let mut delete = upload(iid, token);
         delete.data["data"] = json!({"name":"dsadmin","options":[{
             "name":"表情包","type":2,"options":[{"name":"删除","type":1,
@@ -295,12 +299,9 @@ async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
             .iter()
             .filter(|row| row[0] == "PATCH")
             .collect::<Vec<_>>();
-        assert!(
-            responses[0][2]["content"]
-                .as_str()
-                .unwrap()
-                .contains("已加入")
-        );
+        let first = responses[0][2]["content"].as_str().unwrap();
+        assert!(first.starts_with("已加入这个服务器的表情包库：「色卡」。"));
+        assert!(first.contains("⚠️ 但这里关掉了发图，它不会发"));
         if saved {
             assert_eq!(responses.len(), 1);
         } else {

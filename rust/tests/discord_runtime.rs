@@ -47,6 +47,8 @@ mod membership;
 mod music;
 #[path = "discord_runtime/named_mentions.rs"]
 mod named_mentions;
+#[path = "discord_runtime/owner_notes.rs"]
+mod owner_notes;
 #[path = "discord_runtime/reconnect.rs"]
 mod reconnect;
 #[path = "discord_runtime/reminder_home.rs"]

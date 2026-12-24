@@ -6,6 +6,7 @@ pub mod delivery;
 pub mod gateway;
 pub mod incoming;
 mod mentions;
+mod naming;
 pub mod owner;
 pub mod rest;
 mod runtime;

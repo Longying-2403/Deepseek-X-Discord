@@ -17,10 +17,12 @@ P8、P9 的 `--run`、`--smoke`、`--voice-check` 与 `--sync` 仍供[独立测�
 ## 切换前核对
 
 - 原有 `.env` 保留。正式服务另填 `DSBOT_APP_ID`，值为 Discord 应用 ID。不要混用 `DSBOT_TEST_APP_ID` 等测试范围变量。不要提交、打包或打印凭据。
+- 镜像里带着 Python 版的代码，`python -m dsbot` 的 `--test-search`、`--test-link` 和 `--test-image` 照样能用，用来确认密钥和网络。不要用它启动 Python 版。
 - `config.toml` 只读挂到 `/app/config.toml`。三库和两个表情包目录都要位于挂载的 `/app/data` 下，默认的 `data/...` 路径可直接使用。数据库路径不允许重叠或经过链接。旧版若只有一两个库，应先用对应 Python 版本在副本中补齐，核对后再升级。
 - 旧版默认容器写出的数据库通常只有 root 能读写。部署镜像沿用该身份，Compose 仅保留子进程降权所需的 SETUID、SETGID，以及停掉超时子进程所需的 KILL。文件解析和语音子进程会切换到 65534。自行调整运行用户时，应先在副本核对文件属主和目录权限。
 - Rust 暂不支持 `DISCORD_PROXY`，检测到会停止启动。需要代理的环境应继续使用 Python。
 - `/dsadmin` 每次都核对使用者本人的「管理服务器」权限。在 Discord 的「整合」页面把它开放给别的身份组不会生效。
+- 桌面操作比 Python 版严格。主人的一条私信只办一件事，要直接说出动作和目标，比如「帮我打开 Steam」。
 - 可选桌面控制沿用 `DESKTOP_TOKEN` 和 `desktop_port`。只在可信网络映射端口，令牌至少 16 个字符。正式运行时仍需服务器允许私信、桌面操作和主人当轮授权。演练不会监听桌面端口。
 - 点歌沿用 `[bot].music`，默认开，只放 B 站的视频，不需要另外设置。音频临时存在 `data/music-cache`，放完就删，每次启动时清空。Bot 在语音频道需要「连接」和「说话」权限。更新 yt-dlp 要用 `rust_bot build --no-cache dsbot` 重新构建。
 

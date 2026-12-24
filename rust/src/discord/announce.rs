@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 pub const MAX_TITLE_CHARS: usize = 80;
 pub const MAX_CHARS: usize = 1700;
-const DM_DAYS: f64 = 30.;
+pub(super) const DM_DAYS: f64 = 30.;
 const GAP: Duration = Duration::from_millis(1500);
 const FOOT: &str = "-# 不想再收到更新公告：`/ds-dm 更新公告 值:关`";
 const VERSION: &str = "3.1.0";

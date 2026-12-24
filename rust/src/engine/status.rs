@@ -56,6 +56,11 @@ impl Status {
 }
 
 impl Engine<'_> {
+    /// 余额不足或 key 无效，暂时不调用模型。
+    pub(crate) fn paused(&self, now: f64) -> bool {
+        now < self.paused_until
+    }
+
     pub fn status(&mut self, place: Context, now: f64) -> Result<Status> {
         let (Some(channel), Some(guild)) = (place.channel_id, place.guild_id) else {
             return Ok(Status::new());
@@ -65,7 +70,7 @@ impl Engine<'_> {
         let number = |key| view.get(key).and_then(Value::as_u64).unwrap_or(0);
         let ec = &self.cfg.engine;
         let mut s = Status {
-            paused: now < self.paused_until,
+            paused: self.paused(now),
             ..Status::new()
         };
         if let Some(f) = &self.tools {

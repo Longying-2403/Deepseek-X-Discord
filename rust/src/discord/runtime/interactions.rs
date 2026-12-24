@@ -182,6 +182,57 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         Ok(None)
     }
 
+    /// 连通、断开以后在各频道发一条说明。有没发出去的，在给主人的结果后面补一句。
+    fn tell_linked(&mut self, answer: &Value, token: &str) {
+        let mut sends = Vec::new();
+        for (cid, name, text) in self.owner.take_notices() {
+            let public = self.state.channels.get(&cid).is_some_and(|p| p.public);
+            let open = self.permitted(cid) && public;
+            let valid = self.state.notice_guard(cid, &self.engine);
+            sends.push((cid, name, text, move || open && valid()));
+        }
+        if sends.is_empty() {
+            return;
+        }
+        let done = answer["data"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let path = format!(
+            "/webhooks/{}/{token}/messages/@original",
+            self.policy.application
+        );
+        let (api, stop) = (self.api.clone(), self.stopping.subscribe());
+        self.jobs.push(Box::pin(async move {
+            let (mut told, mut failed) = (Vec::new(), Vec::new());
+            for (cid, name, text, valid) in sends {
+                let text = Outgoing::Text {
+                    text,
+                    reply_to: None,
+                    ping: false,
+                };
+                let sent = delivery::send_checked(&api, cid, text, &Default::default(), &[], || {
+                    !*stop.borrow() && valid()
+                })
+                .await;
+                match sent {
+                    Ok(Some(mid)) => told.push(mid),
+                    _ => failed.push(name),
+                }
+            }
+            if !failed.is_empty() && !*stop.borrow() {
+                let text = format!(
+                    "{done}\n⚠️ 在{}没能发出说明（多半是没有发消息的权限）：最好自己跟那边的人说一声。",
+                    failed.join("、")
+                );
+                let mut body = reply(text)["data"].take();
+                body.as_object_mut().unwrap().remove("flags");
+                let _ = api.call("PATCH", &path, Some(body)).await;
+            }
+            Ok(Done::Told(told))
+        }));
+    }
+
     /// 点歌的结果大家都看得到。找歌、进语音频道要几秒，先回一个“正在想”，办完再换成结果。
     fn music_command(&mut self, i: &Interaction, token: &str) -> Result<Option<Value>> {
         let list = i.kind == 4;
@@ -301,10 +352,21 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         } else {
             return Ok(Some(Vec::new()));
         };
-        Ok(self
-            .state
+        let state = &mut self.state;
+        let found = state
             .candidates(&self.api, &mut self.engine, i.user, at, query)
-            .await)
+            .await;
+        if i.path == "状态" && found.as_ref().is_some_and(Vec::is_empty) {
+            // 原来那个用不了了：说一声下次私信会改用哪个。查得慢就不等了。
+            let others = GuildQuery::Suggest {
+                words: "",
+                home: None,
+            };
+            return Ok(state
+                .candidates(&self.api, &mut self.engine, i.user, at, others)
+                .await);
+        }
+        Ok(found)
     }
 
     async fn respond(
@@ -358,11 +420,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 &filtered
             };
             let v = self.owner.handle(i, &mut self.engine, &ctx, guilds)?;
-            for (cid, note) in self.owner.take_notices() {
-                if self.permitted(cid) && self.state.channels.get(&cid).is_some_and(|p| p.public) {
-                    self.note(cid, note);
-                }
-            }
+            self.tell_linked(&v, token);
             return Ok(Some(v));
         }
         if i.command == "dsadmin" || i.custom_id.starts_with("p8admin:") {

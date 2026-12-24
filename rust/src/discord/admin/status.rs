@@ -1,7 +1,8 @@
 //! /dsadmin 状态 的全文，以及改设置以后多说的几句。内容和 Python 版一致。
-use super::{Context, Interaction, Level, Room, Scope, reply, show};
+use super::{Context, Interaction, Level, Room, Scope, interest_label, reply, show};
 use crate::{
     config::{self, BUBBLE_LEVELS, Interval, LEVEL_LABELS, PRESETS, check_range, level_of},
+    discord::naming::{foreign, safe, server, times},
     engine::{Engine, budget::Budget, status::Status},
     render::now_text,
     store::cards::SHARED,
@@ -9,17 +10,6 @@ use crate::{
 };
 use rusqlite::Result;
 use serde_json::Value;
-
-fn safe(text: &str) -> String {
-    discord_safe(&one_line(text, 60))
-}
-
-fn server(e: &Engine<'_>, guild: i64) -> String {
-    match e.guild_names.get(&guild) {
-        Some(name) => format!("「{}」", safe(name)),
-        None => format!("「{guild}」（bot 已经不在那里了）"),
-    }
-}
 
 /// 连通的频道现在是私密的就用连的时候记下的名字：私密频道现在叫什么，别的服务器的人不该知道。
 fn channel(e: &Engine<'_>, ctx: &Context<'_>, id: i64) -> Result<String> {
@@ -49,15 +39,7 @@ fn ago(seconds: Option<f64>) -> String {
     }
 }
 
-fn times(low: usize, high: usize) -> String {
-    if low == high {
-        format!("{low} 次")
-    } else {
-        format!("{low}～{high} 次")
-    }
-}
-
-fn on(e: &Engine<'_>, room: Room, key: &str) -> bool {
+pub(super) fn on(e: &Engine<'_>, room: Room, key: &str) -> bool {
     e.settings.get(key, room).and_then(Value::as_bool) == Some(true)
 }
 fn number(e: &Engine<'_>, room: Room, key: &str) -> f64 {
@@ -155,7 +137,7 @@ pub(super) fn share(e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Str
     } else {
         "这里的内容不会分享出去"
     };
-    let names = if foreign(e, ctx, cid, gid)? {
+    let names = if foreign(e, ctx.db, cid, gid)? {
         "无（这个频道和别的服务器的频道连通了：别的频道的记录这里不翻，别处的近况也不带进来）"
             .into()
     } else {
@@ -181,25 +163,6 @@ pub(super) fn share(e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Str
     Ok(format!(
         "记忆共享：开（来自{from}）· {out}\n能翻记录的频道：{names}"
     ))
-}
-
-fn foreign(e: &Engine<'_>, ctx: &Context<'_>, channel: u64, guild: u64) -> Result<bool> {
-    let Some(sync) = ctx.db.sync_of(channel as i64)? else {
-        return Ok(false);
-    };
-    let scope = ctx.db.memory_scope(guild as i64)?;
-    for member in ctx.db.sync_members(sync)? {
-        let home = match e.places.get(&(member as u64)) {
-            Some((place, _)) => Some(place.guild_id as i64),
-            None => ctx.db.sync_place(member)?.map(|(guild, _)| guild),
-        };
-        if let Some(home) = home
-            && ctx.db.memory_scope(home)? != scope
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub(super) fn announcements(ctx: &Context<'_>, guild: i64) -> Result<String> {
@@ -251,11 +214,8 @@ pub(super) fn notes(
 pub(super) fn interests(e: &Engine<'_>, ctx: &Context<'_>, channel: u64) -> Result<Vec<String>> {
     let rows = ctx.db.interests(channel as i64)?;
     let mut lines = vec!["它冒泡时拿这些话题去搜最近的新鲜事。".to_owned()];
-    for (kind, label) in [
-        ("manual", "管理员添加"),
-        ("auto", "自动"),
-        ("blocked", "已屏蔽"),
-    ] {
+    for kind in ["manual", "auto", "blocked"] {
+        let label = interest_label(kind);
         let names = rows
             .iter()
             .filter(|(_, k, _, _)| k == kind)
@@ -446,7 +406,7 @@ pub(super) fn panel(
             }
         }
         lines.push(format!("📡 连通（Beta）：这个频道和{}共用一份聊天记录（bot 主人连的；它在哪个频道就只在那里说话；私信里聊的、私信记忆都不带进来）", linked.join("、")));
-        if foreign(e, ctx, cid, gid)? {
+        if foreign(e, ctx.db, cid, gid)? {
             let cards = if one_card {
                 "人设卡照常附（所有服务器共用一张）"
             } else {

@@ -58,6 +58,7 @@ pub(super) enum Done<'a> {
     Dropped(u64),
     Channel(u64, Option<Value>),
     Voice(StdResult<mpsc::Sender<Value>, String>),
+    Told(Vec<u64>),
     Upload(uploads::Progress),
     Verify(DispatchGuard, Box<Done<'a>>),
     // 已提交的模型调用仍须交还引擎结算。未派发的请求没有回执。
@@ -354,6 +355,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             Done::Upload(progress) => self.upload_progress(progress),
             Done::Sent(Some(mid)) => {
                 self.state.own.insert(mid);
+            }
+            Done::Told(all) => {
+                for mid in all {
+                    self.state.own.insert(mid);
+                }
             }
             Done::Cancelled | Done::Sent(None) => {}
             Done::Dropped(cid) => self.start(cid, at)?,

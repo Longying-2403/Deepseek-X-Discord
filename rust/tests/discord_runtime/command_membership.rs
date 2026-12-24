@@ -231,3 +231,38 @@ async fn incomplete_same_name_check_never_switches_or_erases_history() -> Test {
     assert_eq!(app.db.channel_notes(900)?[0].1, "保留原记录");
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn status_after_leaving_the_server_names_the_next_one_without_switching() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, probes) = online(&app, &svc, 3, |_| 0).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(404),
+        code: Some(10007),
+    });
+    let mut state = invoke(720, 2, None);
+    state.data["data"]["options"] = json!([{"name":"状态","type":1}]);
+    bot.event(state, app.at).await?;
+    let out = response(&app, 720)["data"]["content"].clone();
+    assert_eq!(
+        out,
+        "⚠️ 你已经不在私信原来用的「测试服 01」里了。下次私信时会改用「测试服 02」，私信记录会清空（也可以用 `/ds-dm 服务器` 自己选）。"
+    );
+    assert_eq!(probes.seen.borrow()[0], 1);
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+
+    // bot 自己被移出那个服务器：说的是另一个原因。
+    bot.event(event("GUILD_DELETE", json!({"id":"1"})), app.at)
+        .await?;
+    let mut state = invoke(721, 2, None);
+    state.data["data"]["options"] = json!([{"name":"状态","type":1}]);
+    bot.event(state, app.at).await?;
+    let out = response(&app, 721)["data"]["content"].to_string();
+    assert!(
+        out.contains("⚠️ 它已经不在私信原来用的那个服务器里了。下次私信时会改用「测试服 02」"),
+        "{out}"
+    );
+    Ok(())
+}

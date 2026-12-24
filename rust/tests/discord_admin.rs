@@ -82,7 +82,7 @@ impl App {
             cards: CardStore::in_memory()?,
             cfg,
             guild: json!({"id":"1","channels":[
-                {"id":"12","type":4},{"id":"10","type":0,"parent_id":"12","permission_overwrites":[]},
+                {"id":"12","type":4,"name":"闲聊区","position":1},{"id":"10","type":0,"parent_id":"12","permission_overwrites":[]},
                 {"id":"14","type":5,"permission_overwrites":[{"id":"33","type":1,"deny":"2048","allow":"0"}]},
                 {"id":"15","type":0,"permission_overwrites":[]}],
                 "threads":[{"id":"13","type":11,"parent_id":"10"}],
@@ -181,7 +181,11 @@ async fn settings_use_real_thread_ancestry_and_fixed_scopes() -> Test {
     );
     s.run(slash("区域 允许", json!([]))).await?;
     assert_eq!(s.e.settings.overrides(Scope::Channel(10))["enabled"], true);
-    assert!(content(&s.run(slash("区域 查看", json!([]))).await?).contains("<#12>"));
+    let areas = s.run(slash("区域 查看", json!([]))).await?;
+    assert_eq!(
+        content(&areas),
+        "**它会在哪里回应**\n全服务器：✅ 允许（默认）\n类别「闲聊区」：🚫 禁止\n<#10>：✅ 允许\n（帖子跟着所在频道走；频道的设置优先于类别，类别优先于全服务器）"
+    );
     s.run(slash("区域 跟随上级", json!([]))).await?;
     assert!(s.e.settings.overrides(Scope::Channel(10)).is_empty());
     s.run(setting("bubble", "低", "guild")).await?;
@@ -538,4 +542,132 @@ fn public(name: &str) -> ChannelPlace {
         public: true,
         ..Default::default()
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lists_show_totals_limits_and_what_is_switched_off() -> Test {
+    let mut app = App::new()?;
+    app.cfg.engine.memory_max_entries = 2;
+    for text in ["甲事", "乙事", "丙事"] {
+        app.memory.add(1, text, "command", NOW, Some(1))?;
+    }
+    let mut s = app.session()?;
+    let list = s.run(slash("长期记忆 查看", json!([]))).await?;
+    assert_eq!(
+        content(&list),
+        "**长期记忆**（3 / 2 条）\n⚠️ 超过上限了：删到 1 条以内才能再记新的。整理记忆时它会合并、删掉旧的，也可以在这里删几条。\n(1) 甲事\n(2) 乙事\n(3) 丙事"
+    );
+    let add = json!([{"name":"内容","type":3,"value":"丁事"}]);
+    let full = s.run(slash("长期记忆 添加", add)).await?;
+    assert_eq!(
+        content(&full),
+        "已经记满了（现在 3 条，最多 2 条）：先删掉 2 条才能再记。"
+    );
+    let no = json!([{"name":"编号","type":4,"value":2}]);
+    let gone = s.run(slash("长期记忆 删除", no.clone())).await?;
+    assert_eq!(content(&gone), "已删掉第 2 条：乙事");
+    let again = s.run(slash("长期记忆 删除", no)).await?;
+    assert!(content(&again).starts_with("没有第 2 条"));
+    s.run(setting("long_memory", "关", "guild")).await?;
+    let list = s.run(slash("长期记忆 查看", json!([]))).await?;
+    assert!(content(&list).ends_with(
+        "⚠️ 这个服务器关掉了长期记忆：`/dsadmin 设置 参数:长期记忆 值:开 范围:全服务器` 打开"
+    ));
+
+    let memes = s.run(slash("表情包 查看", json!([]))).await?;
+    let text = content(&memes);
+    assert!(text.starts_with(
+        "**表情包库**（本服务器 0 张 · 通用 0 张）\n本服务器：还没有（用 `/dsadmin 表情包 上传` 加）"
+    ));
+    assert!(!text.contains("关掉了发图"));
+    s.run(setting("images", "关", "guild")).await?;
+    let memes = s.run(slash("表情包 查看", json!([]))).await?;
+    assert!(content(&memes).contains("⚠️ 这个服务器关掉了发图"));
+
+    let none = s.run(slash("提醒 查看", json!([]))).await?;
+    assert!(
+        content(&none)
+            .starts_with("**这个服务器的提醒**（0 / 30 条；只列到点在频道里说的）\n现在没有。")
+    );
+    app.db.add_reminder(&Reminder {
+        id: 0,
+        owner_id: 11,
+        owner_name: "甲*".into(),
+        guild_id: 1,
+        channel_id: 10,
+        dm: false,
+        private: false,
+        targets: vec![(12, "乙".into())],
+        text: "出门".into(),
+        say: None,
+        due_at: NOW + 600.,
+        created_at: NOW,
+        status: "set".into(),
+    })?;
+    let one = s.run(slash("提醒 查看", json!([]))).await?;
+    let text = content(&one);
+    assert!(text.contains("（1 / 30 条；"), "{text}");
+    assert!(
+        text.contains(" · <#10> · 甲\\* 设的 · 提醒乙：出门\n取消某一条："),
+        "{text}"
+    );
+
+    let topic = json!([{"name":"话题","type":3,"value":"显卡 价格"}]);
+    let added = s.run(slash("兴趣 添加", topic)).await?;
+    assert!(
+        content(&added).starts_with("已加上：「显卡 价格」。\n⚠️ 这个频道没开冒泡，现在用不上")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_say_what_they_do_and_which_level_decides() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    let range = |scope: &str| json!([{"name":"范围","type":3,"value":scope}]);
+    let area = s.run(slash("区域 禁止", range("category"))).await?;
+    assert_eq!(
+        content(&area),
+        "本类别：已设为「禁止」。\n现在这个频道：不回应（来自所在类别）"
+    );
+    let all = s.run(slash("区域 禁止", range("guild"))).await?;
+    assert!(content(&all).ends_with(
+        "现在是白名单模式：在要用的频道里执行 `/dsadmin 区域 允许`（或选“本类别”放开整个区）。"
+    ));
+    let set = s.run(setting("proactive", "开", "guild")).await?;
+    let text = content(&set);
+    let help = dsbot::config::spec("proactive").unwrap().help;
+    assert!(
+        text.starts_with(&format!(
+            "全服务器：「主动发言」= 开\n（{help}）\n现在这个频道：开（来自本服务器）\n⚠️ 但这个频道不在允许的区域"
+        )),
+        "{text}"
+    );
+    let reset = s.run(setting("proactive", "默认", "guild")).await?;
+    assert_eq!(
+        content(&reset),
+        "全服务器：「主动发言」已恢复默认。\n现在这个频道：关（来自默认）"
+    );
+    // 只看全服务器这一级的、刚在本频道设的，不用说这个频道现在是什么。
+    for (key, scope) in [("dm", "guild"), ("images", "channel")] {
+        let out = s.run(setting(key, "关", scope)).await?;
+        assert!(!content(&out).contains("现在这个频道"), "{out}");
+    }
+    let back = s.run(setting("images", "默认", "channel")).await?;
+    assert!(content(&back).ends_with("现在这个频道：开（来自默认）"));
+
+    let form = s.run(slash("人设", range("channel"))).await?;
+    let about = &form["data"]["components"][0]["description"];
+    assert!(about.as_str().unwrap().chars().count() <= 100);
+    let saved = s.run(edit(&form, "只说短句")).await?;
+    assert_eq!(
+        content(&saved),
+        "本频道：人设已更新，下一轮对话生效。\n改动比较大的话，可以用 `/dsadmin 清空记忆` 让它不受之前说话风格的影响。"
+    );
+    let unset = s.run(slash("公告频道 取消", json!([]))).await?;
+    assert_eq!(
+        content(&unset),
+        "这个服务器本来就没设公告频道，不收更新公告。"
+    );
+    Ok(())
 }

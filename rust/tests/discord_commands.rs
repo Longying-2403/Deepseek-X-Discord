@@ -3,7 +3,8 @@ use dsbot::{
     config::AppConfig,
     discord::commands::{Context, choices, control, global, manages, parse, personal, reply},
     engine::{Engine, Outgoing, Step, reminders::button_id},
-    models::{ChannelInfo, Completion, IncomingMessage},
+    models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage},
+    settings::Scope,
     store::{CardStore, MemoryStore, Store, reminders::Reminder},
 };
 use serde_json::{Value, json};
@@ -397,8 +398,12 @@ fn reminder_confirm_and_cancel_require_actor_and_source_channel() -> Test {
     stranger["member"]["user"]["id"] = "12".into();
     app.run(&mut e, stranger)?;
     assert_eq!(app.db.reminder(rid)?.unwrap().status, "set");
-    app.run(&mut e, private(cancel))?;
+    let done = app.run(&mut e, private(cancel))?;
     assert_eq!(app.db.reminder(rid)?.unwrap().status, "cancelled");
+    // 取消的是哪一条写出来，选错了看得出。
+    let text = done["data"]["content"].as_str().unwrap();
+    assert!(text.starts_with("已取消："), "{text}");
+    assert!(text.ends_with(" · <#10> · 提醒你，回信"), "{text}");
     Ok(())
 }
 
@@ -518,5 +523,69 @@ fn no_ping_and_safe_fallback_for_unavailable_music() -> Test {
         2000
     );
     assert_eq!(text["data"]["allowed_mentions"]["parse"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn private_commands_say_why_nothing_can_be_sent_and_what_happens_next() -> Test {
+    let text = |v: &Value| v["data"]["content"].as_str().unwrap().to_owned();
+    let mut app = App::new()?;
+    let look = || dm("主动", json!([]));
+    {
+        let mut e = app.engine()?;
+        let low = dm("主动", json!([{"name":"档位","type":3,"value":"low"}]));
+        let out = text(&app.run(&mut e, low)?);
+        assert!(
+            out.starts_with("主动私信：低 · 你 6～10 小时没找它，它会来找你说句话，一天最多 1～2 次 · 时段：全天 · 连着 3 次你都没回就先停下，等你说话了再继续\n⚠️ 你还没私信过它：先私信它说句话，它才知道往哪发。\n"),
+            "{out}"
+        );
+        app.db.switch_dm(900, 11, 1)?;
+        assert!(!text(&app.run(&mut e, look())?).contains("⚠️"));
+        let night =
+            json!([{"name":"从几点","type":4,"value":22},{"name":"到几点","type":4,"value":2}]);
+        let out = text(&app.run(&mut e, dm("主动", night))?);
+        assert!(out.contains("时段：22 点到第二天 2 点"), "{out}");
+        e.settings.set(Scope::Guild(1), "dm", &json!("关")).unwrap();
+        assert!(text(&app.run(&mut e, look())?).ends_with(
+            "⚠️ 你的私信现在用的那个服务器关掉了私信，它发不了：用 `/ds-dm 服务器` 换一个。"
+        ));
+        let here = text(&app.run(&mut e, dm("服务器", json!([])))?);
+        assert!(
+            here.starts_with("这个服务器关掉了私信（管理员可以用"),
+            "{here}"
+        );
+    }
+    // 原来那个服务器不在可用的里面：说清楚为什么，下次会改用哪个。
+    app.guilds = vec![(2, "乙服".into())];
+    let next = "下次私信时会改用「乙服」，私信记录会清空（也可以用 `/ds-dm 服务器` 自己选）。";
+    let mut e = app.engine()?;
+    let state = || dm("状态", json!([]));
+    assert_eq!(
+        text(&app.run(&mut e, state())?),
+        format!("⚠️ 它已经不在私信原来用的那个服务器里了。{next}")
+    );
+    let place = ChannelPlace {
+        guild_id: 1,
+        name: "大厅".into(),
+        public: true,
+        ..Default::default()
+    };
+    e.set_place(10, place, "甲服")?;
+    assert_eq!(
+        text(&app.run(&mut e, state())?),
+        format!("⚠️ 私信原来用的「甲服」现在关掉了私信。{next}")
+    );
+    e.settings.unset(Scope::Guild(1), "dm").unwrap();
+    assert_eq!(
+        text(&app.run(&mut e, state())?),
+        format!("⚠️ 你已经不在私信原来用的「甲服」里了。{next}")
+    );
+    drop(e);
+    app.guilds.clear();
+    let mut e = app.engine()?;
+    assert!(
+        text(&app.run(&mut e, state())?)
+            .ends_with("现在没有别的你和它都在、开着私信的服务器，私信暂时聊不了。")
+    );
     Ok(())
 }

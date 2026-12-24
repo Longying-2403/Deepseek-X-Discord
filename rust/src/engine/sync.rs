@@ -35,6 +35,16 @@ fn is_public(place: &ChannelPlace) -> bool {
 }
 
 impl Engine<'_> {
+    /// 服务器加入、改名、退出时调用。退出以后不再记得名字，暂时故障不算退出。
+    pub fn set_guild(&mut self, id: u64, name: Option<&str>) -> Result<()> {
+        let guild = sql_id(id)?;
+        match name.filter(|s| !s.is_empty()) {
+            Some(name) => self.guild_names.insert(guild, name.into()),
+            None => self.guild_names.remove(&guild),
+        };
+        Ok(())
+    }
+
     /// 由适配器在取得频道或权限变化时调用。不再可见时应提供 public=false 的位置。
     /// 保存的名字仅供标注历史，不能作为现时的访问授权。
     pub fn set_place(&mut self, id: u64, place: ChannelPlace, guild_name: &str) -> Result<()> {

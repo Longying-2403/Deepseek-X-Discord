@@ -550,6 +550,7 @@ impl State {
     }
     fn refresh(&mut self, gid: u64, e: &mut Engine<'_>) -> Result<()> {
         self.name_windows.remove(&gid);
+        e.set_guild(gid, self.guilds.get(&gid).map(name))?;
         let mut stale = self
             .channels
             .iter()
@@ -602,10 +603,11 @@ impl State {
             self.asked.clear();
             let gone = (self.channels.iter())
                 .filter(|(_, p)| !self.unavailable.contains(&p.guild_id))
-                .map(|(&cid, _)| cid)
+                .map(|(&cid, p)| (cid, p.guild_id))
                 .collect::<Vec<_>>();
-            for cid in gone {
+            for (cid, gid) in gone {
                 self.remove_channel(cid, e)?;
+                e.set_guild(gid, None)?;
             }
             for (&cid, (_, gid)) in &self.homes {
                 if !self.unavailable.contains(gid) {

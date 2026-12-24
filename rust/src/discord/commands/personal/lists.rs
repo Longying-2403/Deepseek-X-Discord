@@ -23,10 +23,10 @@ fn mine(i: &Interaction, ctx: &Context<'_>) -> Result<Vec<Reminder>> {
         .reminders_of(i.user as i64, Some(ctx.now - KEEP_SECONDS))
 }
 
-fn reminder_label(r: &Reminder, i: &Interaction, ctx: &Context<'_>) -> String {
+pub(super) fn reminder_label(r: &Reminder, i: &Interaction, ctx: &Context<'_>) -> String {
     let state = match r.status.as_str() {
-        "uncertain" => "〔投递待核对〕",
-        "missed" => "〔已错过〕",
+        "uncertain" => "〔投递待核对，请查看目标频道或私信〕",
+        "missed" => "〔错过了：到点时它不在线〕",
         _ => "",
     };
     format!(

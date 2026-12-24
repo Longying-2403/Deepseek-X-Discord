@@ -3,8 +3,12 @@ mod lists;
 
 use super::{Interaction, choices, modal, reply};
 use crate::{
-    config::AppConfig,
-    discord::delivery::reminder_response,
+    config::{AppConfig, LEVEL_LABELS, REACH_LEVELS},
+    discord::{
+        announce::DM_DAYS,
+        delivery::reminder_response,
+        naming::{foreign, safe, times},
+    },
     engine::{Engine, budget::Budget, memory::card_scope, reminders::parse_button},
     prompts::DM_PROMPT_MAX_CHARS,
     settings::Context as Scope,
@@ -19,6 +23,7 @@ pub struct Context<'a> {
     pub cfg: &'a AppConfig,
     pub owner: Option<u64>,
     /// 仅含当前用户已确认在内、Bot 也在其中且允许私信的服务器。
+    /// 看状态时，原来那个用不了了的话，这里是下次会改用的。
     pub guilds: &'a [(u64, String)],
     pub now: f64,
 }
@@ -76,12 +81,17 @@ fn server(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Result<Valu
     let Some(gid) = selected.filter(|&id| id > 0 && id <= i64::MAX as u64) else {
         return Ok(reply("请从列表里选择你和它都在、并且开着私信的服务器。"));
     };
+    if i.guild == Some(gid) && !dm_open(e, gid) {
+        return Ok(reply(
+            "这个服务器关掉了私信（管理员可以用 `/dsadmin 设置 参数:私信 值:开` 打开）。",
+        ));
+    }
     let Some(name) = ctx.guild(gid) else {
         return Ok(reply(
             "没有找到可用的共同服务器。请稍后重试或从列表中选择。",
         ));
     };
-    if e.settings.get("dm", scope(gid)).and_then(Value::as_bool) != Some(true) {
+    if !dm_open(e, gid) {
         return Ok(reply("这个服务器关闭了私信。"));
     }
     let user = i.user as i64;
@@ -116,27 +126,53 @@ fn scope(guild: u64) -> Scope {
         ..Default::default()
     }
 }
-fn reach_text(current: Option<&Reach>) -> String {
-    let Some(reach) = current else {
-        return "主动私信已关闭。".into();
+fn dm_open(e: &Engine<'_>, guild: u64) -> bool {
+    e.settings.get("dm", scope(guild)) == Some(&Value::Bool(true))
+}
+
+/// 他的主动私信现在怎么样。发不了的时候说清楚为什么。
+fn reach_text(e: &Engine<'_>, ctx: &Context<'_>, user: i64) -> Result<String> {
+    let current = ctx.db.dm_reach(user)?;
+    let level = current.as_ref().map_or("off", |r| r.level.as_str());
+    let (Some(reach), Some(&(_, (low, high, least, most)))) = (
+        &current,
+        REACH_LEVELS.iter().find(|(code, _)| *code == level),
+    ) else {
+        return Ok("主动私信：关（`/ds-dm 主动 档位:低/中/高` 打开：你一阵子没找它，它会自己来找你说句话）".into());
     };
-    let level = match reach.level.as_str() {
-        "low" => "低",
-        "mid" => "中",
-        "high" => "高",
-        _ => "关",
-    };
+    let label = LEVEL_LABELS.iter().find(|(code, _)| *code == level);
     let window = match (reach.from_hour, reach.until_hour) {
-        (Some(a), Some(b)) => format!("{a} 点到 {b} 点"),
+        (Some(a), Some(b)) if a != b => {
+            format!("{a} 点到{} {b} 点", if a > b { "第二天" } else { "" })
+        }
         _ => "全天".into(),
     };
-    format!("主动私信的档位为{level}，时段为{window}。")
+    let mut text = format!(
+        "主动私信：{} · 你 {low}～{high} 小时没找它，它会来找你说句话，一天最多 {} · 时段：{window} · 连着 {} 次你都没回就先停下，等你说话了再继续",
+        label.map_or(level, |(_, name)| name),
+        times(least, most),
+        ctx.cfg.engine.reach_max_unanswered.max(1)
+    );
+    match ctx.db.dm_home(user)? {
+        None | Some((_, None)) => {
+            text.push_str("\n⚠️ 你还没私信过它：先私信它说句话，它才知道往哪发。");
+        }
+        Some((gid, _)) if !dm_open(e, gid as u64) => {
+            text.push_str(
+                "\n⚠️ 你的私信现在用的那个服务器关掉了私信，它发不了：用 `/ds-dm 服务器` 换一个。",
+            );
+        }
+        _ => {}
+    }
+    Ok(text)
 }
-fn news_text(off: bool) -> &'static str {
+fn news_text(off: bool) -> String {
     if off {
-        "更新公告的私信通知已关闭。"
+        "更新公告：关（bot 主人发更新公告时不会私信你；想收：`/ds-dm 更新公告 值:开`）".into()
     } else {
-        "更新公告的私信通知已开启。"
+        format!(
+            "更新公告：开（bot 主人发更新公告时私信你一份，最近 {DM_DAYS} 天私信过它才会收到；不想收：`/ds-dm 更新公告 值:关`）"
+        )
     }
 }
 
@@ -147,7 +183,7 @@ fn reach(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Result<Value
     let from = i.options["从几点"].as_i64();
     let until = i.options["到几点"].as_i64();
     if level.is_none() && from.is_none() && until.is_none() {
-        return Ok(reply(reach_text(old.as_ref())));
+        return Ok(reply(reach_text(e, ctx, user)?));
     }
     if from.is_some() != until.is_some() {
         return Ok(reply(
@@ -184,9 +220,33 @@ fn reach(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Result<Value
     ctx.db.set_dm_reach(user, Some(&next))?;
     e.invalidate_dm_preferences(i.user);
     Ok(reply(format!(
-        "{}\n它可能会根据公开兴趣搜索话题。每次主动私信计入你的私信额度，可随时用 /ds-dm 主动 关闭。",
-        reach_text(Some(&next))
+        "{}\n它会自己决定说什么：问候、接着你们以前聊过的事问一句，有时去搜一条你感兴趣的新鲜事（话题是从你们的私信里看出来的，只拿公开的兴趣去搜，不拿你的私事）。每发一次算一次花费，算进你今天的私信额度。随时可以用 `/ds-dm 主动 档位:关` 关掉。",
+        reach_text(e, ctx, user)?
     )))
+}
+
+/// 私信原来用的服务器用不了了：为什么，下次私信会怎样。
+fn moved_text(e: &Engine<'_>, ctx: &Context<'_>, old: i64, recorded: bool) -> String {
+    let why = match e.guild_names.get(&old) {
+        None => "⚠️ 它已经不在私信原来用的那个服务器里了。".to_owned(),
+        Some(name) if !dm_open(e, old as u64) => {
+            format!("⚠️ 私信原来用的「{}」现在关掉了私信。", safe(name))
+        }
+        Some(name) => format!("⚠️ 你已经不在私信原来用的「{}」里了。", safe(name)),
+    };
+    let next = match ctx.guilds.first() {
+        None => "现在没有别的你和它都在、开着私信的服务器，私信暂时聊不了。".to_owned(),
+        Some((_, name)) => format!(
+            "下次私信时会改用「{}」{}（也可以用 `/ds-dm 服务器` 自己选）。",
+            safe(name),
+            if recorded {
+                "，私信记录会清空"
+            } else {
+                ""
+            }
+        ),
+    };
+    why + &next
 }
 
 fn status(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>) -> Result<Value> {
@@ -196,9 +256,7 @@ fn status(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>) -> Result<Value> {
         ));
     };
     let Some(name) = ctx.guild(gid as u64) else {
-        return Ok(reply(
-            "当前私信服务器暂不可用，请用 /ds-dm 服务器 重新选择。",
-        ));
+        return Ok(reply(moved_text(e, ctx, gid, cid.is_some())));
     };
     let user = i.user as i64;
     let prompt = if ctx.db.dm_prompt(user, gid)?.is_empty() {
@@ -236,8 +294,8 @@ fn status(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>) -> Result<Value> {
             "该服务器关闭了私信记忆。已有记录仍可用 /ds-dm 记忆 管理。".into()
         });
     }
-    lines.push(reach_text(ctx.db.dm_reach(user)?.as_ref()));
-    lines.push(news_text(ctx.db.announce_off(user)?).into());
+    lines.push(reach_text(e, ctx, user)?);
+    lines.push(news_text(ctx.db.announce_off(user)?));
     let limit = e
         .settings
         .get("dm_daily_budget_usd", scope(gid as u64))
@@ -398,6 +456,13 @@ fn card(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>) -> Result<Value> {
     };
     if !text.trim().is_empty() && e.settings.get("cards", place) == Some(&Value::Bool(false)) {
         result.push_str("这里关闭了人设卡，暂时不会用上。");
+    } else if !text.trim().is_empty()
+        && target != 0
+        && i.guild.is_some()
+        && foreign(e, ctx.db, i.channel, gid)?
+    {
+        // 和别的服务器的频道连通了、人设卡各服务器一张：这里不附人设卡。
+        result.push_str("\n（这个频道和别的服务器的频道连通了，人设卡在这里不会用；这个服务器别的频道照常用。）");
     }
     Ok(reply(result))
 }
@@ -490,16 +555,12 @@ pub fn personal(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Resul
         "提醒 查看" => lists::reminders(i, ctx, 0)?,
         "提醒 取消" => {
             let rid = i.options["编号"].as_i64().unwrap_or_default();
-            reply(
-                if e.reminders
-                    .cancel(rid, ReminderScope::Owner(user), ctx.now)?
-                    .is_some()
-                {
-                    "已取消提醒。"
-                } else {
-                    "没有找到你可以取消的这条提醒。"
-                },
-            )
+            let gone = (e.reminders).cancel(rid, ReminderScope::Owner(user), ctx.now)?;
+            reply(match gone {
+                Some(r) => format!("已取消：{}", lists::reminder_label(&r, i, ctx)),
+                None => "没有这一条（从“编号”一栏列出来的里面选；已经到点、已经取消的不在里面）。"
+                    .into(),
+            })
         }
         "更新公告" => {
             if let Some(value) = i.options["值"].as_str() {

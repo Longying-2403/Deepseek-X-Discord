@@ -5,7 +5,7 @@ use dsbot::{
         owner::Owner,
     },
     engine::{Engine, budget::Budget},
-    settings::Context as Target,
+    settings::{Context as Target, Scope},
     store::{CardStore, MemoryStore, Store, usage::UsageRecord},
 };
 use serde_json::{Value, json};
@@ -309,7 +309,7 @@ fn chatsync_rechecks_public_status_and_disconnects_missing_channels() -> rusqlit
     // 要写明和哪个服务器的哪个频道共用。
     let notices = owner.take_notices();
     assert_eq!(notices.len(), 2);
-    for (cid, text) in &notices {
+    for (cid, _, text) in &notices {
         assert_eq!(
             text.contains("和「天空」#聊天连通了"),
             *cid == 100,
@@ -333,6 +333,141 @@ fn chatsync_rechecks_public_status_and_disconnects_missing_channels() -> rusqlit
     let notices = owner.take_notices();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].0, 200);
-    assert!(notices[0].1.contains("不再连通了"), "{notices:?}");
+    assert!(notices[0].2.contains("不再连通了"), "{notices:?}");
+    Ok(())
+}
+
+#[test]
+fn joining_a_group_warns_about_limits_and_reports_what_moved() -> rusqlite::Result<()> {
+    let mut f = Fixture::new()?;
+    f.cfg.engine.memory_max_entries = 2;
+    f.cfg.bot.shared_cards = false;
+    f.memory.add(2, "天空的事", "command", T, Some(2))?;
+    for text in ["花园一", "花园二"] {
+        f.memory.add(1, text, "command", T, Some(1))?;
+    }
+    f.cards.put(1, 9, "名字", "卡", "manual", T)?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let guilds = guilds();
+    let empty = command(1, "服务器组 查看", json!({}));
+    let none = owner.handle(&empty, &mut engine, &ctx, &guilds)?;
+    assert!(
+        message(&none).starts_with("还没有服务器组（Beta 功能）。用 `/dsowner 服务器组 连起来")
+    );
+    let link = command(2, "服务器组 连起来", json!({"服务器":"1","连到":"2"}));
+    let preview = owner.handle(&link, &mut engine, &ctx, &guilds)?;
+    let text = message(&preview);
+    for part in [
+        "把花园（1）和天空（2）连成一组？",
+        "新加 2 条（一模一样的不重复记），一共 3 条，超过上限 2 条：⚠️ 删到 1 条以内之前不会记新的",
+        "最好先备份 `data/` 文件夹再连",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    let text = message(&done);
+    for part in [
+        "已把花园（1）连进组 1，现在组里有：天空（2）、花园（1）。",
+        "长期记忆并进来 2 条，组里现在 3 条；人设卡搬过去 1 张。",
+        "⚠️ 长期记忆超过上限 2 条了：删到 1 条以内之前不会记新的。",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    let list = owner.handle(&empty, &mut engine, &ctx, &guilds)?;
+    assert!(
+        message(&list).contains("组 1：天空（2）、花园（1） · 共用人设卡 1 张、长期记忆 3 条"),
+        "{list}"
+    );
+    let leave = command(3, "服务器组 退出", json!({"服务器":"1"}));
+    let preview = owner.handle(&leave, &mut engine, &ctx, &guilds)?;
+    let text = message(&preview);
+    assert!(
+        text.contains("花园（1）会带走一份组里现在的长期记忆（3 条）"),
+        "{text}"
+    );
+    assert!(text.contains("组里只剩天空（2）：组就散了"), "{text}");
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    let text = message(&done);
+    assert!(text.contains("花园（1）已经退出组 1，带走了"), "{text}");
+    assert!(text.contains("组里只剩天空（2），组散了"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn linking_channels_explains_costs_and_names_where_no_notice_went() -> rusqlite::Result<()> {
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let mut guilds = guilds();
+    // bot 在「天空」的那个频道里不能发言。
+    let me = json!([{"user":{"id":"999"},"roles":[]}]);
+    guilds.get_mut(&2).unwrap()["members"] = me;
+    engine
+        .settings
+        .set(Scope::Channel(200), "enabled", &json!("关"))
+        .unwrap();
+    let link = command(1, "chatsync 连通", json!({"频道":"100","连到":"200"}));
+    let preview = owner.handle(&link, &mut engine, &ctx, &guilds)?;
+    let text = message(&preview);
+    for part in [
+        "把「花园」#聊天和「天空」#聊天连通？",
+        "费用会比各聊各的高一些。还没备份过的话，最好先备份 `data/` 文件夹。",
+        "⚠️ 「天空」#聊天没开“允许回应”：bot 看不到那里的消息",
+        "⚠️ bot 在「天空」#聊天没有看消息、发消息的权限",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(!text.contains("「花园」#聊天没开"));
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    let text = message(&done);
+    assert!(
+        text.ends_with(
+            "⚠️ 在「天空」#聊天没发说明（那里没开“允许回应”）：最好自己跟那边的人说一声。"
+        ),
+        "{text}"
+    );
+    let notices = owner.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        (notices[0].0, notices[0].1.as_str()),
+        (100, "「花园」#聊天")
+    );
+
+    // 加进已经有的组：组里原来都在同一个服务器，连进来就跨服务器了。
+    let third = command(2, "chatsync 连通", json!({"频道":"300","连到":"100"}));
+    let preview = owner.handle(&third, &mut engine, &ctx, &guilds)?;
+    let text = message(&preview);
+    assert!(text.contains("把「公园」#门口加进连通组 1（"), "{text}");
+    assert!(
+        text.contains("「公园」#门口也会看到组里已经共用的记录"),
+        "{text}"
+    );
+    owner.handle(&click(&preview, false), &mut engine, &ctx, &guilds)?;
+
+    let missing = command(3, "chatsync 连通", json!({"频道":"777","连到":"300"}));
+    let why = owner.handle(&missing, &mut engine, &ctx, &guilds)?;
+    assert!(
+        message(&why).starts_with("没连成：bot 看不到文字频道 777"),
+        "{why}"
+    );
+
+    let list = command(4, "chatsync 查看", json!({}));
+    guilds.get_mut(&1).unwrap()["channels"][0]["nsfw"] = true.into();
+    let shown = owner.handle(&list, &mut engine, &ctx, &guilds)?;
+    assert!(
+        message(&shown).contains("「天空」#聊天、「花园」#聊天（⚠️ 现在不是公开频道：连通暂停）"),
+        "{shown}"
+    );
+    let leave = command(5, "chatsync 断开", json!({"频道":"200"}));
+    let preview = owner.handle(&leave, &mut engine, &ctx, &guilds)?;
+    let text = message(&preview);
+    assert!(text.contains("让「天空」#聊天断开连通组 1？"), "{text}");
+    assert!(text.contains("组里只剩「花园」#聊天：组就散了"), "{text}");
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    assert!(
+        message(&done).starts_with(
+            "连通组 1 散了，共用的记录删掉了。「天空」#聊天、「花园」#聊天拿回了自己那部分聊天。"
+        ),
+        "{done}"
+    );
     Ok(())
 }

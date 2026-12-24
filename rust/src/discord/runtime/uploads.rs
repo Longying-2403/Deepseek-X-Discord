@@ -173,6 +173,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             return;
         }
         let (gid, cid) = (entry.guild, entry.channel);
+        let place = self.state.channels.get(&cid);
+        let room = Context {
+            guild_id: Some(gid),
+            channel_id: Some(cid),
+            parent_id: place.and_then(|p| p.parent_id),
+            category_id: place.and_then(|p| p.category_id),
+        };
+        // 图存得进去，但这里关着发图的话它不会发：要说一声。
+        let quiet = self.engine.settings.get("images", room) != Some(&Value::Bool(true));
         let ready = result.and_then(|(prepared, member)| {
             let authorized = self.permitted(cid)
                 && self.state.location(cid) == Some((gid, None))
@@ -196,7 +205,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             let mut response = match ready {
                 Ok((prepared, permit)) => {
                     prepared
-                        .save(gid, cfg, move || permit.strong_count() != 0)
+                        .save(gid, cfg, quiet, move || permit.strong_count() != 0)
                         .await
                 }
                 Err(response) => response,
