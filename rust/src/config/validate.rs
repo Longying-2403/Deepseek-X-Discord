@@ -61,7 +61,8 @@ pub(super) fn field(
         match key {
             "desktop_port" => n <= u16::MAX as u64,
             "max_retries" => n <= 10,
-            "bubble_from_hour" | "bubble_until_hour" => n < 24,
+            "bubble_from_hour" => n < 24,
+            "bubble_until_hour" => n <= 24,
             "file_max_bytes" => n <= 100 * 1024 * 1024,
             "image_max_bytes" => n <= crate::files::MAX_RAW_BYTES as u64,
             "image_max_side" | "low_detail_max_side" => (1..=8192).contains(&n),
@@ -82,7 +83,11 @@ pub(super) fn field(
         raw.as_str()
             .is_some_and(|tz| tz.parse::<chrono_tz::Tz>().is_ok())
     } else if default.is_boolean() {
-        raw.is_boolean()
+        let on = super::values::switch(raw);
+        if let Some(on) = on {
+            *raw = json!(on);
+        }
+        on.is_some()
     } else {
         raw.is_string()
     };

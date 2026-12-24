@@ -73,7 +73,7 @@ jobs:
             python -c 'import json,sys; print(next(x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and x["target"]["name"]=="files_worker"))')
           test -n "$worker"
           libs=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
-          docker run --rm --read-only --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+          docker run --rm --read-only --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL \
             --security-opt no-new-privileges --pids-limit 64 --memory 1g \
             -v "$worker:/worker:ro" -v "$PWD/dsbot:/project/dsbot:ro" \
             -v "$libs:/usr/local/lib/python3.12/site-packages:ro" \
@@ -113,7 +113,7 @@ jobs:
           sudo chown 0:0 "$work/data" "$work/snapshots"
           bot() {
             docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-              --cap-drop ALL --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges \
+              --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
               -v "$work/config.toml:/app/config.toml:ro" -v "$work/data:/app/data" \
               -v "$work/snapshots:/snapshots" "$@"
           }

@@ -53,9 +53,10 @@ async fn linked_active_channels_share_one_review_probe_per_tick() -> Test {
         .connection()
         .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_probes));
     bot.tick(at).await?;
-    assert_eq!(PROBES.get(), 1);
+    // 共用的那份只查一次。两个频道连通以前各自的那份隔很久才看一次。
+    assert_eq!(PROBES.get(), 3);
     bot.tick(at + 5.).await?;
-    assert_eq!(PROBES.get(), 2);
+    assert_eq!(PROBES.get(), 4);
     bot.engine.unlink_channel(100, at + 6.)?;
     PROBES.set(0);
     bot.tick(at + 10.).await?;

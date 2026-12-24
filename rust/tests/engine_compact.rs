@@ -597,3 +597,84 @@ fn linked_channels_keep_independent_budgets_and_progress_by_origin() -> Test {
     assert_eq!(db.count_usage(DAY, 2, "review")?, 1);
     Ok(())
 }
+
+/// 连通以后，频道自己原来那份不再往后写，里面没整理过的也要进长期记忆。
+#[test]
+fn a_linked_channel_still_reviews_what_was_said_before_linking() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    seed(&db, 2)?;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let other = ChannelPlace {
+        guild_id: 2,
+        name: "大厅".into(),
+        public: true,
+        ..Default::default()
+    };
+    e.set_place(200, other, "另一服")?;
+    assert!(e.register(200, 2, None, None, None)?);
+    let key = e.link_channels(100, 200, T + 10.)?;
+    assert!(key < 0);
+    let task = e
+        .maintain(100, &info(), Mode::Due, T + 11.)?
+        .expect("连通之前聊的没人整理了");
+    assert_eq!((task.kind(), task.channel()), ("review", 100));
+    let body = json!(task.payload()).to_string();
+    assert!(body.contains("第1句话") && body.contains("第2句话"));
+    let found = completed(r#"{"memory":[{"add":"周五晚上开黑"}]}"#);
+    assert!(e.finish_maintenance(task, Ok(found), T + 12.)?.is_none());
+    assert_eq!(mem.entries(1)?[0].text, "周五晚上开黑");
+    // 整理过的不再问，另一个频道也没有可整理的。
+    for at in [T + 13., T + 5000.] {
+        assert!(e.maintain(100, &info(), Mode::Due, at)?.is_none());
+        assert!(e.maintain(200, &info(), Mode::Due, at)?.is_none());
+    }
+    assert_eq!(db.count_usage(DAY, 1, "review")?, 1);
+    Ok(())
+}
+
+/// 记录长到超过模型上限时，下一次检查就压缩，不会每次点名都失败到第二天。
+#[test]
+fn a_record_too_long_for_the_model_is_compacted_right_away() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    seed(&db, 8)?;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let ask = IncomingMessage {
+        author_id: 11,
+        author_name: "阿明".into(),
+        message_id: 900,
+        channel_id: 100,
+        guild_id: 1,
+        text: "在吗".into(),
+        mentions_bot: true,
+        ..Default::default()
+    };
+    e.handle_message(ask, T + 20.)?;
+    let Step::Request(req) = e.start(100, &info(), T + 20.)? else {
+        panic!()
+    };
+    let too_long = Failure::Rejected {
+        status: Some(413),
+        usage: None,
+    };
+    assert!(matches!(
+        e.finish(req, Err(too_long), T + 21.)?,
+        Step::Send(_)
+    ));
+    let task = e.maintain(100, &info(), Mode::Due, T + 25.)?.unwrap();
+    assert_eq!(task.kind(), "summary");
+    let _review = e.finish_maintenance(task, Ok(completed("以前聊了八句")), T + 26.)?;
+    let conv = db.load_conversation(100, 1)?;
+    assert_eq!(conv.summary.as_deref(), Some("以前聊了八句"));
+    assert!(conv.turns.len() < 16);
+    Ok(())
+}

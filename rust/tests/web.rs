@@ -347,6 +347,9 @@ fn dates_and_markdown() {
         "2026-11-01"
     );
     assert_eq!(web::local_date(Some("no date"), "UTC"), "");
+    for odd in ["9999-12-31T23:30:00Z", "+262142-12-31T23:59:59Z"] {
+        assert_eq!(web::local_date(Some(odd), "Asia/Taipei"), "");
+    }
     assert_eq!(
         web::tidy_markdown(&"[".repeat(10000), Some(20)),
         ("[".repeat(1100), true)

@@ -14,11 +14,14 @@ ENV DSBOT_TEST_PYTHON=/usr/local/bin/python \
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip install --no-cache-dir 'Pillow>=10.0' 'pypdf[crypto]>=5.0' 'charset-normalizer>=3.0' 'discord.py[voice]>=2.7,<3'
+# 官方镜像删掉了标准库的 .pyc，上面又关掉了运行时写 .pyc。不先编译，每读一个附件都要从头编译一遍，NAS 上多花约 1 秒。
+RUN python -m compileall -q -x site-packages "$(python -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" || true
 COPY --from=build /app/rust/target/release/dsbot /usr/local/bin/dsbot
 COPY dsbot/*.py ./dsbot/
+RUN python -m compileall -q dsbot
 COPY tools/rust_migration.py ./tools/
-RUN chmod 755 /app /app/dsbot /usr/local/bin/dsbot \
-    && chmod 644 /app/dsbot/*.py /app/tools/rust_migration.py
+RUN chmod 755 /app /app/dsbot /app/dsbot/__pycache__ /usr/local/bin/dsbot \
+    && chmod 644 /app/dsbot/*.py /app/dsbot/__pycache__/* /app/tools/rust_migration.py
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/dsbot"]
 CMD ["--check"]

@@ -40,7 +40,7 @@ fn fetcher(http: &HttpClient, url: &str, size: u64) -> Option<AttachmentFetch> {
         let url = url.clone();
         let http = http.clone();
         Box::pin(async move {
-            let (bytes, _) = http.fetch(&url, cap, Some(CDN)).await?;
+            let (bytes, _) = http.patient().fetch(&url, cap, Some(CDN)).await?;
             Ok(bytes)
         })
     }))

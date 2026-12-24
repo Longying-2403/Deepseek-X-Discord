@@ -4,7 +4,7 @@ use crate::{
     net::Http,
     textutil::{is_space, one_line},
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -90,7 +90,10 @@ pub fn local_date(date: Option<&str>, tz: &str) -> String {
             NaiveDate::parse_from_str(raw, "%Y-%m-%d")
                 .map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc())
         });
-    time.map(|t| t.with_timezone(&zone).date_naive().to_string())
+    // 换时区会越界的离谱年份当成没写。
+    time.ok()
+        .filter(|t| (2..9999).contains(&t.year()))
+        .map(|t| t.with_timezone(&zone).date_naive().to_string())
         .unwrap_or_default()
 }
 

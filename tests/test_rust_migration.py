@@ -32,6 +32,8 @@ class MigrationTests(unittest.TestCase):
         self.new = self.root / "恢复"
         (self.source / "服务器表情包" / "空目录").mkdir(parents=True)
         (self.source / "服务器表情包" / "示例.png").write_bytes(b"sample")
+        # Windows 和群晖会在图片文件夹里放自己的 .db，不是 SQLite，照样复制。
+        (self.source / "服务器表情包" / "Thumbs.db").write_bytes(b"thumbnails")
 
     def command(self, *args, ok=True):
         result = subprocess.run([sys.executable, "-I", "-B", migration.__file__, *args],

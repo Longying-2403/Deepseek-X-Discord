@@ -158,10 +158,11 @@ impl Hub {
         let mut clients = FuturesUnordered::new();
         loop {
             tokio::select! {
-                result = listener.accept(), if clients.len() < MAX_CONNECTIONS => {
-                    let (tcp, _) = result?;
-                    clients.push(self.connection(tcp, key));
-                }
+                result = listener.accept(), if clients.len() < MAX_CONNECTIONS => match result {
+                    Ok((tcp, _)) => clients.push(self.connection(tcp, key)),
+                    // 对方半途断开、文件句柄一时用完：歇一下接着等，不能带着整个 bot 退出。
+                    Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                },
                 Some(_) = clients.next(), if !clients.is_empty() => {}
             }
         }

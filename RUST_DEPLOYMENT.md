@@ -18,7 +18,7 @@ P8、P9 的 `--run`、`--smoke`、`--voice-check` 与 `--sync` 仍供[独立测�
 
 - 原有 `.env` 保留。正式服务另填 `DSBOT_APP_ID`，值为 Discord 应用 ID。不要混用 `DSBOT_TEST_APP_ID` 等测试范围变量。不要提交、打包或打印凭据。
 - `config.toml` 只读挂到 `/app/config.toml`。三库和两个表情包目录都要位于挂载的 `/app/data` 下，默认的 `data/...` 路径可直接使用。数据库路径不允许重叠或经过链接。旧版若只有一两个库，应先用对应 Python 版本在副本中补齐，核对后再升级。
-- 旧版默认容器写出的数据库通常只有 root 能读写。部署镜像沿用该身份，Compose 仅保留子进程降权所需的 SETUID、SETGID，文件解析和语音子进程会切换到 65534。自行调整运行用户时，应先在副本核对文件属主和目录权限。
+- 旧版默认容器写出的数据库通常只有 root 能读写。部署镜像沿用该身份，Compose 仅保留子进程降权所需的 SETUID、SETGID，以及停掉超时子进程所需的 KILL。文件解析和语音子进程会切换到 65534。自行调整运行用户时，应先在副本核对文件属主和目录权限。
 - Rust 暂不支持 `DISCORD_PROXY`，检测到会停止启动。需要代理的环境应继续使用 Python。Rust 管理状态面板为精简版。依赖旧版在线点歌的服务器也应先保留原部署。
 - 可选桌面控制沿用 `DESKTOP_TOKEN` 和 `desktop_port`。只在可信网络映射端口，令牌至少 16 个字符。正式运行时仍需服务器允许私信、桌面操作和主人当轮授权。演练不会监听桌面端口。
 - 可选点歌仅限一组指定的服务器、文字频道、普通语音频道。将已授权的本地曲库只读挂到 `/music`，在环境中指定 `DSBOT_MUSIC_DIR=/music`、`DSBOT_MUSIC_GUILD_ID`、`DSBOT_MUSIC_TEXT_ID`、`DSBOT_MUSIC_VOICE_ID`。未配置目录时不开启。需确保降权后的进程可读取音频。
@@ -67,7 +67,7 @@ printf '记录本次回退编号 %s\n' "$stamp"
 ## 先在副本演练
 
 ```sh
-docker run --rm --network none --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+docker run --rm --network none --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL \
   --security-opt no-new-privileges -v "$PWD/config.toml:/app/config.toml:ro" \
   -v "$PWD/snapshots/trial-$stamp:/app/data" dsbot-rust:local --migrate
 ```
@@ -80,7 +80,7 @@ docker run --rm --network none --read-only --cap-drop ALL --cap-add SETUID --cap
 
 ```sh
 docker run -d --name dsbot-rehearsal --stop-timeout 45 --read-only \
-  --cap-drop ALL --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges \
+  --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
   --tmpfs /tmp:rw,noexec,nosuid,size=64m --env-file .env \
   -v "$PWD/config.toml:/app/config.toml:ro" -v "$PWD/data:/app/data" \
   dsbot-rust:local --rehearse

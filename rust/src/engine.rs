@@ -376,6 +376,9 @@ impl<'a> Engine<'a> {
             }
         }
         self.pause_on(status, at);
+        if status == Some(413) {
+            self.maintenance.oversized(round.sync.key);
+        }
         let st = self.channels.get_mut(&room.id).unwrap();
         match status {
             Some(401 | 402) => {}

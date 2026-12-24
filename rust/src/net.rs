@@ -98,7 +98,9 @@ pub struct HttpClient {
 }
 
 fn builder() -> reqwest::ClientBuilder {
+    // 连不上时尽快放弃：还没发出去，不会计费，可以放心重试。
     Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .referer(false)
@@ -139,6 +141,14 @@ impl HttpClient {
             fetch_timeout,
         })
     }
+    /// 群友发的附件可能有几十 MB，比网页图片多给些时间。
+    pub fn patient(&self) -> Self {
+        Self {
+            fetch_timeout: self.fetch_timeout.max(Duration::from_secs(60)),
+            ..self.clone()
+        }
+    }
+
     async fn get(&self, url: Url, redirect_only: bool) -> Result<Response, FetchError> {
         let mut req = self
             .public

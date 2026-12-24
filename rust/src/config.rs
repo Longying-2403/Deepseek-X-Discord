@@ -123,11 +123,6 @@ impl AppConfig {
         let deepseek = fill(&data, "deepseek", &mut unknown)?;
         let bot = fill(&data, "bot", &mut unknown)?;
         let engine: EngineConfig = fill(&data, "engine", &mut unknown)?;
-        if engine.typing_min_seconds > engine.typing_max_seconds {
-            return Err(
-                "config.toml 里 [engine] typing_min_seconds 不能大于 typing_max_seconds".into(),
-            );
-        }
         let pricing = fill(&data, "pricing", &mut unknown)?;
         let mut defaults = builtin_defaults();
         if let Some(table) = section(&data, "defaults")? {

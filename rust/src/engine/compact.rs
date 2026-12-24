@@ -47,6 +47,8 @@ struct Lane {
     prompt_tokens: u64,
     last_eval: f64,
     wake: f64,
+    /// 连通以前那份下次什么时候再看。断开以后不影响平时的整理。
+    frozen_wake: f64,
     failed: HashMap<u64, u32>,
     bad: HashMap<u64, u32>,
     // 原记录只在摘要提交成功后移出库。暂时无预算的复查只在内存保留精简过的发言。
@@ -121,6 +123,12 @@ impl State {
         lane.last_eval = at;
     }
 
+    /// 上下文超过了模型的上限：下一次检查就强制压缩，不然之后每次点名都会失败。
+    pub(super) fn oversized(&mut self, key: i64) {
+        let lane = self.lanes.entry(key).or_default();
+        lane.prompt_tokens = u64::MAX;
+    }
+
     pub(super) fn busy(&self, key: i64) -> bool {
         self.lanes
             .get(&key)
@@ -141,6 +149,8 @@ impl State {
 }
 
 struct Batch {
+    /// 连通以前的那份记录：不再往后写，也不压缩，只把没整理过的整理掉。
+    frozen: bool,
     key: i64,
     guild: i64,
     members: Vec<i64>,
@@ -227,6 +237,72 @@ impl<'a> Engine<'a> {
         at: f64,
         checked: &mut HashSet<i64>,
     ) -> Result<Option<Task<'a>>> {
+        if !self.channels.contains_key(&channel) {
+            return Ok(None);
+        }
+        let key = self.store.conversation_key(sql_id(channel)?)?;
+        let task = self.maintain_record(channel, key, info, mode, at, checked)?;
+        if task.is_some() || mode != Mode::Due || key >= 0 {
+            return Ok(task);
+        }
+        self.review_frozen(channel, info, at)
+    }
+
+    /// 频道连通以后，它自己原来那份记录不再往后写，平时的整理轮不到它。
+    /// 连通之前聊的、还没整理过的在这里整理。没整理成的不记成整理过，过一阵再试。
+    fn review_frozen(
+        &mut self,
+        channel: u64,
+        info: &ChannelInfo,
+        at: f64,
+    ) -> Result<Option<Task<'a>>> {
+        let Some(room) = self.channels.get(&channel).map(|st| st.room) else {
+            return Ok(None);
+        };
+        let key = sql_id(channel)?;
+        if at < self.paused_until
+            || self.cards.is_none() && self.memory.is_none()
+            || !self.allowed(room)?
+        {
+            return Ok(None);
+        }
+        let lane = self.maintenance.lanes.entry(key).or_default();
+        if lane.active.strong_count() > 0 || at < lane.frozen_wake {
+            return Ok(None);
+        }
+        lane.frozen_wake = at + self.cfg.engine.review_idle_seconds;
+        if self.store.pending_review_at(key, 1)?.is_none() {
+            return Ok(None);
+        }
+        let guild = sql_id(room.guild)?;
+        let conv = self.store.load_conversation(key, guild)?;
+        let Some(last) = conv.turns.last() else {
+            return Ok(None);
+        };
+        let (parts, skip) = self.review_plan(&conv, last.id, room, info)?;
+        self.advance(key, guild, &skip)?;
+        let batch = Batch {
+            frozen: true,
+            key,
+            guild,
+            members: vec![key],
+            planned: parts.into(),
+            compressed: false,
+            blocked: HashSet::new(),
+            remaining: 4,
+        };
+        self.next_review(batch, at)
+    }
+
+    fn maintain_record(
+        &mut self,
+        channel: u64,
+        key: i64,
+        info: &ChannelInfo,
+        mode: Mode,
+        at: f64,
+        checked: &mut HashSet<i64>,
+    ) -> Result<Option<Task<'a>>> {
         self.refresh_privacy(at)?;
         let Some(room) = self.channels.get(&channel).map(|st| st.room) else {
             return Ok(None);
@@ -238,7 +314,6 @@ impl<'a> Engine<'a> {
         {
             return Ok(None);
         }
-        let key = self.store.conversation_key(sql_id(room.id)?)?;
         let lane = self.maintenance.lanes.entry(key).or_default();
         if lane.active.strong_count() > 0 {
             return Ok(None);
@@ -291,6 +366,7 @@ impl<'a> Engine<'a> {
             }
         }
         let mut batch = Batch {
+            frozen: false,
             key,
             guild,
             members,
@@ -450,7 +526,8 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn valid_source(&self, key: i64, chunk: &Chunk) -> Result<bool> {
+    fn valid_source(&self, batch: &Batch, chunk: &Chunk) -> Result<bool> {
+        let key = batch.key;
         let src = &chunk.source;
         let room = src.room;
         if self.review_room(room.id) != Some(room)
@@ -458,7 +535,7 @@ impl<'a> Engine<'a> {
             || !same_home(self.store, room)?
             || !src.access.any()
             || src.access.both(self.review_access(room)) != src.access
-            || self.store.conversation_key(sql_id(room.id)?)? != key
+            || !batch.frozen && self.store.conversation_key(sql_id(room.id)?)? != key
         {
             return Ok(false);
         }
@@ -481,7 +558,7 @@ impl<'a> Engine<'a> {
             if batch.blocked.contains(&room.id) {
                 continue;
             }
-            if !self.valid_source(batch.key, &chunk)? {
+            if !self.valid_source(&batch, &chunk)? {
                 if batch.compressed {
                     self.finish_chunk(&batch, &chunk)?;
                 }
@@ -582,7 +659,7 @@ impl<'a> Engine<'a> {
             || cancelled
             || !self.allowed(room)?
             || !same_home(self.store, room)?
-            || self.store.conversation_key(sql_id(room.id)?)? != lease.key
+            || !batch.frozen && self.store.conversation_key(sql_id(room.id)?)? != lease.key
         {
             return Ok(None);
         }
@@ -613,6 +690,12 @@ impl<'a> Engine<'a> {
                     .collect();
                 let (parts, _) = self.review_plan(&conv, conv.turns[remove - 1].id, room, &info)?;
                 self.store.compact(&mut conv, &summary, remove)?;
+                // “能翻哪些频道”那句可能一起压掉了，下次被叫到时重新写。
+                for cid in &batch.members {
+                    if let Some(st) = self.channels.get_mut(&(*cid as u64)) {
+                        st.listed = None;
+                    }
+                }
                 let lane = self.maintenance.lanes.get_mut(&key).unwrap();
                 lane.archived.extend(parts);
                 batch.compressed = true;
@@ -624,7 +707,7 @@ impl<'a> Engine<'a> {
                     snapshot,
                     originals,
                 } = *work;
-                if !self.valid_source(key, &chunk)? || !snapshot.current(self, &chunk)? {
+                if !self.valid_source(&batch, &chunk)? || !snapshot.current(self, &chunk)? {
                     return Ok(None);
                 }
                 if !batch.compressed {

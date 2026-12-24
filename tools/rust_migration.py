@@ -83,7 +83,7 @@ def _databases(root):
         with path.open("rb") as f:
             if f.read(16) == b"SQLite format 3\x00":
                 databases.append(path)
-            elif path.suffix.lower() in (".sqlite3", ".sqlite", ".db"):
+            elif path.suffix.lower() in (".sqlite3", ".sqlite"):
                 raise InvalidSnapshot("数据库文件头无效")
     if not databases:
         raise InvalidSnapshot("目录中没有 SQLite 数据库")

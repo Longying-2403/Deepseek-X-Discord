@@ -68,7 +68,17 @@ fn static_fields_reject_unsafe_ranges_and_redact_raw_values() {
         assert!(msg.contains(&format!("[{section}] {key}")), "{src} {msg}");
         assert!(!msg.contains("private-example"), "{msg}");
     }
-    assert!(AppConfig::from_toml("[engine]\ntyping_min_seconds=11\ntyping_max_seconds=9").is_err());
+    // Python 能用的写法照样能用，换过来不会启动不了。
+    let cfg = AppConfig::from_toml(
+        "[bot]\nmusic='off'\n[engine]\ntyping_min_seconds=11\ntyping_max_seconds=9\nbubble_until_hour=24",
+    )
+    .unwrap();
+    assert!(!cfg.bot.music);
+    assert_eq!(cfg.engine.bubble_until_hour, 24);
+    assert_eq!(
+        dsbot::textutil::typing_delay_with_factor("你好", 8., 11., 9., 1.),
+        11.
+    );
 }
 
 #[test]

@@ -11,7 +11,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     cap_drop: [ALL]
-    cap_add: [SETUID, SETGID]
+    # 读附件、放歌的子进程换成 nobody 运行，超时了要能把它停掉，所以还要 KILL。
+    cap_add: [SETUID, SETGID, KILL]
     security_opt: [no-new-privileges:true]
     # 开启本地点歌时，在 .env 中指定三个频道相关 ID 和 DSBOT_MUSIC_DIR=/music。
     # volumes:

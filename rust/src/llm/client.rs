@@ -5,6 +5,7 @@ use crate::{
     models::Completion,
     net::Http,
 };
+use serde_json::Value;
 use std::time::Duration;
 
 /// 端点只取自部署者的配置，不能由模型动作或消息内容指定。
@@ -111,6 +112,8 @@ impl<'a, H: Http> DeepSeekClient<'a, H> {
                         usage: Some(usage),
                     });
                 }
+                // 上下文太长也报 400。统一按 413 上报，上层据此压缩记录，不当成内容被拒。
+                Ok((400, data)) if too_big(&data) => 413,
                 Ok((code, _)) => code,
                 Err(err) if err.not_sent => {
                     if err.transient && attempt < self.retries {
@@ -136,6 +139,18 @@ impl<'a, H: Http> DeepSeekClient<'a, H> {
     }
 }
 
+/// max_tokens 填错之类的报错里也有 token 字样，不能误判。
+fn too_big(data: &Value) -> bool {
+    let text = data["error"]["message"]
+        .as_str()
+        .or_else(|| data.as_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    ["context", "too long", "too large", "maximum length"]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,7 +160,7 @@ mod tests {
         models::{ChatMessage, Role},
         net::FetchError,
     };
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
@@ -254,6 +269,14 @@ mod tests {
         ])
         .await;
         assert!(matches!(r,Ok(c) if c.content=="好"));
+        let long = json!({"error":{"message":"This model's maximum context length is 131072 tokens."}});
+        let other = json!({"error":{"message":"Invalid max_tokens value"}});
+        for (body, code) in [(long, 413), (other, 400)] {
+            assert!(matches!(
+                run(vec![Ok((400, body))]).await,
+                Err(Failure::Rejected { status: Some(s), usage: None }) if s == code
+            ));
+        }
         assert!(matches!(
             run(vec![Ok((401, Value::Null))]).await,
             Err(Failure::Rejected {
