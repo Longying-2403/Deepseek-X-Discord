@@ -228,6 +228,17 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         {
             return Err("命令清单不完整".into());
         }
+        // 点歌缺东西不影响聊天，只说明原因。真的把辅助进程启动起来，才知道它在这个镜像里能不能用。
+        if cfg.bot.music {
+            let folder = env::temp_dir().join("dsbot-music-check");
+            let (gateway, events) = (mpsc::channel(1).0, mpsc::channel(8));
+            match Voice::launch(1, parser.project(), &folder, gateway, events.0).await {
+                Ok(_) => println!("点歌可以用，只能放 B站的"),
+                Err(why) => println!("点歌用不了：{why}"),
+            }
+        } else {
+            println!("点歌在 config.toml 里关掉了（[bot] music = false）");
+        }
         println!(
             "Rust 离线检查通过，配置、路径布局、解析器、内存三库和命令清单正常。实际挂载与数据库完整性需在迁移时核验。"
         );

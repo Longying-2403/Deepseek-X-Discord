@@ -183,6 +183,33 @@ async fn a_dead_helper_answers_everyone_leaves_voice_and_is_started_again_later(
     assert!(!r.voice.failed());
 }
 
+/// 真的启动一次辅助进程。装齐了就问一句、再关掉，缺东西就说清楚缺什么。没指定解释器时跳过。
+#[tokio::test(flavor = "current_thread")]
+async fn the_real_helper_answers_and_exits_or_says_what_is_missing() {
+    if std::env::var_os("DSBOT_TEST_PYTHON").is_none() {
+        return;
+    }
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let cache = std::env::temp_dir().join(format!("dsbot-music-test-{}", std::process::id()));
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("上次剩下的.m4a"), "old").unwrap();
+    let (events, mut rx) = mpsc::channel(16);
+    match process::launch(42, &project, &cache, events).await {
+        Err(why) => assert!(why.starts_with("缺少"), "{why}"),
+        Ok(worker) => {
+            assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+            let ask = json!({"op":"choices","guild_id":1,"key":7,"typed":""});
+            worker.send(ask).await.unwrap();
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply.kind, "VOICE_WORKER");
+            assert_eq!(reply.data, json!({"op":"done","key":7,"choices":[]}));
+            drop(worker);
+            assert_eq!(rx.recv().await.unwrap().kind, "VOICE_WORKER_EXIT");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_stuck_helper_is_replaced_only_after_it_has_exited() {
     let mut r = rig();

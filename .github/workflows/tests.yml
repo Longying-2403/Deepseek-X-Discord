@@ -118,7 +118,9 @@ jobs:
               -v "$work/snapshots:/snapshots" "$@"
           }
           snapshot() { bot --entrypoint python dsbot-rust:local -I -B /app/tools/rust_migration.py "$@"; }
-          bot dsbot-rust:local --check
+          check=$(bot dsbot-rust:local --check)
+          echo "$check"
+          grep -q '点歌可以用' <<< "$check"  # yt-dlp、ffmpeg、语音库都在，降权以后也起得来
           bot dsbot-rust:local --init-data
           if bot dsbot-rust:local --init-data; then echo '已有数据时不该再建库'; exit 1; fi
           snapshot backup /app/data /snapshots/before
