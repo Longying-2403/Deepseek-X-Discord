@@ -60,6 +60,8 @@ struct Interaction {
     seq: u64,
     at: f64,
     source: Source,
+    // 回复在真正发出前已经进入近期摘录。异地原话撤回后，摘录也不能再被带到其他频道。
+    sources: Vec<super::privacy::Revision>,
 }
 
 enum Source {
@@ -109,7 +111,13 @@ impl Recent {
                 if let Action::Reply { target, messages } = a
                     && target.to.or_else(|| r.targets.last().copied()) == Some(*sid)
                 {
-                    replies.extend(messages.iter());
+                    // 正在打字的内容尚未送达。不要让私信原文从近期对话缓存流向其他频道。
+                    replies.extend(messages.iter().filter(|text| {
+                        !r.lease
+                            .people
+                            .iter()
+                            .any(|(_, private)| memory::quotes_dm(text, private))
+                    }));
                 }
             }
             if replies.is_empty() && !m.trigger {
@@ -147,6 +155,7 @@ impl Recent {
                 seq: self.seq,
                 at,
                 source,
+                sources: r.lease.sources.clone(),
             });
         }
     }
@@ -424,6 +433,7 @@ impl Engine<'_> {
                 for item in entries {
                     if item.seq <= since
                         || item.channel == r.id
+                        || item.sources.iter().any(|source| !source.live())
                         || sync.members.contains(&(item.channel as i64))
                         || now - item.at > self.cfg.engine.share_recent_hours * 3600.
                     {
@@ -461,8 +471,7 @@ impl Engine<'_> {
                             }
                             let (home, secrets) = dm_check.as_ref().unwrap();
                             if *home != Some((g as i64, Some(item.channel as i64)))
-                                || memory::reveals(text, secrets, "")
-                                || secrets.iter().any(|s| !s.is_empty() && text.contains(s))
+                                || memory::quotes_dm(text, secrets)
                             {
                                 continue;
                             }

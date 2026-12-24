@@ -28,6 +28,7 @@ from typing import Any, AsyncContextManager, Awaitable, Callable, Iterable, Prot
 from .actions import (
     MAX_MESSAGES_PER_ROUND,
     SEND_KINDS,
+    complete_response,
     dump_actions,
     mentions_kinds,
     parse_actions,
@@ -3003,13 +3004,13 @@ class Engine:
         cards_here: bool = False,
     ) -> tuple[list[Action], str]:
         """解析模型输出，返回 (动作, 写进历史的内容)。cards_here：这次请求里新附了人设卡（还没记进 cards_shown）。"""
-        actions, stored = parse_response(completion.content)
-        if stored is None and completion.finish_reason == "length":
-            # 写到一半被截断（太长）：发已经写完的那几条，写了一半的那条不要
+        if completion.finish_reason == "length" and not complete_response(completion.content):
+            # 残缺的数组也可能包含完整的内层对象，不能把它单独当成指令。
             actions, stored = salvage_response(completion.content)
-            if stored is not None:
-                kept = sum(len(a.messages) for a in actions if a.kind == "reply")
-                log.warning("频道 %s：输出太长被截断，只发已经写完的 %d 条", st.channel_id, kept)
+            kept = sum(len(a.messages) for a in actions if a.kind == "reply")
+            log.warning("频道 %s：输出太长被截断，只发已经写完的 %d 条", st.channel_id, kept)
+            return actions, stored or dump_actions([])
+        actions, stored = parse_response(completion.content)
         if stored is None:
             # 对话里有人设卡时不把输出写进日志（里面可能照抄了别人的卡）
             shown = "（附着人设卡或私信记忆，内容略）" if st.cards_shown or st.dm_memory_shown or st.private or cards_here else one_line(completion.content, 200)
@@ -6254,7 +6255,7 @@ class Engine:
         async with self.transport.typing(st.channel_id):
             completion, cost, row = await self._call(st, kind, messages, thinking, max_tokens)
             empty = not completion.content.strip() or (
-                completion.finish_reason == "length" and not parse_actions(completion.content)[1]
+                completion.finish_reason == "length" and not complete_response(completion.content)
             )
             if empty and st.generation == generation:  # 记忆刚被清空就别再花一次钱了
                 self.store.set_outcome(row, "empty")

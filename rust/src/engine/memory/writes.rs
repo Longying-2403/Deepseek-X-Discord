@@ -413,8 +413,8 @@ enum CardChange {
 }
 
 /// 因为撤回而没发出去的那一段，不能当成说过的话留在记录里。
-pub(in crate::engine) fn unsay(store: &Store, key: i64, text: &str) -> Result<()> {
-    rewrite_last(store, key, |all| {
+pub(in crate::engine) fn unsay(store: &Store, turn: i64, text: &str) -> Result<()> {
+    rewrite_turn(store, turn, |all| {
         for a in all.iter_mut() {
             if let Action::Reply { messages, .. } = a {
                 messages.retain(|m| m != text);
@@ -440,6 +440,10 @@ fn rewrite_last(store: &Store, key: i64, change: impl FnOnce(&mut Vec<Action>)) 
         )
         .optional()?;
     let Some(id) = id else { return Ok(()) };
+    rewrite_turn(store, id, change)
+}
+
+fn rewrite_turn(store: &Store, id: i64, change: impl FnOnce(&mut Vec<Action>)) -> Result<()> {
     let Some(serde_json::Value::String(raw)) = store.turn_content(id)? else {
         return Ok(());
     };

@@ -2,14 +2,20 @@
 use super::{Engine, Room};
 use crate::{
     models::{ChannelInfo, ChatMessage, Role},
-    prompts::{SUMMARY_SYNC_NOTE, SUMMARY_SYSTEM, SYNC_BOT_NAME, format_prompt},
-    render::{assistant_text, content_tokens, drop_local, own_text, review_bot_lines, review_text},
+    prompts::{EDIT_NOTE, SUMMARY_SYNC_NOTE, SUMMARY_SYSTEM, SYNC_BOT_NAME, format_prompt},
+    render::{
+        assistant_text, content_tokens, drop_local, own_text, review_bot_lines, review_text,
+        rewrite_message,
+    },
     settings::Scope,
     store::chat::{Conversation, Turn},
 };
 use rusqlite::Result;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 /// 只删除完整轮。普通压缩先等较旧的记录占到一半，并保留最近六轮。
 pub fn plan_compaction(turns: &[Turn], force: bool) -> usize {
@@ -38,16 +44,29 @@ pub(super) fn summary(
     count: usize,
     limit: usize,
     bot: &str,
-) -> Vec<ChatMessage> {
+    messages: &BTreeMap<i64, i64>,
+    edited: &HashSet<i64>,
+) -> (Vec<ChatMessage>, HashSet<u64>) {
+    let mut reading = HashSet::new();
     let linked = conv.channel_id < 0;
     let name = if linked { SYNC_BOT_NAME } else { bot };
     let mut lines = Vec::new();
     for t in &conv.turns[..count] {
         if t.role == "user" {
+            let mut content = Cow::Borrowed(&t.content);
+            for n in review_text(&t.content).iter().filter_map(|line| sid(line)) {
+                if edited.contains(&n) {
+                    content = Cow::Owned(
+                        rewrite_message(&content, n as i32, Some(&[]), true, true, false).0,
+                    );
+                } else if let Some(&mid) = messages.get(&n) {
+                    reading.insert(mid as u64);
+                }
+            }
             lines.push(if linked {
-                own_text(&drop_local(&t.content, true))
+                own_text(&drop_local(&content, true))
             } else {
-                own_text(&t.content)
+                own_text(&content)
             });
         } else if t.role == "assistant" {
             let mut raw = t
@@ -83,10 +102,13 @@ pub(super) fn summary(
         .filter(|s| !s.is_empty())
         .unwrap_or("（无）");
     let input = format!("【旧摘要】\n{old}\n\n【聊天记录】\n{}", lines.join("\n"));
-    vec![
-        ChatMessage::new(Role::System, system),
-        ChatMessage::new(Role::User, input),
-    ]
+    (
+        vec![
+            ChatMessage::new(Role::System, system),
+            ChatMessage::new(Role::User, input),
+        ],
+        reading,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,6 +157,35 @@ fn sid(line: &str) -> Option<i64> {
 }
 
 impl Chunk {
+    /// 原文可能在上一批等待模型时被改写。只使用这次读到的行，且不恢复已撤掉的编号。
+    pub fn refresh(&mut self, turns: &[Turn], key: i64, max: usize) -> bool {
+        if !turns.iter().map(|t| t.id).eq(self.ids.iter().copied())
+            || turns
+                .iter()
+                .any(|t| t.origin.unwrap_or(key) != self.source.room.id as i64)
+        {
+            return false;
+        }
+        let mut parts = chunks(turns.iter().collect(), self.source.clone(), max);
+        if parts.len() != 1 {
+            return false;
+        }
+        let latest = parts.pop().unwrap();
+        // 较早的编辑只在下一轮附修订提示，库中可能仍保留旧正文。
+        let gone: Vec<_> = latest
+            .sids
+            .iter()
+            .copied()
+            .filter(|n| !self.sids.contains(n))
+            .collect();
+        self.lines = latest.lines;
+        self.sids = latest.sids;
+        self.remove_sids(&gone);
+        self.authors.retain(|n, _| self.sids.contains(n));
+        self.messages.retain(|n, _| self.sids.contains(n));
+        true
+    }
+
     pub fn mentions(&self, ids: &[u64]) -> bool {
         self.messages.values().any(|mid| ids.contains(mid))
     }
@@ -147,6 +198,10 @@ impl Chunk {
             .filter(|(_, mid)| ids.contains(mid))
             .map(|(&sid, _)| sid)
             .collect::<Vec<_>>();
+        self.remove_sids(&gone);
+    }
+
+    fn remove_sids(&mut self, gone: &[i64]) {
         if gone.is_empty() {
             return;
         }
@@ -160,7 +215,7 @@ impl Chunk {
             !dropping
         });
         self.sids.retain(|n| !gone.contains(n));
-        for n in &gone {
+        for n in gone {
             self.authors.remove(n);
             self.messages.remove(n);
         }
@@ -239,6 +294,49 @@ fn chunks(run: Vec<&Turn>, source: Source, max: usize) -> Vec<Chunk> {
 }
 
 impl Engine<'_> {
+    /// 早期发言的修订可能还等着附在下一轮，也可能已经写在历史后面。
+    /// 复查和压缩都不能再把对应的旧句当作有效发言。
+    pub(super) fn edited_sids(
+        &self,
+        conv: &Conversation,
+        messages: &BTreeMap<i64, i64>,
+    ) -> HashSet<i64> {
+        let mut edited = HashSet::new();
+        let mark = EDIT_NOTE
+            .split_once("{name}")
+            .unwrap()
+            .1
+            .split_once("{text}")
+            .unwrap()
+            .0;
+        for t in conv.turns.iter().filter(|t| t.role == "user") {
+            let room = self
+                .channels
+                .get(&(t.origin.unwrap_or(conv.channel_id) as u64));
+            if room.is_none_or(|st| st.edit_notes.is_empty())
+                && t.content.as_str().is_some_and(|text| !text.contains(mark))
+            {
+                continue;
+            }
+            // review_text 会跳过资料围栏，文件里的伪修订提示没有撤销权。
+            for line in review_text(&t.content) {
+                if let Some(n) = sid(&line)
+                    && let Some(&mid) = messages.get(&n)
+                    && room.is_some_and(|st| st.edit_notes.contains_key(&(mid as u64)))
+                {
+                    edited.insert(n);
+                } else if let Some((num, text)) =
+                    line.strip_prefix("（#").and_then(|s| s.split_once(' '))
+                    && text.contains(mark)
+                    && let Ok(n) = num.parse::<i64>()
+                {
+                    edited.insert(n);
+                }
+            }
+        }
+        edited
+    }
+
     /// 重启后，连通组里尚未发言的另一个频道可能只恢复了位置。
     pub(super) fn review_room(&self, id: u64) -> Option<Room> {
         if let Some(st) = self.channels.get(&id) {
@@ -331,6 +429,7 @@ impl Engine<'_> {
         } else {
             self.store.load_msgmap(key)?
         };
+        let edited = self.edited_sids(conv, &messages);
         for (id, run) in runs {
             let Some(src) = self.review_room(id) else {
                 // 没恢复该频道的元数据时不能用别的频道的权限或预算。
@@ -357,6 +456,15 @@ impl Engine<'_> {
                 joined: joined.get(&(id as i64)).copied(),
             };
             for mut chunk in chunks(run, source, self.cfg.engine.review_max_chars) {
+                if !edited.is_empty() {
+                    let gone = chunk
+                        .sids
+                        .iter()
+                        .copied()
+                        .filter(|n| edited.contains(n))
+                        .collect::<Vec<_>>();
+                    chunk.remove_sids(&gone);
+                }
                 if chunk.sids.is_empty() {
                     skip.extend(chunk.ids);
                     continue;

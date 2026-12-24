@@ -516,3 +516,43 @@ fn edits_reach_both_copies_and_clear_removes_a_former_origin() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn audit_sync_withdrawal() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, "待撤回", T)?;
+    e.handle_message(msg(2, A, "刚才聊什么", true), T + 2.)?;
+    let r = request(e.start(A, &info(), T + 2.)?);
+    assert!(json!(r.payload()).to_string().contains("待撤回"));
+    e.handle_delete(B, &[1])?;
+    assert!(matches!(
+        e.finish(r, Ok(reply("待撤回")), T + 3.)?,
+        Step::Idle
+    ));
+    let retry = request(e.start(A, &info(), T + 4.)?);
+    assert!(!json!(retry.payload()).to_string().contains("待撤回"));
+    Ok(())
+}
+
+#[test]
+fn only_the_remote_messages_in_the_request_can_cancel_delivery() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let key = e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, "稍后撤回的原话", T)?;
+    e.handle_message(msg(2, A, "刚才聊什么", true), T + 2.)?;
+    let r = request(e.start(A, &info(), T + 2.)?);
+    e.handle_delete(B, &[99])?;
+    let Step::Send(mut out) = e.finish(r, Ok(reply("我看到稍后撤回的原话")), T + 3.)?
+    else {
+        panic!("无关删除不应打断对话");
+    };
+    e.handle_edit(msg(1, B, "改过的话", true), true, T + 4.)?;
+    assert!(e.next_send(&mut out)?.is_none());
+    assert!(!history(&db, key)?.contains("我看到稍后撤回的原话"));
+    Ok(())
+}

@@ -136,21 +136,50 @@ def _text_field(item: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
-def _load(text: str) -> Any:
+def _invalid_constant(value: str) -> None:
+    # json.loads 默认接受 NaN、Infinity，这些不是合法的 JSON 数字。
+    raise ValueError(value)
+
+
+def _load(text: str, *, strict: bool = False) -> Any:
     text = text.strip()
     m = _FENCED.match(text)
     if m:
         text = m.group(1)
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        return json.loads(text, parse_constant=_invalid_constant if strict else None)
+    except (ValueError, RecursionError):
+        if strict:
+            return None
         m = _OBJECT.search(text)
         if m:
             try:
                 return json.loads(m.group(0))
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return None
     return None
+
+
+def _items(data: Any) -> list[Any] | None:
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("action", "")).lower() == "pass" or str(data.get("type", "")).lower() == "pass":
+        return []
+    if "actions" not in data:
+        return [data] if "type" in data else None
+    items = data["actions"]
+    if items is None or (isinstance(items, str) and items.strip().lower() in ("pass", "none", "")):
+        return []
+    if isinstance(items, dict):
+        return [items]
+    return items if isinstance(items, list) else None
+
+
+def complete_response(content: str) -> bool:
+    """判断整段是否写完，不从未闭合的数组或代码块中提取内层对象。"""
+    return _items(_load(content, strict=True)) is not None
 
 
 def _load_cut(text: str) -> Any:
@@ -190,18 +219,20 @@ def _load_cut(text: str) -> Any:
     for end, tail in reversed(cuts[-MAX_SALVAGE_TRIES:]):
         try:
             return json.loads(text[:end] + tail)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue  # 停在键名后面之类的：再往前退
     return None
 
 
 def salvage_response(content: str) -> tuple[list[Action], str | None]:
-    """输出太长被截断（finish_reason = length）时：只留已经写完整的动作和话，写进历史的也是这些。
-    一个能用的都没有就是 ([], None)。"""
-    data = _load_cut(content)
-    if data is None:
+    """补括号可能丢失作用范围、目标等字段。只要整段没写完，就只保留已闭合的回复文字。"""
+    data = _load(content, strict=True)
+    replies_only = data is None
+    if replies_only:
+        data = _load_cut(content)
+    if not isinstance(data, (dict, list)):
         return [], None
-    actions, _ = parse_response(json.dumps(data, ensure_ascii=False))
+    actions, _ = _parse_items(_items(data) or [], replies_only=replies_only)
     return actions, dump_actions(actions)
 
 
@@ -228,30 +259,14 @@ def parse_response(content: str) -> tuple[list[Action], str | None]:
     """返回动作和要写进历史的内容。没解析出来是 None，没分段或裁剪时保留原文以便命中缓存。"""
     if not content or not content.strip():
         return [], None
-    data = _load(content)
-    if data is None:
+    items = _items(_load(content))
+    if items is None:
         return [], None
+    actions, changed = _parse_items(items)
+    return actions, dump_actions(actions) if changed else content
 
-    if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict):
-        if str(data.get("action", "")).lower() == "pass" or str(data.get("type", "")).lower() == "pass":
-            return [], content
-        if "actions" in data:
-            items = data["actions"]
-            if items is None or (isinstance(items, str) and items.strip().lower() in ("pass", "none", "")):
-                return [], content
-            if isinstance(items, dict):
-                items = [items]
-            if not isinstance(items, list):
-                return [], None
-        elif "type" in data:
-            items = [data]
-        else:
-            return [], None
-    else:
-        return [], None
 
+def _parse_items(items: list[Any], *, replies_only: bool = False) -> tuple[list[Action], bool]:
     actions: list[Action] = []
     changed = False
     reacted: set[int | None] = set()
@@ -274,6 +289,8 @@ def parse_response(content: str) -> tuple[list[Action], str | None]:
                 changed = True
             if msgs:
                 actions.append(Action("reply", to, msgs, quote=quote))
+        elif replies_only:
+            continue
         elif kind in ("react", "reaction", "emoji"):
             emoji = item.get("emoji")
             if isinstance(emoji, str) and 0 < len(emoji.strip()) <= 64 and to not in reacted:
@@ -413,7 +430,7 @@ def parse_response(content: str) -> tuple[list[Action], str | None]:
         elif action.kind in SEND_KINDS:
             remaining -= 1
         kept.append(action)
-    return kept, dump_actions(kept) if changed else content
+    return kept, changed
 
 
 def mentions_kinds(raw: str, kinds: Any) -> bool:

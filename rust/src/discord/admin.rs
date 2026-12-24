@@ -307,7 +307,8 @@ fn memory_line(m: &Memory, e: &Engine<'_>, guild: i64) -> String {
 
 fn reminder_line(r: &Reminder, ctx: &Context<'_>) -> String {
     format!(
-        "{} · {} · {} 设的 · 提醒{}：{}",
+        "({}) {} · {} · {} 设的 · 提醒{}：{}",
+        r.id,
         when_text(r.due_at, ctx.now, &ctx.cfg.bot.timezone),
         where_text(r),
         naming::safe(&r.owner_name),
@@ -376,9 +377,9 @@ fn autocomplete(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>, gid: i64) ->
             }
         }
         ("提醒 取消", "编号") => {
-            for (n, r) in ctx.db.guild_reminders(gid)?.iter().enumerate() {
+            for r in &ctx.db.guild_reminders(gid)? {
                 let when = when_text(r.due_at, ctx.now, &ctx.cfg.bot.timezone);
-                let label = format!("{}. {when} 提醒{}：{}", n + 1, whom_text(r, None), r.text);
+                let label = format!("({}) {when} 提醒{}：{}", r.id, whom_text(r, None), r.text);
                 add(label, json!(r.id));
             }
         }
@@ -478,13 +479,7 @@ fn bot_roles(guild: &Value, bot: u64) -> Option<&[Value]> {
 }
 
 // 管理员不受频道覆盖影响。其余先合并全服覆盖，再依次应用所有角色及成员本人覆盖。
-fn has_permissions(
-    guild: &Value,
-    channel: &Value,
-    bot: u64,
-    roles: &[u64],
-    required: u64,
-) -> Option<bool> {
+fn effective_permissions(guild: &Value, channel: &Value, bot: u64, roles: &[u64]) -> Option<u64> {
     let gid = id(&guild["id"])?;
     let mut base = 0;
     for rid in std::iter::once(&gid).chain(roles.iter()) {
@@ -492,7 +487,7 @@ fn has_permissions(
         base |= bits(&role["permissions"])?;
     }
     if base & ADMIN != 0 {
-        return Some(true);
+        return Some(u64::MAX);
     }
     let mut masks = [(0, 0); 3];
     for rule in channel["permission_overwrites"].as_array()? {
@@ -509,7 +504,17 @@ fn has_permissions(
     for (deny, allow) in masks {
         base = (base & !deny) | allow;
     }
-    Some(base & required == required)
+    Some(base)
+}
+
+fn has_permissions(
+    guild: &Value,
+    channel: &Value,
+    bot: u64,
+    roles: &[u64],
+    required: u64,
+) -> Option<bool> {
+    effective_permissions(guild, channel, bot, roles).map(|mask| mask & required == required)
 }
 
 // 频道链接没有交互自带的 app_permissions。任何缺失的角色都有可能携带拒绝覆盖。
@@ -527,14 +532,28 @@ pub(super) fn can_view(guild: &Value, channel: &Value, bot: u64) -> bool {
     has_permissions(guild, channel, bot, &roles, VIEW_CHANNEL) == Some(true)
 }
 
-/// bot 在这个频道能不能看、能不能说话。快照里只留着它自己的成员资料，不全就不知道。
-pub(super) fn may_talk(guild: &Value, channel: &Value) -> Option<bool> {
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(super) enum TextAccess {
+    Hidden,
+    ReadOnly,
+    ReadWrite,
+}
+
+/// 网关快照只保留 bot 自己的成员资料。角色信息不全时不能推断它看不到频道。
+pub(super) fn text_access(guild: &Value, channel: &Value) -> Option<TextAccess> {
     let [me] = guild["members"].as_array()?.as_slice() else {
         return None;
     };
-    let roles: Option<Vec<_>> = rows(&me["roles"]).map(id).collect();
+    let roles: Option<Vec<_>> = me["roles"].as_array()?.iter().map(id).collect();
     let bot = id(&me["user"]["id"])?;
-    has_permissions(guild, channel, bot, &roles?, VIEW_CHANNEL | (1 << 11))
+    let mask = effective_permissions(guild, channel, bot, &roles?)?;
+    Some(if mask & VIEW_CHANNEL == 0 {
+        TextAccess::Hidden
+    } else if mask & (1 << 11) == 0 {
+        TextAccess::ReadOnly
+    } else {
+        TextAccess::ReadWrite
+    })
 }
 
 /// 每个语音频道的名字，以及 bot 进不去、放不出声音的原因。

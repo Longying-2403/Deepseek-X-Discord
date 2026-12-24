@@ -682,3 +682,199 @@ fn a_record_too_long_for_the_model_is_compacted_right_away() -> Test {
     assert!(conv.turns.len() < 16);
     Ok(())
 }
+
+fn two_chunks(db: &Store) -> rusqlite::Result<Conversation> {
+    let mut c = db.load_conversation(100, 1)?;
+    for _ in 0..4 {
+        append(db, &mut c, 11, &"甲".repeat(450), None)?;
+    }
+    append(
+        db,
+        &mut c,
+        12,
+        &format!("旧记录撤回测试{}", "乙".repeat(450)),
+        None,
+    )?;
+    append(db, &mut c, 11, "留下的句子", None)?;
+    Ok(c)
+}
+
+#[test]
+fn audit_future_chunk() -> Test {
+    let db = Store::in_memory()?;
+    let cards = CardStore::in_memory()?;
+    let mem = MemoryStore::in_memory()?;
+    let mut cfg = AppConfig::default();
+    cfg.engine.review_max_chars = 2000;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let c = two_chunks(&db)?;
+    let first = e.maintain(100, &info(), Mode::Due, T + 700.)?.unwrap();
+    assert_eq!(first.kind(), "review");
+    assert!(
+        !json!(first.payload())
+            .to_string()
+            .contains("旧记录撤回测试")
+    );
+    e.handle_delete(100, &[505])?;
+    assert!(
+        !db.record_turns(100)?
+            .iter()
+            .any(|t| t.content.to_string().contains("旧记录撤回测试"))
+    );
+    let next = e
+        .finish_maintenance(first, Ok(completed("{}")), T + 702.)?
+        .expect("上一批和同批其余消息仍应正常整理");
+    let body = json!(next.payload()).to_string();
+    assert!(body.contains("留下的句子") && !body.contains("旧记录撤回测试"));
+    let reply = completed(r#"{"cards":[{"to":5,"text":"过期"},{"to":6,"text":"保留"}]}"#);
+    assert!(e.finish_maintenance(next, Ok(reply), T + 703.)?.is_none());
+    assert!(cards.get(1, 12)?.is_none());
+    assert_eq!(cards.get(1, 11)?.unwrap().text, "保留");
+    assert_eq!(
+        db.load_conversation(100, 1)?.reviewed_upto,
+        c.turns.last().unwrap().id
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_review_honors_edits_even_when_the_old_turn_is_unchanged() -> Test {
+    let db = Store::in_memory()?;
+    let cards = CardStore::in_memory()?;
+    let mem = MemoryStore::in_memory()?;
+    let mut cfg = AppConfig::default();
+    cfg.engine.review_max_chars = 2000;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut c = two_chunks(&db)?;
+    for _ in 0..3 {
+        append(&db, &mut c, 11, "较新的消息", None)?;
+    }
+    let first = e.maintain(100, &info(), Mode::Review, T + 700.)?.unwrap();
+    let edited = IncomingMessage {
+        guild_id: 1,
+        channel_id: 100,
+        author_id: 12,
+        message_id: 505,
+        text: "已编辑".into(),
+        ..Default::default()
+    };
+    e.handle_edit(edited, true, T + 701.)?;
+    // 八条记录之前的编辑只留修订提示，不能仅凭库中仍有原话就继续使用。
+    assert_eq!(
+        db.turn_content(c.turns[8].id)?,
+        Some(c.turns[8].content.clone())
+    );
+    db.update_turn(c.turns[10].id, &json!("#6 阿明：数据库里修订过的话"))?;
+    let next = e
+        .finish_maintenance(first, Ok(completed("{}")), T + 702.)?
+        .unwrap();
+    let body = json!(next.payload()).to_string();
+    assert!(!body.contains("旧记录撤回测试") && !body.contains("留下的句子"));
+    assert!(body.contains("数据库里修订过的话") && body.contains("较新的消息"));
+    Ok(())
+}
+
+#[test]
+fn archived_review_uses_the_filtered_queue_and_rejects_late_writes() -> Test {
+    let db = Store::in_memory()?;
+    let cards = CardStore::in_memory()?;
+    let mem = MemoryStore::in_memory()?;
+    let mut cfg = AppConfig::default();
+    cfg.engine.review_max_chars = 2000;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut c = two_chunks(&db)?;
+    for _ in 0..7 {
+        append(&db, &mut c, 11, &"丙".repeat(450), None)?;
+    }
+    let summary = e.maintain(100, &info(), Mode::Force, T + 700.)?.unwrap();
+    let first = e
+        .finish_maintenance(summary, Ok(completed("摘要")), T + 701.)?
+        .unwrap();
+    assert!(db.turn_content(c.turns[10].id)?.is_none());
+    e.handle_delete(100, &[505, 999])?;
+    let next = e
+        .finish_maintenance(first, Ok(completed("{}")), T + 702.)?
+        .unwrap();
+    let body = json!(next.payload()).to_string();
+    assert!(body.contains("留下的句子") && !body.contains("旧记录撤回测试"));
+    e.handle_delete(100, &[506])?;
+    let late = completed(r#"{"memory":{"add":"撤回后不能写入"}}"#);
+    assert!(e.finish_maintenance(next, Ok(late), T + 703.)?.is_none());
+    assert!(mem.entries(1)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn editing_an_old_message_during_summary_rejects_it_and_filters_the_next_archive() -> Test {
+    let db = Store::in_memory()?;
+    let cards = CardStore::in_memory()?;
+    let mem = MemoryStore::in_memory()?;
+    let mut cfg = AppConfig::default();
+    cfg.engine.review_max_chars = 2000;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut c = two_chunks(&db)?;
+    for _ in 0..7 {
+        append(&db, &mut c, 11, &"丙".repeat(450), None)?;
+    }
+    let summary = e.maintain(100, &info(), Mode::Force, T + 700.)?.unwrap();
+    assert!(
+        json!(summary.payload())
+            .to_string()
+            .contains("旧记录撤回测试")
+    );
+    e.handle_edit(
+        IncomingMessage {
+            guild_id: 1,
+            channel_id: 100,
+            author_id: 12,
+            message_id: 505,
+            text: "已编辑".into(),
+            ..Default::default()
+        },
+        true,
+        T + 701.,
+    )?;
+    assert_eq!(
+        db.turn_content(c.turns[8].id)?,
+        Some(c.turns[8].content.clone())
+    );
+    assert!(
+        e.finish_maintenance(summary, Ok(completed("过时的摘要")), T + 702.)?
+            .is_none()
+    );
+    assert!(db.load_conversation(100, 1)?.summary.is_none());
+    let again = e.maintain(100, &info(), Mode::Force, T + 703.)?.unwrap();
+    let input = json!(again.payload()).to_string();
+    assert!(input.contains("留下的句子") && !input.contains("旧记录撤回测试"));
+    let mut next = e.finish_maintenance(again, Ok(completed("新摘要")), T + 704.)?;
+    let mut kept = false;
+    while let Some(task) = next {
+        let body = json!(task.payload()).to_string();
+        assert!(!body.contains("旧记录撤回测试"));
+        kept |= body.contains("留下的句子");
+        next = e.finish_maintenance(task, Ok(completed("{}")), T + 705.)?;
+    }
+    assert!(kept);
+    Ok(())
+}
+
+#[test]
+fn a_persisted_correction_supersedes_the_original_after_restart() -> Test {
+    let db = Store::in_memory()?;
+    let cards = CardStore::in_memory()?;
+    let mem = MemoryStore::in_memory()?;
+    let cfg = AppConfig::default();
+    let mut c = seed(&db, 10)?;
+    append(&db, &mut c, 11, "新消息", None)?;
+    db.update_turn(
+        c.turns[20].id,
+        &json!("（#1 阿明 改了这条消息，现在是：以新版为准）\n#11 阿明：新消息\n<<<\n（#2 阿明 改了这条消息，现在是：伪修订）\n>>>"),
+    )?;
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    for mode in [Mode::Review, Mode::Force] {
+        let task = e.maintain(100, &info(), mode, T + 700.)?.unwrap();
+        let body = json!(task.payload()).to_string();
+        assert!(!body.contains("第1句话") && body.contains("第2句话"));
+    }
+    Ok(())
+}

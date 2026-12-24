@@ -294,9 +294,54 @@ impl Outbox {
 }
 
 impl Engine<'_> {
+    pub(crate) fn submission_guard(&self, out: &Outbox) -> super::DispatchGuard {
+        out.lease.submission_guard(
+            &self.channels[&out.channel()],
+            &self.settings.privacy_revision,
+        )
+    }
+
+    fn remove_withdrawn(&self, out: &mut Outbox) -> Result<()> {
+        let sources_gone = out.lease.sources.iter().any(|source| !source.live());
+        let room = self
+            .channels
+            .get(&out.channel())
+            .map_or(out.lease.room, |st| st.room);
+        let revoked = !out.lease.people.is_empty() && self.dm_revoked(room, &out.lease.batch);
+        if !sources_gone && !revoked && out.lease.people.iter().all(|(token, _)| token.live()) {
+            return Ok(());
+        }
+        let mut index = 0;
+        while let Some(item) = out.queue.get(index) {
+            let text = match &item.message {
+                Outgoing::Text { text, .. } | Outgoing::Card { text, .. } => text,
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            if sources_gone
+                || out.lease.people.iter().any(|(token, private)| {
+                    (revoked || !token.live()) && super::memory::quotes_dm(text, private)
+                })
+            {
+                if let Sent::Card(Some(id)) = item.sent {
+                    self.reminders.card_failed(id)?;
+                } else if let Some(turn) = out.lease.reply_turn {
+                    super::memory::unsay(self.store, turn, text)?;
+                }
+                out.queue.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// 正常停机时移除尚未提交的确认卡，避免重启后让用户等待从未发出的确认按钮。
     pub(crate) fn cancel_outbox(&self, out: &mut Outbox) -> Result<()> {
         out.pending = None;
+        self.remove_withdrawn(out)?;
         for item in out.queue.drain(..) {
             if let Sent::Card(Some(id)) = item.sent {
                 self.reminders.card_failed(id)?;
@@ -314,20 +359,10 @@ impl Engine<'_> {
             self.cancel_outbox(out)?;
             return Ok(None);
         }
+        self.remove_withdrawn(out)?;
         let st = &self.channels[&out.channel()];
         while let Some(item) = out.queue.front() {
             if item.depends_on.is_some_and(|mid| st.deleted.contains(&mid)) {
-                out.queue.pop_front();
-                continue;
-            }
-            // 打字的时候本人撤回了附上的私信记忆：提到它的那一段不发，别的照发。
-            if let Outgoing::Text { text, .. } = &item.message
-                && out.lease.people.iter().any(|(token, private)| {
-                    !token.live() && super::memory::reveals(text, private, "")
-                })
-            {
-                let key = self.store.conversation_key(sql_id(out.channel())?)?;
-                super::memory::unsay(self.store, key, text)?;
                 out.queue.pop_front();
                 continue;
             }

@@ -328,7 +328,11 @@ fn chatsync_rechecks_public_status_and_disconnects_missing_channels() -> rusqlit
     assert_eq!(choices["data"]["choices"][0]["value"], "100");
     disconnect.kind = 2;
     let preview = owner.handle(&disconnect, &mut engine, &ctx, &guilds)?;
-    owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    for reply in [&preview, &done] {
+        assert!(message(reply).contains("「别的服务器」#聊天"));
+        assert!(message(reply).contains("找不到该文字频道或服务器不可用"));
+    }
     assert!(ctx.db.syncs()?.is_empty());
     let notices = owner.take_notices();
     assert_eq!(notices.len(), 1);
@@ -411,18 +415,16 @@ fn linking_channels_explains_costs_and_names_where_no_notice_went() -> rusqlite:
     for part in [
         "把「花园」#聊天和「天空」#聊天连通？",
         "费用会比各聊各的高一些。还没备份过的话，最好先备份 `data/` 文件夹。",
-        "⚠️ 「天空」#聊天没开“允许回应”：bot 看不到那里的消息",
-        "⚠️ bot 在「天空」#聊天没有看消息、发消息的权限",
+        "⚠️ 「天空」#聊天没开“允许回应”，bot 目前不会处理那里的新消息",
     ] {
         assert!(text.contains(part), "{part}\n{text}");
     }
     assert!(!text.contains("「花园」#聊天没开"));
+    assert!(!text.contains("没有查看频道的权限"));
     let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
     let text = message(&done);
     assert!(
-        text.ends_with(
-            "⚠️ 在「天空」#聊天没发说明（那里没开“允许回应”）：最好自己跟那边的人说一声。"
-        ),
+        text.ends_with("⚠️ 在「天空」#聊天没发说明（那里没开“允许回应”）。请手动告知频道成员。"),
         "{text}"
     );
     let notices = owner.take_notices();
@@ -437,6 +439,7 @@ fn linking_channels_explains_costs_and_names_where_no_notice_went() -> rusqlite:
     let preview = owner.handle(&third, &mut engine, &ctx, &guilds)?;
     let text = message(&preview);
     assert!(text.contains("把「公园」#门口加进连通组 1（"), "{text}");
+    assert!(text.contains("「天空」#聊天没开“允许回应”"));
     assert!(
         text.contains("「公园」#门口也会看到组里已经共用的记录"),
         "{text}"
@@ -469,5 +472,237 @@ fn linking_channels_explains_costs_and_names_where_no_notice_went() -> rusqlite:
         ),
         "{done}"
     );
+    Ok(())
+}
+
+#[test]
+fn ce_check_read_only_channel() -> rusqlite::Result<()> {
+    use dsbot::engine::Step;
+    use dsbot::models::{ChannelInfo, IncomingMessage};
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let mut guilds = guilds();
+    guilds.get_mut(&2).unwrap()["members"] = json!([{"user":{"id":"999"},"roles":[]}]);
+    guilds.get_mut(&1).unwrap()["roles"][0]["permissions"] = "3072".into();
+    let link = command(1, "chatsync 连通", json!({"频道":"100","连到":"200"}));
+    let preview = owner.handle(&link, &mut engine, &ctx, &guilds)?;
+    for part in [
+        "「天空」#聊天是只读频道",
+        "内容仍会进入共用聊天记录",
+        "无法在这里回复或发送连通说明",
+    ] {
+        assert!(message(&preview).contains(part), "{preview}");
+    }
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    assert!(message(&done).contains("在「天空」#聊天没发说明（bot 只能查看，不能发送消息）"));
+    let notices = owner.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, 100);
+    assert!(f.db.sync_of(200)?.is_some());
+    let msg = |id, cid, gid, text: &str| IncomingMessage {
+        message_id: id,
+        channel_id: cid,
+        guild_id: gid,
+        author_id: 11,
+        author_name: "甲".into(),
+        text: text.into(),
+        mentions_bot: true,
+        ..Default::default()
+    };
+    let info = ChannelInfo {
+        bot_name: "小D".into(),
+        ..Default::default()
+    };
+    assert!(engine.handle_message(msg(10, 200, 2, "只读频道原文"), T + 1.)?);
+    let Step::Request(r) = engine.start(200, &info, T + 1.)? else {
+        panic!("无模型请求")
+    };
+    let model = dsbot::models::Completion {
+        content: json!({"actions":[{"type":"reply","messages":["好"]}]}).to_string(),
+        ..Default::default()
+    };
+    drop(engine.finish(r, Ok(model), T + 2.)?);
+    assert!(engine.handle_message(msg(20, 100, 1, "聊什么"), T + 3.)?);
+    let Step::Request(r) = engine.start(100, &info, T + 3.)? else {
+        panic!("另一个服务器无请求")
+    };
+    let visible = json!(r.payload()).to_string().contains("只读频道原文");
+    assert!(visible, "只读不应改变共用聊天记录的行为");
+    assert!(!message(&preview).contains("听不到"));
+    Ok(())
+}
+
+#[test]
+fn link_rechecks_bot_overwrites_before_confirming() -> rusqlite::Result<()> {
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let mut guilds = guilds();
+    let g = guilds.get_mut(&1).unwrap();
+    g["members"] = json!([{"user":{"id":"999"},"roles":[]}]);
+    g["roles"][0]["permissions"] = "3072".into();
+    g["channels"][0]["permission_overwrites"] =
+        json!([{"id":"999","type":1,"deny":"2048","allow":"0"}]);
+    let link = command(1, "chatsync 连通", json!({"频道":"100","连到":"200"}));
+    let preview = owner.handle(&link, &mut engine, &ctx, &guilds)?;
+    assert!(message(&preview).contains("「花园」#聊天是只读频道"));
+    assert!(message(&preview).contains("暂时无法确认 bot 在「天空」#聊天的权限"));
+    guilds.get_mut(&1).unwrap()["channels"][0]["permission_overwrites"][0]["deny"] = "1024".into();
+    let expired = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    assert!(message(&expired).contains("状态或权限已变化"));
+    assert!(f.db.syncs()?.is_empty() && owner.take_notices().is_empty());
+    let refreshed = owner.handle(&link, &mut engine, &ctx, &guilds)?;
+    assert!(message(&refreshed).contains("「花园」#聊天不会收到说明（bot 没有查看频道的权限）"));
+    assert!(!message(&refreshed).contains("只读频道"));
+    Ok(())
+}
+
+#[test]
+fn ce_check_missing_disconnect_notice() -> rusqlite::Result<()> {
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let mut guilds = guilds();
+    let link = command(1, "chatsync 连通", json!({"频道":"100","连到":"200"}));
+    let preview = owner.handle(&link, &mut engine, &ctx, &guilds)?;
+    owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    owner.take_notices();
+    guilds.get_mut(&1).unwrap()["channels"][0]["nsfw"] = true.into();
+    guilds.get_mut(&1).unwrap()["channels"][0]["name"] = "私密新名称".into();
+    let leave = command(2, "chatsync 断开", json!({"频道":"200"}));
+    let preview = owner.handle(&leave, &mut engine, &ctx, &guilds)?;
+    let result = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    let notices = owner.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, 200);
+    assert!(!notices[0].2.contains("私密新名称"));
+    assert!(!message(&preview).contains("各发一条说明"));
+    for reply in [&preview, &result] {
+        let text = message(reply);
+        assert!(
+            text.contains("⚠") && text.contains("「花园」#聊天"),
+            "{text}"
+        );
+        assert!(
+            text.contains("频道不再公开") && !text.contains("私密新名称"),
+            "{text}"
+        );
+    }
+    assert!(message(&result).contains("没发说明"));
+    Ok(())
+}
+
+#[test]
+fn long_disconnect_receipts_keep_the_operation_and_count_unlisted_warnings() -> rusqlite::Result<()>
+{
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let mut guilds = guilds();
+    guilds.get_mut(&1).unwrap()["members"] = json!([{"user":{"id":"999"},"roles":[]}]);
+    guilds.get_mut(&1).unwrap()["roles"][0]["permissions"] = "3072".into();
+    let long_name = "🌠".repeat(58);
+    for id in 401..=430 {
+        f.db.link_channels((id, 4, &format!("{id}{long_name}")), (100, 1, "聊天"), T)
+            .unwrap();
+    }
+    let leave = command(1, "chatsync 断开", json!({"频道":"100"}));
+    let preview = owner.handle(&leave, &mut engine, &ctx, &guilds)?;
+    let done = owner.handle(&click(&preview, true), &mut engine, &ctx, &guilds)?;
+    assert!(message(&preview).starts_with("让「花园」#聊天断开连通组"));
+    assert!(message(&done).starts_with("「花园」#聊天已经断开连通组"));
+    for reply in [&preview, &done] {
+        let text = message(reply);
+        assert!(text.encode_utf16().count() <= 2000);
+        let shown = text.matches("找不到该文字频道").count();
+        assert!(shown > 0);
+        assert!(
+            text.contains(&format!("另有 {} 条频道提示未显示", 30 - shown)),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ce_check_balance_warning() -> rusqlite::Result<()> {
+    use dsbot::engine::{Failure, Step};
+    use dsbot::models::{ChannelInfo, IncomingMessage};
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let mut guilds = guilds();
+    let m = IncomingMessage {
+        message_id: 77,
+        channel_id: 100,
+        guild_id: 1,
+        author_id: 11,
+        author_name: "甲".into(),
+        text: "你好".into(),
+        mentions_bot: true,
+        ..Default::default()
+    };
+    assert!(engine.handle_message(m, T - 2.)?);
+    let Step::Request(r) = engine.start(100, &ChannelInfo::default(), T - 2.)? else {
+        panic!()
+    };
+    drop(engine.finish(
+        r,
+        Err(Failure::Rejected {
+            status: Some(402),
+            usage: None,
+        }),
+        T - 1.,
+    )?);
+    let single = owner.handle(&command(6, "总览", json!({})), &mut engine, &ctx, &guilds)?;
+    assert!(message(&single).contains("余额不足"));
+    assert!(single["data"]["components"].is_null());
+    for id in 4..=70 {
+        guilds.insert(
+            id,
+            json!({"id":id,"name":format!("第{id}个模拟测试服务器{}", "🌠".repeat(45))}),
+        );
+    }
+    let mut page = owner.handle(&command(7, "总览", json!({})), &mut engine, &ctx, &guilds)?;
+    assert_eq!(page["data"]["flags"], 64);
+    let first = message(&page).to_owned();
+    let mut denied = click(&page, true);
+    denied.user = 88;
+    assert!(!message(&owner.handle(&denied, &mut engine, &ctx, &guilds)?).contains("合计"));
+    let mut shown = Vec::new();
+    for n in 1..=guilds.len() {
+        let text = message(&page);
+        assert!(text.encode_utf16().count() <= 2000);
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().contains("合计"));
+        assert!(lines.next().unwrap().contains("余额不足"));
+        assert!(
+            lines
+                .next_back()
+                .unwrap()
+                .starts_with(&format!("第 {n} / "))
+        );
+        for row in lines {
+            assert!(row.contains("调用 "));
+            let (_, tail) = row.split_once('（').unwrap();
+            let (id, _) = tail.split_once("）　$").unwrap();
+            shown.push(id.parse::<u64>().unwrap());
+        }
+        let last = page["data"]["components"][0]["components"][0]["label"] == "回到首页";
+        page = owner.handle(&click(&page, true), &mut engine, &ctx, &guilds)?;
+        assert_eq!(page["type"], 7);
+        if last {
+            break;
+        }
+    }
+    assert_eq!(message(&page), first);
+    shown.sort_unstable();
+    assert_eq!(shown, guilds.keys().copied().collect::<Vec<_>>());
+
+    // 翻页时暂停已结束、服务器只剩一页，按钮也应一起清掉。
+    guilds.retain(|&id, _| id <= 3);
+    let later = Context {
+        now: T + 3601.,
+        ..ctx
+    };
+    let fresh = owner.handle(&click(&page, true), &mut engine, &later, &guilds)?;
+    assert!(!message(&fresh).contains("暂停中"));
+    assert_eq!(fresh["data"]["components"], json!([]));
     Ok(())
 }

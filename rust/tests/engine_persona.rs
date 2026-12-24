@@ -512,3 +512,104 @@ async fn unavailable_tools_are_explained_instead_of_silence() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn audit_edit_owner_request_before_persona_change() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(501, OWNER, "以后说话毒舌一点"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.handle_edit(msg(501, OWNER, "不用改了，取消"), true, T + 1.)?;
+    let _ = e.finish(r, Ok(done(change(1, NEW))), T + 2.)?;
+    assert!(
+        f.history()?.is_empty(),
+        "编辑后仍按旧指令修改了人设: {:?}",
+        f.history()?
+    );
+    assert!(e.take_marks().is_empty());
+    assert!(persona(&e, Scope::Guild(1)).is_none());
+    Ok(())
+}
+
+#[test]
+fn audit_delete_owner_request_in_shared_round() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(501, OWNER, "以后说话毒舌一点"), T)?;
+    e.handle_message(msg(502, 11, "几号了"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.handle_delete(100, &[501])?;
+    let _ = e.finish(r, Ok(done(change(1, NEW))), T + 2.)?;
+    assert!(
+        f.history()?.is_empty(),
+        "撤回后仍修改了人设: {:?}",
+        f.history()?
+    );
+    Ok(())
+}
+
+#[test]
+fn editing_an_undo_request_keeps_the_change_available_to_undo_later() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    turn(&mut e, T, msg(501, OWNER, "换个人设"), change(1, NEW))?;
+    let undo = json!([{"type":"persona","undo":true}]);
+    e.handle_message(msg(502, OWNER, "撤销上次修改"), T + 30.)?;
+    let r = req(e.start(100, &info(), T + 30.)?);
+    e.handle_edit(msg(502, OWNER, "先别撤销"), true, T + 31.)?;
+    let second = req(e.finish(r, Ok(done(undo.clone())), T + 32.)?);
+    assert!(body(&second).contains("没改人设"));
+    assert!(e.take_marks().is_empty());
+    assert_eq!(f.history()?.len(), 1);
+    assert_eq!(persona(&e, Scope::Guild(1)).as_deref(), Some(NEW));
+    let step = e.finish(second, Ok(done(say("好"))), T + 33.)?;
+    sent(&mut e, step)?;
+
+    let (_, marks) = turn(&mut e, T + 90., msg(503, OWNER, "现在撤销"), undo)?;
+    assert_eq!(marks, [503]);
+    assert!(persona(&e, Scope::Guild(1)).is_none());
+    Ok(())
+}
+
+#[test]
+fn editing_a_different_call_does_not_revoke_the_owner_request() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(501, OWNER, "换个人设"), T)?;
+    e.handle_message(msg(502, 11, "几号了"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.handle_edit(msg(502, 11, "几点了"), true, T + 1.)?;
+    let _ = e.finish(r, Ok(done(change(1, NEW))), T + 2.)?;
+    assert_eq!(e.take_marks(), [(100, 501, "📝")]);
+    assert_eq!(persona(&e, Scope::Guild(1)).as_deref(), Some(NEW));
+    Ok(())
+}
+
+#[test]
+fn audit_truncated_scope() -> Test {
+    let change = r#"{"type":"persona","to":1,"text":"新设定","scope":"channel"}"#;
+    for raw in [
+        r#"{"actions":[{"type":"persona","to":1,"text":"新设定","scope":"chan"#.into(),
+        format!("[{change}"),
+        format!("```json\n{change}"),
+    ] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.handle_message(msg(501, OWNER, "只改本频道人设"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let cut = || Completion {
+            content: raw.clone(),
+            finish_reason: Some("length".into()),
+            ..Default::default()
+        };
+        let again = req(e.finish(r, Ok(cut()), T + 1.)?);
+        let _ = e.finish(again, Ok(cut()), T + 2.)?;
+        assert!(persona(&e, Scope::Guild(1)).is_none());
+        assert!(persona(&e, Scope::Channel(100)).is_none());
+        assert!(
+            f.history()?.is_empty() && e.take_marks().is_empty(),
+            "{raw}"
+        );
+    }
+    Ok(())
+}

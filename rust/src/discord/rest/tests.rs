@@ -161,7 +161,7 @@ async fn revoked_delivery_never_leaves_the_rate_limit_queue() {
         let slot = api.limits.acquire(route).await.unwrap();
         let valid = Cell::new(true);
         let assets = delivery::Assets::default();
-        let send = delivery::send_checked(&api, 123, out, &assets, &[], || valid.get());
+        let send = delivery::send_checked(&api, 123, out, &assets, &[], |_| valid.get());
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         valid.set(false);
@@ -288,7 +288,8 @@ async fn a_withdrawn_message_is_not_sent_again_after_a_limit() {
     use std::cell::Cell;
     let (api, job) = replies(vec![LIMITED]).await;
     let asked = Cell::new(0);
-    let valid = || {
+    let valid = |state| {
+        assert_eq!(state, Submission::Unsent);
         asked.set(asked.get() + 1);
         asked.get() < 3
     };
@@ -313,4 +314,46 @@ async fn only_requests_that_cannot_happen_twice_are_repeated() {
     let path = "/channels/1/messages/2/reactions/name/@me";
     assert!(api.call("PUT", path, None).await.is_ok());
     assert_eq!(job.await.unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn audit_check_valid_after_502() {
+    use std::cell::Cell;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut api = Rest::new("test-secret").unwrap();
+    api.loopback = Some(server.local_addr().unwrap());
+    let revoked = Cell::new(false);
+    let body = Some(json!({"content":"模拟消息"}));
+    let (result, second) = tokio::join!(
+        api.call_checked("POST", "/channels/123/messages", body, |state| {
+            assert_eq!(state == Submission::Uncertain, revoked.get());
+            !revoked.get()
+        }),
+        async {
+            serve(&server, BROKEN).await;
+            revoked.set(true);
+            tokio::time::timeout(std::time::Duration::from_secs(3), serve(&server, SENT)).await
+        },
+    );
+    assert!(
+        second.is_err() && result.is_err(),
+        "502 后撤回，仍发出了第二个请求"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_later_rejection_does_not_erase_an_uncertain_delivery() {
+    for later in [
+        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"retry_after\":95.5}",
+    ] {
+        let (api, job) = replies(vec![BROKEN, later]).await;
+        let body = Some(json!({"content":"确认提醒"}));
+        let err = api
+            .call("POST", "/channels/123/messages", body)
+            .await
+            .unwrap_err();
+        assert!(!err.rejected());
+        assert_eq!(job.await.unwrap().len(), 2);
+    }
 }

@@ -5,6 +5,8 @@ use crate::discord::{
     admin::AdminInput,
     announce::{self, Plan},
     commands::{Interaction, reply},
+    owner::with_warnings,
+    rest::Submission,
     state::GuildQuery,
 };
 use crate::voice::Ask;
@@ -188,7 +190,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         for (cid, name, text) in self.owner.take_notices() {
             let public = self.state.channels.get(&cid).is_some_and(|p| p.public);
             let open = self.permitted(cid) && public;
-            let valid = self.state.notice_guard(cid, &self.engine);
+            let valid = self.state.link_guard(cid, &self.engine);
             sends.push((cid, name, text, move || open && valid()));
         }
         if sends.is_empty() {
@@ -204,27 +206,34 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         );
         let (api, stop) = (self.api.clone(), self.stopping.subscribe());
         self.jobs.push(Box::pin(async move {
-            let (mut told, mut failed) = (Vec::new(), Vec::new());
+            let (mut told, mut warnings) = (Vec::new(), Vec::new());
             for (cid, name, text, valid) in sends {
                 let text = Outgoing::Text {
                     text,
                     reply_to: None,
                     ping: false,
                 };
-                let sent = delivery::send_checked(&api, cid, text, &Default::default(), &[], || {
-                    !*stop.borrow() && valid()
+                // 排队中失效和请求超时的处理不同，后者可能已经送达。
+                let skipped = std::cell::Cell::new(false);
+                let sent = delivery::send_checked(&api, cid, text, &Default::default(), &[], |state| {
+                    let ok = !*stop.borrow() && valid();
+                    skipped.set(!ok && state == Submission::Unsent);
+                    ok
                 })
                 .await;
                 match sent {
                     Ok(Some(mid)) => told.push(mid),
-                    _ => failed.push(name),
+                    Err(_) if skipped.get() => warnings.push(format!(
+                        "⚠️ 在{name}没发说明（发送前频道状态或权限已变化）。请手动告知频道成员。"
+                    )),
+                    Err(err) if err.rejected() => warnings.push(format!(
+                        "⚠️ 在{name}没能发出说明（Discord 拒绝了请求）。请检查发送权限并手动告知频道成员。"
+                    )),
+                    _ => warnings.push(format!("⚠️ 无法确认{name}的说明是否送达。请先检查该频道。")),
                 }
             }
-            if !failed.is_empty() && !*stop.borrow() {
-                let text = format!(
-                    "{done}\n⚠️ 在{}没能发出说明（多半是没有发消息的权限）：最好自己跟那边的人说一声。",
-                    failed.join("、")
-                );
+            if !warnings.is_empty() && !*stop.borrow() {
+                let text = with_warnings(done, warnings);
                 let mut body = reply(text)["data"].take();
                 body.as_object_mut().unwrap().remove("flags");
                 let _ = api.call("PATCH", &path, Some(body)).await;
@@ -352,16 +361,18 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         } else {
             return Ok(Some(Vec::new()));
         };
+        let fallback = match query {
+            GuildQuery::ById(gid) if i.command == "ds-dm" && i.path == "状态" => Some(gid),
+            _ => None,
+        };
         let state = &mut self.state;
         let found = state
             .candidates(&self.api, &mut self.engine, i.user, at, query)
             .await;
-        if i.path == "状态" && found.as_ref().is_some_and(Vec::is_empty) {
-            // 原来那个用不了了：说一声下次私信会改用哪个。查得慢就不等了。
-            let others = GuildQuery::Suggest {
-                words: "",
-                home: None,
-            };
+        if let Some(old) = fallback
+            && found.as_ref().is_some_and(Vec::is_empty)
+        {
+            let others = GuildQuery::NextAfter(old);
             return Ok(state
                 .candidates(&self.api, &mut self.engine, i.user, at, others)
                 .await);
@@ -395,6 +406,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let Some(candidates) = self.personal_guilds(i, at).await? else {
             return Ok(Some(reply(if i.path == "服务器" {
                 "暂时无法确认服务器成员资格，未切换私信服务器。请稍后重试或从列表中选择。"
+            } else if i.path == "状态" {
+                "暂时无法确认可用的私信服务器，私信归属和聊天记录没有改变。请稍后重试，或用 `/ds-dm 服务器` 指定服务器。"
             } else {
                 "暂时无法确认服务器成员资格，本次未作更改。请稍后重试。"
             })));
@@ -448,6 +461,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         let result = commands::personal(i, &mut self.engine, &ctx)?;
         if i.command == "ds-dm" && i.kind == 2 {
+            // 操作完成后、回执发出前，连同还没进入引擎的私信一起处理。
+            if i.path == "清空" {
+                self.state
+                    .waiting_dms
+                    .retain(|_, w| w.user != i.user || i.guild.is_none() && w.channel != i.channel);
+            } else if i.path == "服务器" {
+                let home = self.db.dm_home(i.user as i64)?.map(|(g, _)| g as u64);
+                self.state
+                    .waiting_dms
+                    .retain(|_, w| w.user != i.user || w.retry.guild == home);
+            }
             self.state.refresh_homes(self.db)?;
             self.restore()?;
         }

@@ -408,6 +408,89 @@ fn reminder_confirm_and_cancel_require_actor_and_source_channel() -> Test {
 }
 
 #[test]
+fn personal_reminder_ids_survive_a_change_in_due_order() -> Test {
+    let app = App::new()?;
+    let mut e = app.engine()?;
+    let add = |after, text: &str| {
+        app.db.add_reminder(&Reminder {
+            id: 0,
+            owner_id: 11,
+            owner_name: "甲".into(),
+            guild_id: 1,
+            channel_id: 900,
+            dm: true,
+            private: true,
+            targets: vec![(11, "甲".into())],
+            text: text.into(),
+            say: None,
+            due_at: NOW + after,
+            created_at: NOW,
+            status: "set".into(),
+        })
+    };
+    let command = |kind, action: &str, options: Value| {
+        private(event(
+            kind,
+            json!({"name":"ds-dm","options":[{"type":2,"name":"提醒","options":[
+                {"type":1,"name":action,"options":options}
+            ]}]}),
+        ))
+    };
+    let later = add(600., "晚一点")?;
+    let early = add(300., "早一点")?;
+    let list = app.run(&mut e, command(2, "查看", json!([])))?;
+    let top = list["data"]["content"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap();
+    assert!(
+        top.starts_with(&format!("({early}) ")) && top.contains("早一点"),
+        "{top}"
+    );
+
+    // 查看后又多了一条更早的提醒，自动补全和手输的旧编号仍须指向同一条。
+    let newest = add(120., "临时插入")?;
+    let choices = app.run(
+        &mut e,
+        command(
+            4,
+            "取消",
+            json!([
+                {"name":"编号","type":4,"value":"","focused":true}
+            ]),
+        ),
+    )?;
+    for (index, id) in [newest, early, later].into_iter().enumerate() {
+        let choice = &choices["data"]["choices"][index];
+        assert_eq!(choice["value"], id);
+        assert!(
+            choice["name"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("({id}) "))
+        );
+    }
+    let done = app.run(
+        &mut e,
+        command(
+            2,
+            "取消",
+            json!([
+                {"name":"编号","type":4,"value":early}
+            ]),
+        ),
+    )?;
+    assert!(done["data"]["content"].as_str().unwrap().contains(top));
+    assert_eq!(app.db.reminder(early)?.unwrap().status, "cancelled");
+    for other in [newest, later] {
+        assert_eq!(app.db.reminder(other)?.unwrap().status, "set");
+    }
+    Ok(())
+}
+
+#[test]
 fn dm_preference_commands_leave_the_same_users_other_guild_reply_in_flight() -> Test {
     for preference in ["个人提示词", "low", "off"] {
         let app = App::new()?;

@@ -18,10 +18,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 // 两库提交之间若进程退出，重启时按当前授权逐行复核附加块，不依赖退出时的内存缓存。
-fn still_public(content: &serde_json::Value, name: &str, allowed: &BTreeSet<String>) -> bool {
+pub(super) fn attached_texts(content: &serde_json::Value, name: &str) -> Option<Vec<String>> {
     let head = format_prompt(DM_MEMORY_HEAD, &[("name", name)]);
     let text = content_text(content);
-    let mut found = false;
+    let mut entries = Vec::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         if line != head {
@@ -31,23 +31,21 @@ fn still_public(content: &serde_json::Value, name: &str, allowed: &BTreeSet<Stri
         while let Some(line) = lines.next_if(|s| s.starts_with("  ")) {
             let entry = &line[2..];
             if lines.peek().is_none_or(|s| !s.starts_with("  ")) {
-                let Some(last) = entry.strip_suffix('）') else {
-                    return false;
-                };
-                if !allowed.contains(last) {
-                    return false;
-                }
+                entries.push(entry.strip_suffix('）')?.to_owned());
                 closed = true;
-            } else if !allowed.contains(entry) {
-                return false;
+            } else {
+                entries.push(entry.to_owned());
             }
         }
         if !closed {
-            return false;
+            return None;
         }
-        found = true;
     }
-    found
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn still_public(content: &serde_json::Value, name: &str, allowed: &BTreeSet<String>) -> bool {
+    attached_texts(content, name).is_some_and(|texts| texts.iter().all(|s| allowed.contains(s)))
 }
 
 // 任务只能持有弱引用。设置改回原值也不能恢复旧任务的权限。
@@ -168,6 +166,13 @@ pub(super) struct Access {
 }
 
 impl Access {
+    pub fn cross_server(&self) -> bool {
+        RIGHTS
+            .into_iter()
+            .zip(self.rights)
+            .any(|(key, on)| key == "cross_server" && on == Some(true))
+    }
+
     /// 只比较这个频道实际生效的设置。别的服务器改了什么不算。
     pub fn same(&self, other: &Self) -> bool {
         self.rights == other.rights && self.same_record(other)
@@ -180,6 +185,20 @@ impl Access {
 }
 
 impl<'a> Engine<'a> {
+    // 发送前也检查当前频道的实际设置。开关收紧过一次，这一批的旧授权就不再恢复。
+    pub(super) fn dm_revoked(&self, room: Room, batch: &super::channel::Batch) -> bool {
+        let enabled = |key| {
+            self.settings
+                .get(key, room.context())
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        };
+        if !enabled("dm_memory") || batch.cross_server && !enabled("cross_server") {
+            batch.dm_revoked.set(true);
+        }
+        batch.dm_revoked.get()
+    }
+
     pub(super) fn rights(&self, context: Context) -> Rights {
         RIGHTS.map(|key| self.settings.get(key, context).and_then(|v| v.as_bool()))
     }
@@ -202,7 +221,10 @@ impl<'a> Engine<'a> {
             .borrow()
             .iter()
             .filter(|&(&id, watch)| {
-                watch.granted != self.rights(watch.context) || watch.shares != self.shares_out(id)
+                // 仅监听连通历史中的消息时没有登记额外的频道共享权限。
+                Rc::weak_count(&watch.all) != 0
+                    && (watch.granted != self.rights(watch.context)
+                        || watch.shares != self.shares_out(id))
             })
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
@@ -296,6 +318,11 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         self.refresh_sources();
+        for st in self.channels.values() {
+            if let Some(batch) = st.busy.upgrade() {
+                self.dm_revoked(st.room, &batch);
+            }
+        }
         if !self.store.leaving()?.is_empty() {
             let (cards, mem) = self.stores()?;
             self.store.recover_storage(cards, mem, self.cfg, at)?;

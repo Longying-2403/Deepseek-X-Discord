@@ -5,7 +5,7 @@ use dsbot::{
         Bot, Restrictions,
         gateway::Event,
         now,
-        rest::{Api, DiscordError},
+        rest::{Api, DiscordError, Submission},
         sync_commands,
     },
     engine::{Engine, tools::Services},
@@ -203,14 +203,14 @@ impl Api for Mock {
         method: &str,
         path: &str,
         body: Option<Value>,
-        valid: impl Fn() -> bool,
+        valid: impl Fn(Submission) -> bool,
     ) -> Result<Value, DiscordError> {
         if method == "POST" && path == "/channels/900/messages" {
             self.paused.hold("before-message-post").await;
         } else if method == "POST" && path == "/channels/100/messages" {
             self.paused.hold("before-guild-post").await;
         }
-        if !valid() {
+        if !valid(Submission::Unsent) {
             return Err(DiscordError::default());
         }
         self.call(method, path, body).await

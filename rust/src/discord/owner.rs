@@ -1,8 +1,9 @@
 //! 控制服专用命令。公告由 announce 处理，外围路由还会核对控制服务器。
-//! 按钮只带一次性编号，目标、状态和权限不从客户端传回的字符串恢复。
+//! 确认按钮只带一次性编号，目标、状态和权限不从客户端传回的字符串恢复。
 mod texts;
 
 use super::{
+    admin::{TextAccess, text_access},
     commands::{Context, Interaction, choices, reply},
     delivery::reminder_response,
     id,
@@ -19,7 +20,7 @@ use crate::{
         groups::{self, group_name},
         sync::SyncError,
     },
-    textutil::one_line,
+    textutil::{DISCORD_LIMIT, one_line},
 };
 use rusqlite::Result;
 use serde_json::{Value, json};
@@ -102,7 +103,12 @@ fn set(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) 
     Ok(reply(result))
 }
 
-fn overview(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Result<Value> {
+fn overview(
+    e: &Engine<'_>,
+    ctx: &Context<'_>,
+    guilds: &Guilds,
+    page: Option<usize>,
+) -> Result<Value> {
     let day = Budget::new(ctx.db, ctx.cfg)?.day(ctx.now)?;
     let spend = ctx.db.spend_by_guild(&day)?;
     let limit = |key, guild_id| {
@@ -117,11 +123,18 @@ fn overview(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Result<Value>
             .and_then(Value::as_f64)
             .unwrap_or_default()
     };
-    let mut lines = vec![format!(
+    let mut header = format!(
         "**{day} 花费总览**　合计 ${:.4}，全局上限 ${}",
         spend.values().sum::<f64>(),
         limit("global_daily_budget_usd", None)
-    )];
+    );
+    if e.paused(ctx.now) {
+        header.push_str("\n⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）");
+    }
+    // 每页都保留合计和警告，给页码留出余量。服务器名可能含有占两个 UTF-16 单元的表情。
+    let budget = DISCORD_LIMIT - header.encode_utf16().count() - 48;
+    let mut left = budget;
+    let mut pages = vec![header.clone()];
     let cost = |gid: &u64| spend.get(&(*gid as i64)).copied().unwrap_or_default();
     let mut order: Vec<_> = guilds.keys().copied().collect();
     order.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
@@ -136,8 +149,8 @@ fn overview(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Result<Value>
             .group_of(gid as i64)?
             .map(|g| format!(" · {}", group_name(g)))
             .unwrap_or_default();
-        lines.push(format!(
-            "{}　${:.4} / ${} · 调用 {} 次{}{hit}{group}",
+        let row = format!(
+            "\n{}　${:.4} / ${} · 调用 {} 次{}{hit}{group}",
             guild_name(guilds, gid as i64),
             cost(&gid),
             limit("daily_budget_usd", Some(gid)),
@@ -145,12 +158,30 @@ fn overview(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Result<Value>
             super::commands::estimate_note(
                 stats.outcomes.get("uncertain").copied().unwrap_or_default()
             )
-        ));
+        );
+        let size = row.encode_utf16().count();
+        if size > left {
+            pages.push(header.clone());
+            left = budget;
+        }
+        pages.last_mut().unwrap().push_str(&row);
+        left -= size;
     }
-    if e.paused(ctx.now) {
-        lines.push("⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）".into());
+    let count = pages.len();
+    let index = page.unwrap_or_default().min(count - 1);
+    let text = &mut pages[index];
+    if count > 1 {
+        text.push_str(&format!("\n第 {} / {count} 页", index + 1));
     }
-    Ok(reply(lines.join("\n")))
+    let mut response = reminder_response(text, page.is_some());
+    if count > 1 {
+        let next = (index + 1) % count;
+        response["data"]["components"] = json!([{"type":1,"components":[{
+            "type":2,"style":2,"label":if next == 0 {"回到首页"} else {"下一页"},
+            "custom_id":format!("p8owner:overview:{next}")
+        }]}]);
+    }
+    Ok(response)
 }
 
 fn channels(guilds: &Guilds) -> impl Iterator<Item = (u64, &Value, &Value)> {
@@ -181,6 +212,89 @@ fn enabled(e: &Engine<'_>, cid: u64, p: &ChannelPlace) -> bool {
         parent_id: None,
     };
     e.settings.get("enabled", target).and_then(Value::as_bool) == Some(true)
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum NoticeStatus {
+    Missing,
+    NotPublic,
+    Disabled,
+    Public(Option<TextAccess>),
+}
+
+impl NoticeStatus {
+    fn check(e: &Engine<'_>, guilds: &Guilds, cid: u64) -> Self {
+        let Some((_, guild, ch)) = channels(guilds).find(|&(id, _, _)| id == cid) else {
+            return Self::Missing;
+        };
+        let Some(p) = place(guild, ch) else {
+            return Self::Missing;
+        };
+        if !p.public {
+            Self::NotPublic
+        } else if !enabled(e, cid, &p) {
+            Self::Disabled
+        } else {
+            Self::Public(text_access(guild, ch))
+        }
+    }
+
+    fn skip_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Missing => Some("找不到该文字频道或服务器不可用"),
+            Self::NotPublic => Some("频道不再公开、标为成人内容或暂时不可用"),
+            Self::Disabled => Some("那里没开“允许回应”"),
+            Self::Public(Some(TextAccess::Hidden)) => Some("bot 没有查看频道的权限"),
+            Self::Public(Some(TextAccess::ReadOnly)) => Some("bot 只能查看，不能发送消息"),
+            // 快照缺少角色信息时仍尝试投递，实际结果由 Discord 回执确认。
+            Self::Public(Some(TextAccess::ReadWrite) | None) => None,
+        }
+    }
+}
+
+/// 同一份清单用于预览、确认时的状态复核和通知分发。名称必须在断开之前取得。
+#[derive(PartialEq)]
+struct NoticeTarget {
+    cid: u64,
+    label: String,
+    status: NoticeStatus,
+}
+
+/// 保留操作说明和完整的频道提示。长名单放不下时明确告知省略数量。
+pub(super) fn with_warnings(mut body: String, warnings: Vec<String>) -> String {
+    if warnings.is_empty() {
+        return body;
+    }
+    let body_size = body.encode_utf16().count();
+    let mut room = DISCORD_LIMIT - body_size.min(900);
+    let mut notes = String::new();
+    for (index, warning) in warnings.iter().enumerate() {
+        let size = warning.encode_utf16().count() + 1;
+        let remaining = warnings.len() - index;
+        // 剩下不止一条时，给可能的省略提示留空间。
+        if size > room || (remaining > 1 && size + 64 > room) {
+            notes.push_str(&format!(
+                "\n⚠️ 另有 {remaining} 条频道提示未显示，请逐一核对其余频道的通知情况。"
+            ));
+            break;
+        }
+        notes.push('\n');
+        notes.push_str(warning);
+        room -= size;
+    }
+    let limit = DISCORD_LIMIT - notes.encode_utf16().count();
+    if body_size > limit {
+        let mut used = 0;
+        for (i, c) in body.char_indices() {
+            used += c.len_utf16();
+            if used >= limit {
+                body.truncate(i);
+                body.push('…');
+                break;
+            }
+        }
+    }
+    body + &notes
 }
 
 fn join<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -377,7 +491,7 @@ enum Action {
 struct Preview {
     text: String,
     state: Value,
-    channels: Vec<u64>,
+    targets: Vec<NoticeTarget>,
 }
 
 fn database(_: rusqlite::Error) -> String {
@@ -519,10 +633,19 @@ impl Action {
                 (text, json!(key))
             }
         };
+        let mut targets = Vec::new();
+        for cid in channels {
+            targets.push(NoticeTarget {
+                cid,
+                label: notice_label(guilds, db, cid).map_err(database)?,
+                status: NoticeStatus::check(e, guilds, cid),
+            });
+        }
+        let warnings = texts::preview_notices(&targets, matches!(self, Self::Connect(..)));
         Ok(Preview {
-            text,
+            text: with_warnings(text, warnings),
             state,
-            channels,
+            targets,
         })
     }
 }
@@ -569,13 +692,23 @@ impl Owner {
         self.pending.retain(|_, p| p.expires > ctx.now);
         match i.kind {
             4 => return autocomplete(i, ctx.db, guilds),
-            3 => return self.confirm(i, e, ctx, guilds),
+            3 => {
+                // 翻页只传页码，权限已重新核对，用量和暂停状态也要重新查。
+                if let Some(page) = i
+                    .custom_id
+                    .strip_prefix("p8owner:overview:")
+                    .and_then(|s| s.parse().ok())
+                {
+                    return overview(e, ctx, guilds, Some(page));
+                }
+                return self.confirm(i, e, ctx, guilds);
+            }
             2 => {}
             _ => return Ok(reply("无效的交互。")),
         }
         match i.path.as_str() {
             "设置" => return set(i, e, ctx, guilds),
-            "总览" => return overview(e, ctx, guilds),
+            "总览" => return overview(e, ctx, guilds, None),
             "服务器组 查看" | "chatsync 查看" => {
                 return list(e, ctx, guilds, i.path.starts_with("chatsync"));
             }
@@ -646,13 +779,10 @@ impl Owner {
             return Ok(update("状态或权限已变化，请重新执行命令。"));
         }
         // 断开以后就查不到了：名字、原来有谁先记下。
-        let channels = pending.preview.channels.clone();
-        let mut before = Vec::new();
-        for &cid in &channels {
-            before.push((cid, notice_label(guilds, ctx.db, cid)?));
-        }
+        let targets = pending.preview.targets;
+        let before: Vec<_> = targets.iter().map(|t| (t.cid, t.label.clone())).collect();
         let mut notices = Vec::new();
-        let mut msg = match pending.action {
+        let msg = match pending.action {
             Action::Delete(uid) => {
                 let Some(cards) = e.cards else {
                     return Ok(update("未启用人设卡。"));
@@ -672,7 +802,7 @@ impl Owner {
                 Err(err) => err.to_string(),
             },
             Action::Connect(a, b) => {
-                for &cid in &pending.preview.channels {
+                for cid in targets.iter().map(|t| t.cid) {
                     let Some(p) = locate(guilds, cid).filter(|p| p.public) else {
                         return Ok(update("频道不再公开。"));
                     };
@@ -718,23 +848,21 @@ impl Owner {
         };
         crate::info!("bot 主人的操作：{}", one_line(&msg, 300));
         // 说明要写清楚和谁共用。只发到现在仍然公开、允许回应的频道，别的地方请主人自己去说。
-        let mut silent = Vec::new();
+        let mut warnings = Vec::new();
         for (cid, notice) in notices {
-            let name = notice_label(guilds, ctx.db, cid)?;
-            match locate(guilds, cid) {
-                Some(p) if p.public && enabled(e, cid, &p) => {
-                    self.notices.push((cid, name, notice));
-                }
-                Some(p) if p.public => silent.push(name),
-                _ => {}
+            let Some(target) = targets.iter().find(|t| t.cid == cid) else {
+                warnings.push(format!("⚠️ 频道 {cid} 不在确认清单里，没发说明。"));
+                continue;
+            };
+            if let Some(reason) = target.status.skip_reason() {
+                warnings.push(format!(
+                    "⚠️ 在{}没发说明（{reason}）。请手动告知频道成员。",
+                    target.label
+                ));
+            } else {
+                self.notices.push((cid, target.label.clone(), notice));
             }
         }
-        if !silent.is_empty() {
-            msg.push_str(&format!(
-                "\n⚠️ 在{}没发说明（那里没开“允许回应”）：最好自己跟那边的人说一声。",
-                silent.join("、")
-            ));
-        }
-        Ok(update(&msg))
+        Ok(update(&with_warnings(msg, warnings)))
     }
 }

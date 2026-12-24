@@ -1,7 +1,7 @@
 //! 把已通过引擎权限检查的动作转换成 Discord 请求。异步操作不持有引擎或 SQLite。
 use super::{
     incoming::resolve_reaction,
-    rest::{Api, DiscordError},
+    rest::{Api, DiscordError, Submission},
 };
 use crate::{
     engine::{
@@ -110,7 +110,7 @@ pub async fn send(
     out: Outgoing,
     assets: &Assets,
 ) -> Result<Option<u64>, DiscordError> {
-    send_checked(api, channel, out, assets, &[], || true).await
+    send_checked(api, channel, out, assets, &[], |_| true).await
 }
 
 /// 排队中的回复仍可撤销。由 REST 适配器在真正提交每条消息前做最后检查。
@@ -120,7 +120,7 @@ pub(crate) async fn send_checked(
     out: Outgoing,
     assets: &Assets,
     named_users: &[u64],
-    valid: impl Fn() -> bool,
+    valid: impl Fn(Submission) -> bool,
 ) -> Result<Option<u64>, DiscordError> {
     let path = format!("/channels/{channel}/messages");
     let body = match out {
@@ -214,7 +214,7 @@ pub async fn dispatch(
     dm_channel: Option<u64>,
     assets: &Assets,
 ) -> (Outcome, Option<u64>) {
-    dispatch_checked(api, msg, dm_channel, assets, || true).await
+    dispatch_checked(api, msg, dm_channel, assets, |_| true).await
 }
 
 pub(crate) async fn dispatch_checked(
@@ -222,7 +222,7 @@ pub(crate) async fn dispatch_checked(
     msg: Dispatch,
     dm_channel: Option<u64>,
     assets: &Assets,
-    valid: impl Fn() -> bool,
+    valid: impl Fn(Submission) -> bool,
 ) -> (Outcome, Option<u64>) {
     let (channel, text, users) = match msg.destination {
         Destination::Dm(user) if user > 0 => {

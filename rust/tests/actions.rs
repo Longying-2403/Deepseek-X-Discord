@@ -1,6 +1,6 @@
 use dsbot::actions::{
-    Action, MusicOp, ReminderOp, Removal, dump_actions, mentions_kinds, parse_actions,
-    parse_response, reply_messages, salvage_response,
+    Action, MusicOp, ReminderOp, Removal, complete_response, dump_actions, mentions_kinds,
+    parse_actions, parse_response, reply_messages, salvage_response,
 };
 use dsbot::memory::{MemoryOp, coerce_flag, coerce_no, parse_memory_op};
 use serde::Deserialize;
@@ -23,6 +23,36 @@ fn parse_failure_and_deliberate_silence_are_different() {
         let (actions, stored) = parse_response(raw);
         assert!(actions.is_empty() && matches!(stored, Some(Cow::Borrowed(s)) if s == raw));
         assert!(parse_actions(raw).1);
+    }
+}
+
+#[test]
+fn repair_keeps_only_finished_reply_text_and_never_revives_other_actions() {
+    let raw = r#"[{"type":"desktop","op":"open","app":"画板"},{"type":"memory","add":"周五"},
+        {"type":"react","emoji":"👍"},{"type":"reply","to":2,"messages":["好","还没写完"#;
+    let (actions, stored) = salvage_response(raw).unwrap();
+    assert!(
+        matches!(&actions[..], [Action::Reply { messages, target }] if messages == &["好"] && target.to == Some(2))
+    );
+    assert_eq!(parse_actions(&stored).0, actions);
+    assert!(!stored.contains("画板") && !stored.contains("周五"));
+
+    let item = r#"{"type":"persona","text":"局部人设","scope":"channel"}"#;
+    for raw in [
+        format!("[{item}"),
+        format!("```json\n{item}"),
+        format!("说明 {item}"),
+    ] {
+        assert!(parse_actions(&raw).1, "未截断时仍应兼容宽松格式");
+        assert!(!complete_response(&raw));
+        assert!(salvage_response(&raw).unwrap().0.is_empty());
+    }
+    for raw in [format!("[{item}]"), format!("```JSON\n{item}\n```")] {
+        assert!(complete_response(&raw));
+        assert!(matches!(
+            salvage_response(&raw).unwrap().0[..],
+            [Action::Persona { .. }]
+        ));
     }
 }
 
@@ -167,6 +197,7 @@ struct Case {
 #[derive(Deserialize)]
 struct Cut {
     raw: String,
+    complete: bool,
     stored: Option<String>,
     kinds: Vec<String>,
 }
@@ -186,6 +217,7 @@ fn python_reference() {
     let cases = all.parsed;
     assert!(!cases.is_empty() && all.cut.len() > 500);
     for (i, case) in all.cut.iter().enumerate() {
+        assert_eq!(complete_response(&case.raw), case.complete, "完整性 {i}");
         let (actions, stored) = salvage_response(&case.raw).unzip();
         assert_eq!(stored, case.stored, "截断 {i}：{}", case.raw);
         let kinds: Vec<_> = actions.iter().flatten().map(Action::kind).collect();

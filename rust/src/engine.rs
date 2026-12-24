@@ -247,7 +247,7 @@ impl<'a> Engine<'a> {
             && round.mode == Mode::Mention
             && (completion.content.trim().is_empty()
                 || (completion.finish_reason.as_deref() == Some("length")
-                    && !actions::parse_actions(&completion.content).1));
+                    && !actions::complete_response(&completion.content)));
         let outcome = if !matches!(live, Ok(true)) {
             "discarded"
         } else if retry {
@@ -342,7 +342,7 @@ impl<'a> Engine<'a> {
             }
         }
         st.restarts = 0;
-        st.queue.take_triggers(&round.lease.ids).pop()
+        st.queue.take_triggers(&round.lease.batch.ids).pop()
     }
 
     fn failed(
@@ -406,7 +406,7 @@ impl<'a> Engine<'a> {
             Some(400 | 413 | 422) => {
                 st.queue
                     .messages
-                    .retain(|m| !round.lease.ids.contains(&m.message_id));
+                    .retain(|m| !round.lease.batch.ids.contains(&m.message_id));
                 st.queue.omitted = 0;
             }
             _ => st.error_until = at + 60.,
@@ -490,9 +490,23 @@ impl<'a> Engine<'a> {
             actions = original;
             stored = actions::dump_actions(&actions);
         }
-        // 没去办的查询不写进记录，免得它以为自己查过了。
-        if actions.iter().any(tools::is_tool) {
-            actions.retain(|a| !tools::is_tool(a));
+        // 在删减点名列表之前核对提醒的原发起人，不能回落到另一位用户。
+        let before = actions.len();
+        let calls_unchanged = round
+            .numbered
+            .iter()
+            .all(|(_, m)| !m.trigger || round.source_current(m.message_id));
+        actions.retain(|a| match a {
+            Action::Remind { to, .. } => round.caller(*to).is_some(),
+            Action::Card { to, .. } => round
+                .numbered
+                .iter()
+                .any(|(n, m)| n == to && round.source_current(m.message_id)),
+            // 记忆动作没有来源编号，原点名发生变化时不能拿其他人的话作授权。
+            Action::Memory(_) | Action::DmMemory(_) => calls_unchanged,
+            _ => !tools::is_tool(a),
+        });
+        if actions.len() != before {
             stored = actions::dump_actions(&actions);
         }
         let view = self.settings.view(room.context());
@@ -541,6 +555,7 @@ impl<'a> Engine<'a> {
         let rest = steps.split_off(1);
         let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
         round.shared.strip_dm_context(&mut first)?;
+        let mut reply_turn = None;
         self.store.append_round_with(
             &mut round.conv,
             first,
@@ -548,7 +563,8 @@ impl<'a> Engine<'a> {
             &assigned,
             round.started,
             round.sync.origin,
-            |turn, _| {
+            |turn, assistant| {
+                reply_turn = Some(assistant);
                 round.memory.mark(self.store, &mut shown, turn)?;
                 for (user, answer) in rest {
                     self.store.append_lookup(
@@ -558,10 +574,12 @@ impl<'a> Engine<'a> {
                         at,
                         round.sync.origin,
                     )?;
+                    reply_turn = Some(self.store.connection().last_insert_rowid());
                 }
                 Ok(())
             },
         )?;
+        round.lease.reply_turn = reply_turn;
         if !unanswered {
             self.maintenance
                 .observe(round.sync.key, completion.usage.prompt_tokens, at);
@@ -575,7 +593,7 @@ impl<'a> Engine<'a> {
         }
         st.queue
             .messages
-            .retain(|m| !round.lease.ids.contains(&m.message_id));
+            .retain(|m| !round.lease.batch.ids.contains(&m.message_id));
         st.queue.omitted = 0;
         st.error_until = 0.;
         for (mid, note) in &round.edits {
@@ -736,15 +754,15 @@ fn give_up<'a>(mut round: Round, last: Option<u64>) -> Step<'a> {
 
 fn interpret(round: &Round, completion: &Completion) -> (Vec<Action>, String) {
     let content = completion.content.as_str();
+    // 截断的数组可能恰好包着完整的对象，不能让宽松解析把它当成独立指令。
+    if completion.finish_reason.as_deref() == Some("length") && !actions::complete_response(content)
+    {
+        return actions::salvage_response(content)
+            .unwrap_or_else(|| (Vec::new(), actions::dump_actions(&[])));
+    }
     let (mut parsed, raw) = actions::parse_response(content);
     if let Some(raw) = raw {
         return (parsed, raw.into_owned());
-    }
-    // 写到一半被截断：发已经写完的那几条，写了一半的那条不要。
-    if completion.finish_reason.as_deref() == Some("length")
-        && let Some(done) = actions::salvage_response(content)
-    {
-        return done;
     }
     let text = content.trim();
     if round.mode == Mode::Mention

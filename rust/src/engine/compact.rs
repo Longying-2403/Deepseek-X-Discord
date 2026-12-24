@@ -19,6 +19,7 @@ use plan::Chunk;
 use review::Snapshot;
 use rusqlite::Result;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     rc::{Rc, Weak},
 };
@@ -61,8 +62,10 @@ struct Lease {
     access: super::privacy::Access,
     summary: bool,
     members: Vec<i64>,
-    // 正在整理的是哪个频道的哪几条。摘要在写入前直接比较原记录。
-    reading: Option<(u64, Vec<u64>)>,
+    // 当前复查或摘要真正使用的消息。较老的编辑只追加修订提示，原记录未必变化。
+    reading: HashSet<u64>,
+    // 与本批次共用队列，等待模型时仍能撤掉后面尚未发送的发言。
+    planned: Rc<RefCell<VecDeque<Chunk>>>,
 }
 
 impl State {
@@ -82,20 +85,25 @@ impl State {
 
     /// 只拿掉被删、被改的那几条。别的机器人删自己的消息之类不影响整批。
     pub(super) fn withdraw(&mut self, channel: u64, ids: &[u64]) {
-        for lane in self.lanes.values_mut() {
-            if lane.active.upgrade().is_some_and(|l| {
-                l.reading
-                    .as_ref()
-                    .is_some_and(|(c, seen)| *c == channel && seen.iter().any(|m| ids.contains(m)))
-            }) {
-                lane.active = Weak::new();
-                lane.window = Rc::new(());
-            }
-            for part in &mut lane.archived {
+        let clean = |parts: &mut VecDeque<Chunk>| {
+            for part in parts {
                 if part.source.room.id == channel && part.mentions(ids) {
                     part.withdraw(ids);
                 }
             }
+        };
+        for lane in self.lanes.values_mut() {
+            if let Some(lease) = lane.active.upgrade() {
+                if lease.members.contains(&(channel as i64))
+                    && ids.iter().any(|mid| lease.reading.contains(mid))
+                {
+                    lane.active = Weak::new();
+                    lane.window = Rc::new(());
+                } else {
+                    clean(&mut lease.planned.borrow_mut());
+                }
+            }
+            clean(&mut lane.archived);
             lane.archived.retain(|part| !part.sids.is_empty());
         }
     }
@@ -154,7 +162,7 @@ struct Batch {
     key: i64,
     guild: i64,
     members: Vec<i64>,
-    planned: VecDeque<Chunk>,
+    planned: Rc<RefCell<VecDeque<Chunk>>>,
     compressed: bool,
     blocked: HashSet<u64>,
     remaining: usize,
@@ -286,7 +294,7 @@ impl<'a> Engine<'a> {
             key,
             guild,
             members: vec![key],
-            planned: parts.into(),
+            planned: Rc::new(RefCell::new(parts.into())),
             compressed: false,
             blocked: HashSet::new(),
             remaining: 4,
@@ -370,7 +378,7 @@ impl<'a> Engine<'a> {
             key,
             guild,
             members,
-            planned: VecDeque::new(),
+            planned: Default::default(),
             compressed: false,
             blocked: HashSet::new(),
             remaining: if key < 0 { 8 } else { 4 },
@@ -379,7 +387,16 @@ impl<'a> Engine<'a> {
             let conv = self.store.load_conversation(key, guild)?;
             let remove = plan_compaction(&conv.turns, force);
             if remove >= 2 {
-                let input = plan::summary(&conv, remove, ec.summary_max_chars, &info.bot_name);
+                let messages = self.store.load_msgmap(key)?;
+                let edited = self.edited_sids(&conv, &messages);
+                let (input, reading) = plan::summary(
+                    &conv,
+                    remove,
+                    ec.summary_max_chars,
+                    &info.bot_name,
+                    &messages,
+                    &edited,
+                );
                 let job = Job::Summary {
                     conv,
                     remove,
@@ -390,7 +407,9 @@ impl<'a> Engine<'a> {
                 else {
                     return Ok(None);
                 };
-                return self.task(room, batch, job, input, hold, options).map(Some);
+                return self
+                    .task(room, batch, job, (input, reading), hold, options)
+                    .map(Some);
             }
             lane.prompt_tokens = 0;
             if mode != Mode::Due {
@@ -402,7 +421,6 @@ impl<'a> Engine<'a> {
         };
         if !lane.archived.is_empty() {
             batch.compressed = true;
-            batch.planned = lane.archived.clone();
         } else {
             if self.cards.is_none() && self.memory.is_none() {
                 return Ok(None);
@@ -429,7 +447,7 @@ impl<'a> Engine<'a> {
             }
             let (parts, skip) = self.review_plan(&conv, last.id, room, info)?;
             self.advance(key, guild, &skip)?;
-            batch.planned = parts.into();
+            batch.planned.replace(parts.into());
         }
         self.next_review(batch, at)
     }
@@ -469,7 +487,7 @@ impl<'a> Engine<'a> {
         room: Room,
         batch: Batch,
         job: Job,
-        input: Vec<ChatMessage>,
+        (input, reading): (Vec<ChatMessage>, HashSet<u64>),
         hold: Reservation<'a>,
         options: RequestOptions,
     ) -> Result<Task<'a>> {
@@ -480,15 +498,10 @@ impl<'a> Engine<'a> {
             window: Rc::downgrade(&lane.window),
             key: batch.key,
             members: batch.members.clone(),
+            planned: Rc::clone(&batch.planned),
             access,
             summary: matches!(job, Job::Summary { .. }),
-            reading: match &job {
-                Job::Review(work) => Some((
-                    work.chunk.source.room.id,
-                    work.chunk.messages.values().copied().collect(),
-                )),
-                Job::Summary { .. } => None,
-            },
+            reading,
         });
         lane.active = Rc::downgrade(&lease);
         Ok(Task {
@@ -550,7 +563,18 @@ impl<'a> Engine<'a> {
 
     fn next_review(&mut self, mut batch: Batch, at: f64) -> Result<Option<Task<'a>>> {
         while batch.remaining > 0 {
-            let Some(mut chunk) = batch.planned.pop_front() else {
+            // 压缩后原记录已移出库，直接读仍在接收删改事件的归档，不保留整份副本。
+            let next = if batch.compressed {
+                self.maintenance.lanes.get(&batch.key).and_then(|lane| {
+                    lane.archived
+                        .iter()
+                        .find(|part| !batch.blocked.contains(&part.source.room.id))
+                        .cloned()
+                })
+            } else {
+                batch.planned.borrow_mut().pop_front()
+            };
+            let Some(mut chunk) = next else {
                 break;
             };
             self.refresh_source(&mut chunk);
@@ -564,19 +588,30 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
+            let originals = if batch.compressed {
+                Vec::new()
+            } else {
+                let turns: Vec<_> = self
+                    .store
+                    .record_turns(batch.key)?
+                    .into_iter()
+                    .filter(|t| chunk.ids.contains(&t.id))
+                    .collect();
+                if !chunk.refresh(&turns, batch.key, self.cfg.engine.review_max_chars) {
+                    // 记录消失或已经不能按原批次整理，留待下次重新分批。
+                    continue;
+                }
+                turns
+            };
+            if chunk.sids.is_empty() {
+                self.finish_chunk(&batch, &chunk)?;
+                continue;
+            }
             let Some((input, snapshot)) = self.prepare_review(&chunk)? else {
                 self.finish_chunk(&batch, &chunk)?;
                 continue;
             };
-            let originals = if batch.compressed {
-                Vec::new()
-            } else {
-                self.store
-                    .record_turns(batch.key)?
-                    .into_iter()
-                    .filter(|t| chunk.ids.contains(&t.id))
-                    .collect()
-            };
+            let reading = chunk.messages.values().copied().collect();
             let job = Job::Review(Box::new(ReviewWork {
                 chunk,
                 snapshot,
@@ -589,7 +624,9 @@ impl<'a> Engine<'a> {
                 continue;
             };
             batch.remaining -= 1;
-            return self.task(room, batch, job, input, hold, options).map(Some);
+            return self
+                .task(room, batch, job, (input, reading), hold, options)
+                .map(Some);
         }
         if let Some(lane) = self.maintenance.lanes.get_mut(&batch.key) {
             let failures = lane
@@ -699,7 +736,6 @@ impl<'a> Engine<'a> {
                 let lane = self.maintenance.lanes.get_mut(&key).unwrap();
                 lane.archived.extend(parts);
                 batch.compressed = true;
-                batch.planned = lane.archived.clone();
             }
             Job::Review(work) => {
                 let ReviewWork {

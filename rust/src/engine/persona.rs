@@ -104,6 +104,9 @@ impl Engine<'_> {
         let Some(asker) = find(sid).filter(|m| r.targets.contains(&sid) && calls_it(m)) else {
             return Ok(format_prompt(PERSONA_NOT_OWNER, &[("to", &to)]));
         };
+        if !r.source_current(asker.message_id) {
+            return Ok("（没改人设：原话已编辑或撤回，这次不执行。）".into());
+        }
 
         let (scope, new, note) = if *undo {
             let ctx = room.context();

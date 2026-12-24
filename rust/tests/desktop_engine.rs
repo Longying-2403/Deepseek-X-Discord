@@ -86,6 +86,7 @@ enum Case {
     Off,
     MissingUser,
     Deleted,
+    Edited,
     DeletedAfterPlanning,
     OffAfterPlanning,
     OldReply,
@@ -142,6 +143,9 @@ async fn exercise(m: IncomingMessage, command: Value, case: Case) -> Test<Report
     let system = body["messages"][0]["content"].to_string();
     if case == Case::OldReply {
         assert!(body["messages"].to_string().contains("请帮我打开 Steam"));
+    }
+    if case == Case::Edited {
+        engine.handle_edit(dm("取消，不用打开了"), true, T + 10.5)?;
     }
     if case == Case::Deleted {
         engine.handle_delete(100, &[10])?;
@@ -376,6 +380,60 @@ async fn deleted_or_revoked_before_dispatch_does_not_execute() -> Test {
     ] {
         let rep = exercise(dm("帮我打开 Steam"), action("open", "steam"), case).await?;
         assert!(rep.requests.is_empty(), "{case:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_edit_revokes() -> Test {
+    let rep = exercise(dm("帮我打开 Steam"), action("open", "steam"), Case::Edited).await?;
+    assert!(
+        rep.requests.is_empty(),
+        "桌面替身仍收到 {} 条指令",
+        rep.requests.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_while_waiting_for_the_desktop_slot_revokes_the_request() -> Test {
+    let srv = Server::start().await;
+    let (mut ws, nonce) = srv.connect(json!([{"key":"steam"}])).await;
+    let (db, cfg, http, parser) = (
+        Store::in_memory()?,
+        AppConfig::default(),
+        SecondTurn::default(),
+        Parser::default(),
+    );
+    let svc = Services::new(&http, &cfg, &parser, "test", None).with_desktop(srv.hub.clone());
+    let mut e = Engine::new(&db, &cfg, Some(OWNER))?.with_tools(&svc);
+    let info = ChannelInfo {
+        dm_user: Some(OWNER),
+        ..Default::default()
+    };
+    e.handle_message(dm("帮我打开 Steam"), T)?;
+    let Step::Request(req) = e.start(100, &info, T + 10.)? else {
+        panic!("没有初始请求")
+    };
+    let command = completion(action("open", "steam"));
+    let Step::Tools(task) = e.finish(req, Ok(command), T + 11.)? else {
+        panic!("没有桌面任务")
+    };
+
+    // 先让模拟桌面端占住串行队列，等第二条指令已经开始排队才编辑原话。
+    let first = srv.hub.run("close", "steam");
+    tokio::pin!(first);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let id = read(&mut ws).await["id"].as_u64().unwrap();
+    let queued = task.run(&svc, || T + 12.);
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    e.handle_edit(dm("取消，不用打开了"), true, T + 13.)?;
+    write(&mut ws, reply(&nonce, id, true, "模拟完成")).await;
+    assert!(first.await.0);
+    tokio::select! {
+        result = queued => { result?; }
+        _ = read(&mut ws) => panic!("排队时取消的指令仍被下发"),
     }
     Ok(())
 }

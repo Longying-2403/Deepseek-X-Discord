@@ -10,7 +10,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dsbot.actions import dump_actions, mentions_kinds, parse_response, salvage_response
+from dsbot.actions import complete_response, dump_actions, mentions_kinds, parse_response, salvage_response
 from dsbot.prompts import SYSTEM_RULES
 
 
@@ -120,7 +120,7 @@ def cases():
 
 
 def cut_offs():
-    """输出在每个位置被截断时，留下哪些写完整的动作和话。"""
+    """逐个位置截断，校验整段完整性以及保留的回复。"""
     whole = {"actions": [
         {"type": "react", "to": 1, "emoji": "👍"},
         {"type": "reply", "to": 1, "messages": ["第一句", "第二句 \"引号\" 和 \\ 反斜杠", "😂 第三句"]},
@@ -129,11 +129,21 @@ def cut_offs():
     texts = [json.dumps(whole, ensure_ascii=ascii_only) for ascii_only in (False, True)]
     texts.append("```json\n" + texts[0])
     texts.append(json.dumps(whole["actions"], ensure_ascii=False))
+    change = '{"type":"persona","to":1,"text":"新设定","scope":"channel"}'
+    texts.extend([f"[{change}]", f"```json\n{change}\n```", "好的，我"])
+    texts.append(json.dumps({"actions": [
+        {"type": "desktop", "op": "open", "app": "画板"},
+        {"type": "dm_memory", "add": "保密", "sensitive": True},
+        {"type": "remind", "text": "早起", "minutes": 10, "dm": True},
+        {"type": "reply", "messages": ["好", "下一句"]},
+        {"type": "card", "to": 1, "text": "角色卡"},
+        {"type": "persona", "text": "新设定", "scope": "channel"},
+    ]}, ensure_ascii=False))
     for text in texts:
         for end in range(len(text) + 1):
             actions, stored = salvage_response(text[:end])
-            yield {"raw": text[:end], "stored": stored, "kinds": [a.kind for a in actions]}
-    yield {"raw": "好的，我", "stored": None, "kinds": []}
+            yield {"raw": text[:end], "complete": complete_response(text[:end]),
+                   "stored": stored, "kinds": [a.kind for a in actions]}
 
 
 class ActionReference(unittest.TestCase):

@@ -1,4 +1,5 @@
 use super::*;
+use crate::discord::rest::Submission;
 use crate::engine::{
     DispatchGuard, Failure, Outbox, Request, compact, proactive::Mode, reminders::Outcome,
     tools::Prepared,
@@ -499,6 +500,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             return self.engine.cancel_outbox(&mut out);
         }
         if let Some(mut msg) = self.engine.next_send(&mut out)? {
+            let guard = self.engine.submission_guard(&out);
             let assets = self.state.assets(cid);
             let at = now();
             let mut links = match &mut msg {
@@ -530,12 +532,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             self.jobs.push(Box::pin(async move {
                 // 仅提交前检查能证明请求未发出。超时、丢失回执等一律按已尝试处理。
                 let skipped = std::cell::Cell::new(false);
-                let result = delivery::send_checked(&api, cid, msg, &assets, &users, || {
+                let result = delivery::send_checked(&api, cid, msg, &assets, &users, |state| {
                     let valid = !*stop.borrow()
                         && link.strong_count() != 0
                         && guard.current(db)
                         && links.as_ref().is_none_or(|names| names.current(now()));
-                    skipped.set(!valid);
+                    skipped.set(!valid && state == Submission::Unsent);
                     valid
                 })
                 .await;
@@ -641,12 +643,13 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 while let Some(msg) = dispatch {
                     // 只撤回被 REST 提交前检查拦下的投递。已提交的请求必须按回执结算。
                     let skipped = std::cell::Cell::new(false);
-                    let (result, id) = delivery::dispatch_checked(&api, msg, dm, &assets, || {
-                        let valid = !*stop.borrow() && current();
-                        skipped.set(!valid);
-                        valid
-                    })
-                    .await;
+                    let (result, id) =
+                        delivery::dispatch_checked(&api, msg, dm, &assets, |state| {
+                            let valid = !*stop.borrow() && current();
+                            skipped.set(!valid && state == Submission::Unsent);
+                            valid
+                        })
+                        .await;
                     if skipped.get() {
                         task.unsent()?;
                         break;

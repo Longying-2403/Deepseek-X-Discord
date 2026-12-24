@@ -588,3 +588,104 @@ fn who_lookup_retries_once_and_never_stores_recited_reply() -> Test {
     assert!(!turns[3].content.to_string().contains(secret));
     Ok(())
 }
+
+#[test]
+fn audit_history_withdrawal() -> Test {
+    let f = Fixture::new()?;
+    f.seed()?;
+    let mut e = f.engine()?;
+    speak(&mut e, 100, 1, 1, T)?;
+    e.handle_message(msg(100, 1, 2), T + 90.)?;
+    let r = req(e.start(100, &info(), T + 90.)?);
+    assert!(json!(r.payload()).to_string().contains("蓝杯奶茶"));
+    let Step::Send(mut out) = e.finish(r, Ok(reply("你上次说想喝蓝杯奶茶")), T + 91.)?
+    else {
+        panic!()
+    };
+    assert!(e.edit_dm_memory(11, 1, None, Some(true), T + 92.)?);
+    let msg = e.next_send(&mut out)?;
+    assert!(
+        !matches!(msg, Some(Outgoing::Text{text,..}) if text.contains("蓝杯奶茶")),
+        "撤回后仍可投递包含原文的消息"
+    );
+    assert!(!f.stored(100)?.contains("蓝杯奶茶"));
+    Ok(())
+}
+
+#[test]
+fn audit_disable_dm_memory() -> Test {
+    let f = Fixture::new()?;
+    f.seed()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 1, 1), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    assert!(json!(r.payload()).to_string().contains("蓝杯奶茶"));
+    let Step::Send(mut out) = e.finish(r, Ok(reply("你上次说想喝蓝杯奶茶")), T + 1.)?
+    else {
+        panic!()
+    };
+    e.settings
+        .set(Scope::Guild(1), "dm_memory", &json!(false))?;
+    e.refresh_privacy(T + 2.)?;
+    assert!(
+        !matches!(e.next_send(&mut out)?, Some(Outgoing::Text{text,..}) if text.contains("蓝杯奶茶")),
+        "关闭私信记忆后仍可投递包含原文的消息"
+    );
+    assert!(!f.stored(100)?.contains("蓝杯奶茶"));
+    Ok(())
+}
+
+#[test]
+fn withdrawn_history_uses_the_actual_old_text_not_the_latest_selection() -> Test {
+    let mut f = Fixture::new()?;
+    f.cfg.engine.dm_memory_attach_entries = 1;
+    f.seed()?;
+    let mut e = f.engine()?;
+    speak(&mut e, 100, 1, 1, T)?;
+    f.mem.dm_add(11, "黄杯红茶", false, "user", T + 5.)?;
+    e.handle_message(msg(100, 1, 2), T + 90.)?;
+    let r = req(e.start(100, &info(), T + 90.)?);
+    let body = json!(r.payload()).to_string();
+    assert!(body.contains("蓝杯奶茶") && body.contains("黄杯红茶"));
+    let answer = output(json!({"type":"reply","messages":["明天见","蓝杯奶茶"]}));
+    let Step::Send(mut out) = e.finish(r, Ok(answer), T + 91.)? else {
+        panic!()
+    };
+    e.delete_dm_memory(11, 1)?;
+    assert!(matches!(e.next_send(&mut out)?, Some(Outgoing::Text{text,..}) if text == "明天见"));
+    assert!(!f.stored(100)?.contains("蓝杯奶茶"));
+    e.acknowledge(&mut out, true)?;
+    assert!(e.next_send(&mut out)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn edited_request_cannot_write_its_old_card_or_memory() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 1, 1), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.handle_edit(
+        IncomingMessage {
+            text: "别记了".into(),
+            ..msg(100, 1, 1)
+        },
+        true,
+        T + 1.,
+    )?;
+    let answer = Completion {
+        content: json!({"actions":[{"type":"card","to":1,"text":"旧人设"},
+            {"type":"memory","op":"add","text":"旧偏好"},
+            {"type":"reply","messages":["好的"]}]})
+        .to_string(),
+        ..Default::default()
+    };
+    let Step::Send(mut out) = e.finish(r, Ok(answer), T + 2.)? else {
+        panic!()
+    };
+    assert!(matches!(e.next_send(&mut out)?, Some(Outgoing::Text{text,..}) if text == "好的"));
+    assert!(f.cards.get(1, 11)?.is_none() && f.mem.entries(1)?.is_empty());
+    let history = f.stored(100)?;
+    assert!(!history.contains("旧人设") && !history.contains("旧偏好"));
+    Ok(())
+}

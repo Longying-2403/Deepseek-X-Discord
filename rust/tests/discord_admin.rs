@@ -671,3 +671,74 @@ async fn settings_say_what_they_do_and_which_level_decides() -> Test {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ce_check_number_from_reminder_list() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    let mut ids = Vec::new();
+    for (after, what) in [(600., "晚一点"), (300., "早一点")] {
+        ids.push(app.db.add_reminder(&Reminder {
+            id: 0,
+            owner_id: 11,
+            owner_name: "甲".into(),
+            guild_id: 1,
+            channel_id: 10,
+            dm: false,
+            private: false,
+            targets: vec![(12, "乙".into())],
+            text: what.into(),
+            say: None,
+            due_at: NOW + after,
+            created_at: NOW,
+            status: "set".into(),
+        })?);
+    }
+    let list = s.run(slash("提醒 查看", json!([]))).await?;
+    let first = content(&list)
+        .lines()
+        .find(|line| line.contains("早一点"))
+        .unwrap()
+        .to_string();
+    let number: i64 = first
+        .split_once('(')
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert_eq!(number, ids[1]);
+    let mut ac = slash(
+        "提醒 取消",
+        json!([{"name":"编号","type":4,"value":"","focused":true}]),
+    );
+    ac["type"] = 4.into();
+    let choices = s.run(ac).await?;
+    for (index, id) in ids.iter().rev().enumerate() {
+        let choice = &choices["data"]["choices"][index];
+        assert_eq!(choice["value"], *id);
+        assert!(
+            choice["name"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("({id}) "))
+        );
+    }
+    let reply = s
+        .run(slash(
+            "提醒 取消",
+            json!([{"name":"编号","type":4,"value":number}]),
+        ))
+        .await?;
+    assert!(content(&reply).contains(&format!("({number}) ")));
+    assert_eq!(
+        app.db.reminder(ids[0])?.unwrap().status,
+        "set",
+        "{first} -> {}",
+        content(&reply)
+    );
+    assert_eq!(app.db.reminder(ids[1])?.unwrap().status, "cancelled");
+    Ok(())
+}

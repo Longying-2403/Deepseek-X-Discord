@@ -302,3 +302,249 @@ async fn departure_detected_by_command_or_gateway_invalidates_inflight_dm_even_a
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn audit_pending_switch() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.set_dm_prompt(11, 2, "新服务器标志")?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+        app.at,
+    )
+    .await?;
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at + 1.)
+        .await?;
+    assert!(bot.engine.pending(900).is_empty());
+    let c = json!({"name":"ds-dm","options":[{"type":1,"name":"服务器","options":[{"type":3,"name":"服务器","value":"2"}]}]});
+    bot.event(personal(704, 2, c), app.at + 2.).await?;
+    assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
+    bot.tick(app.at + 30.).await?;
+    bot.tick(app.at + 45.).await?;
+    bot.drain().await?;
+    let ps = app.mock.prompts.borrow();
+    assert!(
+        !ps.iter()
+            .any(|p| p.to_string().contains("新服务器标志") && p.to_string().contains("私信问题")),
+        "换服前的私信进入了新服务器的请求"
+    );
+    assert!(bot.engine.pending(900).is_empty() && ps.is_empty());
+    assert!(app.db.record_turns(900)?.is_empty() && outcomes(&app.db)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn audit_pending_clear() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.add_channel_note(900, "旧服备注", app.at)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at + 1.)
+        .await?;
+    assert!(bot.engine.pending(900).is_empty());
+    *app.mock.primary.borrow_mut() = None;
+    let c = json!({"name":"ds-dm","options":[{"type":1,"name":"清空"}]});
+    bot.event(personal(705, 2, c), app.at + 2.).await?;
+    assert!(
+        app.mock
+            .sent("/interactions/705/test-callback/callback")
+            .iter()
+            .any(|c| c.to_string().contains("已清空私信聊天记录")),
+        "没有收到清空回执"
+    );
+    // 重连时网关补发同一条消息，也不能当成清空后新发来的问题。
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at + 3.)
+        .await?;
+    bot.tick(app.at + 30.).await?;
+    bot.tick(app.at + 45.).await?;
+    bot.drain().await?;
+    assert!(
+        !app.mock
+            .prompts
+            .borrow()
+            .iter()
+            .any(|p| p.to_string().contains("私信问题")),
+        "清空后旧私信仍进入请求"
+    );
+    assert!(app.db.record_turns(900)?.is_empty() && outcomes(&app.db)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn departure_revokes_the_entire_waiting_batch_even_after_rejoin() -> Test {
+    for cause in ["retry", "command", "member", "guild"] {
+        let app = App::new()?;
+        app.db.switch_dm(900, 11, 1)?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        *app.mock.primary.borrow_mut() = Some(DiscordError {
+            status: Some(503),
+            code: None,
+        });
+        for mid in [512, 513] {
+            bot.event(event("MESSAGE_CREATE", dm(mid)), app.at).await?;
+        }
+        *app.mock.primary.borrow_mut() = Some(departed());
+        match cause {
+            "retry" => bot.tick(app.at + 3.).await?,
+            "command" => {
+                let status = json!({"name":"ds-dm","options":[{"type":1,"name":"状态"}]});
+                bot.event(personal(707, 2, status), app.at + 1.).await?;
+            }
+            "member" => {
+                let removed = json!({"guild_id":"1","user":{"id":"11"}});
+                bot.event(event("GUILD_MEMBER_REMOVE", removed), app.at + 1.)
+                    .await?;
+            }
+            _ => {
+                bot.event(event("GUILD_DELETE", json!({"id":"1"})), app.at + 1.)
+                    .await?;
+                bot.event(event("GUILD_CREATE", guild(1)), app.at + 2.)
+                    .await?;
+            }
+        }
+        *app.mock.primary.borrow_mut() = None;
+        bot.tick(app.at + 10.).await?;
+        bot.tick(app.at + 15.).await?;
+        bot.drain().await?;
+        assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))), "{cause}");
+        assert!(app.mock.prompts.borrow().is_empty(), "{cause}");
+        assert!(bot.engine.pending(900).is_empty() && outcomes(&app.db)?.is_empty());
+        bot.event(event("MESSAGE_CREATE", dm(514)), app.at + 16.)
+            .await?;
+        assert_eq!(bot.engine.pending(900).len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn checking_status_and_reselecting_the_same_home_preserve_waiting_edits() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
+    *app.mock.primary.borrow_mut() = None;
+    let status = json!({"name":"ds-dm","options":[{"type":1,"name":"状态"}]});
+    bot.event(personal(705, 2, status), app.at + 1.).await?;
+    let same = json!({"name":"ds-dm","options":[{"type":1,"name":"服务器",
+        "options":[{"type":3,"name":"服务器","value":"1"}]}]});
+    bot.event(personal(706, 2, same), app.at + 1.).await?;
+    let edit = json!({"id":"512","channel_id":"900","content":"改后的问题"});
+    bot.event(event("MESSAGE_UPDATE", edit), app.at + 1.)
+        .await?;
+    bot.tick(app.at + 5.).await?;
+    bot.tick(app.at + 10.).await?;
+    bot.drain().await?;
+    let prompts = app.mock.prompts.borrow();
+    assert_eq!(prompts.len(), 1);
+    let text = prompts[0].to_string();
+    assert!(text.contains("改后的问题") && !text.contains("私信问题"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unbound_first_batch_recovers_together_unless_explicitly_cleared() -> Test {
+    for clear in [true, false] {
+        let app = App::new()?;
+        let svc = app.services();
+        let mut r = policy();
+        r.guilds = vec![1];
+        let mut bot = app.online(&svc, r).await?;
+        *app.mock.primary.borrow_mut() = Some(DiscordError {
+            status: Some(503),
+            code: None,
+        });
+        for mid in [512, 513] {
+            bot.event(event("MESSAGE_CREATE", dm(mid)), app.at).await?;
+        }
+        assert!(app.db.dm_home(11)?.is_none());
+        if clear {
+            let mut c = command(706);
+            c["data"] = json!({"name":"ds-dm","options":[{"type":1,"name":"清空"}]});
+            bot.event(event("INTERACTION_CREATE", c), app.at + 1.)
+                .await?;
+        }
+        *app.mock.primary.borrow_mut() = None;
+        bot.tick(app.at + 5.).await?;
+        assert_eq!(bot.engine.pending(900).len(), if clear { 0 } else { 2 });
+        assert_eq!(app.db.dm_home(11)?, (!clear).then_some((1, Some(900))));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unbound_owner_dm_accepts_an_edit_without_an_author_only_in_the_same_channel() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let r = Restrictions {
+        guilds: vec![1],
+        owner: 11,
+        direct_messages: false,
+        ..policy()
+    };
+    let mut bot = app.online(&svc, r).await?.with_owner_dm();
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
+    assert!(app.db.dm_home(11)?.is_none());
+    for edit in [
+        json!({"id":"512","channel_id":"900","content":"主人改过的问题"}),
+        json!({"id":"512","channel_id":"901","content":"其他频道的编辑"}),
+        json!({"id":"512","channel_id":"900","author":{"id":"12"},"content":"他人的编辑"}),
+    ] {
+        bot.event(event("MESSAGE_UPDATE", edit), app.at + 1.)
+            .await?;
+    }
+    *app.mock.primary.borrow_mut() = None;
+    bot.tick(app.at + 5.).await?;
+    let batch = bot.engine.pending(900);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].text, "主人改过的问题");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_dm_ignores_replay_even_after_global_dedup_eviction() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
+    let edit = json!({"id":"512","channel_id":"900","content":"只处理改后的问题"});
+    bot.event(event("MESSAGE_UPDATE", edit), app.at + 1.)
+        .await?;
+    // 其他频道的消息把这条私信挤出了最近 4096 个编号。
+    for start in (10_000..14_100).step_by(100) {
+        let ids: Vec<_> = (start..start + 100).map(|n| n.to_string()).collect();
+        let bulk = json!({"guild_id":"1","channel_id":"100","ids":ids});
+        bot.event(event("MESSAGE_DELETE_BULK", bulk), app.at + 1.)
+            .await?;
+    }
+    *app.mock.primary.borrow_mut() = None;
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at + 1.)
+        .await?;
+    assert!(bot.engine.pending(900).is_empty());
+    bot.tick(app.at + 5.).await?;
+    let batch = bot.engine.pending(900);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].text, "只处理改后的问题");
+    Ok(())
+}

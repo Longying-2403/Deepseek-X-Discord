@@ -19,7 +19,7 @@ use crate::{
 };
 use rusqlite::{Error, Result};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const OUTPUT_CAP: usize = 8000;
 
@@ -56,6 +56,22 @@ pub(super) struct Round {
 }
 
 impl Round {
+    pub(super) fn source_current(&self, id: u64) -> bool {
+        self.lease.batch.current(id)
+    }
+
+    /// 先按模型看到的点名确定发起人，再检查原话。不能转由同轮的其他人授权。
+    pub(super) fn caller(&self, to: Option<i32>) -> Option<&IncomingMessage> {
+        let sid = to
+            .filter(|n| self.targets.contains(n))
+            .or_else(|| self.targets.last().copied())?;
+        self.numbered
+            .iter()
+            .find(|(n, m)| *n == sid && m.trigger && !m.is_bot)
+            .map(|(_, m)| m)
+            .filter(|m| self.source_current(m.message_id))
+    }
+
     pub fn kind(&self) -> &'static str {
         if self.mode == Mode::Mention {
             "mention"
@@ -246,9 +262,18 @@ impl<'a> Engine<'a> {
         let st = &self.channels[&channel];
         let mut conv = self.store.load_conversation(sync.key, sync.guild)?;
         let mut messages = self.store.load_msgmap(sync.key)?;
+        let mut remote = BTreeMap::new();
         if let Some(origin) = sync.origin {
             let origins = self.store.load_msg_origins(sync.key)?;
-            messages.retain(|sid, _| origins.get(sid) == Some(&origin));
+            // 其他频道的短编号只用于追踪撤回，不能被本频道用来引用或提醒。
+            messages.retain(|&sid, &mut mid| match origins.get(&sid) {
+                Some(&source) if source == origin => true,
+                Some(&source) => {
+                    remote.insert(sid, (source as u64, mid as u64));
+                    false
+                }
+                None => false,
+            });
         }
         let batch = &st.queue.messages;
         let skip = batch.len().saturating_sub(ec.max_batch_messages.max(1));
@@ -390,6 +415,20 @@ impl<'a> Engine<'a> {
                 Ok(ChatMessage::new(role, t.content))
             })
             .collect::<Result<Vec<_>>>()?;
+        if !remote.is_empty() {
+            // msgmap 还保留了压缩以前的编号。只监听实际进入这次请求的异地消息。
+            let mut seen = BTreeMap::<u64, HashSet<u64>>::new();
+            for (sid, _) in crate::render::numbered_history(&history, &info.bot_name) {
+                if let Some(&(source, mid)) = sid.and_then(|n| remote.get(&n)) {
+                    seen.entry(source).or_default().insert(mid);
+                }
+            }
+            for (source, ids) in seen {
+                shared
+                    .sources
+                    .push(self.sources.watch_messages(source, ids));
+            }
+        }
         let input = build_messages(system, history, content);
         let key = if mode == Mode::Mention {
             "mention_thinking"
@@ -508,7 +547,7 @@ impl<'a> Engine<'a> {
         )?;
         let st = self.channels.get_mut(&room.id).unwrap();
         st.schedule.defer(&policy, mode, at, (self.roll)());
-        let targets = st.queue.take_triggers(&lease.ids);
+        let targets = st.queue.take_triggers(&lease.batch.ids);
         st.decision = if at < self.paused_until {
             "DeepSeek 暂停中"
         } else {

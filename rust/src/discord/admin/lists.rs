@@ -120,9 +120,7 @@ pub(super) fn reminders(ctx: &Context<'_>, gid: i64) -> Result<String> {
         all.len(),
         ctx.cfg.engine.remind_max_per_server
     )];
-    for (n, r) in all.iter().enumerate() {
-        lines.push(format!("({}) {}", n + 1, reminder_line(r, ctx)));
-    }
+    lines.extend(all.iter().map(|r| reminder_line(r, ctx)));
     lines.push(if all.is_empty() {
         "现在没有。群友叫它时说“明天九点提醒我……”就能设；不想让这里设提醒：`/dsadmin 设置 参数:提醒 值:关`。".into()
     } else {

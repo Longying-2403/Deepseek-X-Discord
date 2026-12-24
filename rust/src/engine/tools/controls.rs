@@ -5,7 +5,6 @@ use super::{
 use crate::{
     actions::{DesktopOp, MusicOp},
     desktop::Hub,
-    models::IncomingMessage,
     prompts as p,
     voice::{Ask, Voice},
 };
@@ -58,17 +57,6 @@ impl Controls {
             grant: Rc::downgrade(&e.settings.controls),
         }
     }
-}
-
-fn caller(round: &Round, to: Option<i32>) -> Option<&IncomingMessage> {
-    let sid = to
-        .filter(|n| round.targets.contains(n))
-        .or_else(|| round.targets.last().copied())?;
-    round
-        .numbered
-        .iter()
-        .find(|(n, m)| *n == sid && m.trigger && !m.is_bot)
-        .map(|(_, m)| m)
 }
 
 const UNCLEAR: &str = "（没有操作电脑。原话没有明确要求对这个目标执行这项操作。若只是在讨论就正常回答，需要操作时请他明确指定一个动作和目标。）";
@@ -148,8 +136,9 @@ async fn desktop(
     let Some(h) = &r.tools.controls.desktop else {
         return p::DESKTOP_OFF.into();
     };
-    let Some(m) =
-        caller(r, to).filter(|m| m.from_owner && m.private && Some(m.author_id) == r.lease.room.dm)
+    let Some(m) = r
+        .caller(to)
+        .filter(|m| m.from_owner && m.private && Some(m.author_id) == r.lease.room.dm)
     else {
         return p::DESKTOP_NOT_OWNER.into();
     };
@@ -194,7 +183,9 @@ async fn desktop(
     }
     let (ok, text) = h
         .run_if(verb, &key, || {
-            r.lease.guard().live() && r.tools.controls.grant.upgrade().is_some()
+            r.lease.guard().live()
+                && r.tools.controls.grant.upgrade().is_some()
+                && r.source_current(m.message_id)
         })
         .await;
     let result = if ok {
@@ -215,7 +206,7 @@ pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<St
     let mut unknown = false;
     for action in actions {
         if let Action::Music { to, op } = action {
-            if let Some(m) = caller(r, *to) {
+            if let Some(m) = r.caller(*to) {
                 music.push(Ask {
                     user: m.author_id,
                     name: m.author_name.clone(),

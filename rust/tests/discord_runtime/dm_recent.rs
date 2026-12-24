@@ -74,6 +74,54 @@ async fn ask(app: &App, bot: &mut Client<'_>, gid: u64) -> Test {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn withdrawing_a_memory_at_the_rest_queue_preserves_the_safe_part() -> Test {
+    for personal in [true, false] {
+        let app = setup()?;
+        let svc = app.services();
+        let cards = CardStore::in_memory()?;
+        let mem = MemoryStore::in_memory()?;
+        app.db.switch_dm(900, 11, 1)?;
+        mem.dm_add(11, NOTE, false, "user", app.at)?;
+        let mut bot = with_memory(&app, &svc, &cards, &mem).await?;
+        app.mock.answer.replace(Some(
+            json!({"actions":[{"type":"reply","messages":[NOTE,"下次见"]}]}),
+        ));
+        bot.event(
+            event("MESSAGE_CREATE", message(700, "<@999> 还记得吗")),
+            now(),
+        )
+        .await?;
+        app.mock
+            .paused
+            .interrupt("before-guild-post", bot.drain())
+            .await?;
+        assert!(latest(&app).contains(NOTE));
+        if personal {
+            bot.engine.edit_dm_memory(11, 1, None, Some(true), now())?;
+        } else {
+            for enabled in [false, true] {
+                bot.engine
+                    .settings
+                    .set(Scope::Guild(1), "dm_memory", &json!(enabled))?;
+                bot.engine.refresh_privacy(now())?;
+            }
+        }
+        app.mock.paused.release.notify_one();
+        bot.drain().await?;
+        let posts = app.mock.sent("/channels/100/messages");
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["content"], "下次见");
+        assert!(
+            app.db
+                .record_turns(100)?
+                .iter()
+                .all(|t| !t.content.to_string().contains(NOTE))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_private_reply_finishing_after_a_new_or_edited_secrecy_request_does_not_restore_old_text()
 -> Test {
     for edit in [false, true] {

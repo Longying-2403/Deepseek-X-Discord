@@ -1,6 +1,10 @@
 //! 网关缓存只作路由和事件合并，历史与私信绑定以 SQLite 为准。
 mod names;
-use super::{id, incoming, rest::Api};
+use super::{
+    admin::{TextAccess, text_access},
+    id, incoming,
+    rest::Api,
+};
 use crate::{
     engine::Engine,
     models::{ChannelInfo, ChannelPlace},
@@ -24,6 +28,7 @@ pub(super) enum GuildQuery<'a> {
     ById(u64),
     ByName(&'a str),
     Suggest { words: &'a str, home: Option<u64> },
+    NextAfter(u64),
 }
 
 #[derive(Default)]
@@ -62,13 +67,36 @@ pub(super) enum Home {
 }
 
 #[derive(Default)]
+pub(super) struct Retry {
+    /// 排队时已有归属的私信只能交给原服。尚未绑定的首批私信可以一起完成首次绑定。
+    pub guild: Option<u64>,
+    pub tries: usize,
+}
+
+pub(super) struct Waiting {
+    pub user: u64,
+    pub channel: u64,
+    pub data: Value,
+    pub due: f64,
+    pub retry: Retry,
+}
+
+#[derive(Default)]
+struct NoticeWindow {
+    location: Rc<()>,
+    // 只有连通说明依赖这份发送权限，不能因此取消同一频道的表情反应。
+    linked: Option<Rc<()>>,
+}
+
+#[derive(Default)]
 pub(super) struct State {
     pub bot: Value,
     pub guilds: BTreeMap<u64, Value>,
     pub channels: HashMap<u64, ChannelPlace>,
-    notice_windows: HashMap<u64, Rc<()>>,
+    notice_windows: HashMap<u64, NoticeWindow>,
     pub users: HashMap<u64, Value>,
     pub homes: HashMap<u64, (u64, u64)>,
+    pub waiting_dms: BTreeMap<u64, Waiting>,
     pub own: Seen,
     pub messages: Seen,
     pub interactions: Seen,
@@ -144,6 +172,7 @@ impl State {
     }
     pub fn forget(&mut self, mid: u64) {
         self.remove_cached(mid);
+        self.waiting_dms.remove(&mid);
         self.messages.insert(mid);
     }
     pub fn merge(&self, mid: u64, patch: &Value) -> Option<Value> {
@@ -209,7 +238,7 @@ impl State {
         self.name_windows
             .retain(|_, marker| Rc::weak_count(marker) > 0);
         self.notice_windows
-            .retain(|_, marker| Rc::weak_count(marker) != 0);
+            .retain(|_, window| Rc::weak_count(&window.location) != 0);
         self.recent.retain(|_, t| *t > now - 86400.);
         self.members.retain(|_, (_, t)| *t > now - 600.);
         self.notices.retain(|_, t| *t > now - 3600.);
@@ -306,7 +335,7 @@ impl State {
     }
     pub fn record_member(&mut self, gid: u64, user: u64, now: f64, ok: Option<bool>) {
         if ok == Some(false) {
-            self.revoke_member_notices(gid, user);
+            self.revoke_member(gid, user);
         }
         self.probes.remove(&(gid, user));
         // 问不到不等于不在：十分钟内确认过的照样算数，和 Python 版一样。
@@ -337,6 +366,13 @@ impl State {
         });
         guilds
     }
+    /// 查看状态和实际换服要考虑相同的候选。先排除原服，再限制核验数量。
+    fn alternatives(&self, e: &Engine<'_>, user: u64, old: Option<u64>) -> Vec<(u64, String)> {
+        let mut ranked = self.ranked(e, user);
+        ranked.retain(|(gid, _)| Some(*gid) != old);
+        ranked
+    }
+
     /// 自动补全可以返回部分已确认的成员结果。按名称换服则必须完整消歧，
     /// 否则一个临时失败就可能选错同名服务器并清空私信记录。
     pub async fn candidates(
@@ -347,6 +383,7 @@ impl State {
         now: f64,
         query: GuildQuery<'_>,
     ) -> Option<Vec<(u64, String)>> {
+        let mut unchecked = false;
         let guilds = match query {
             GuildQuery::ById(gid) => {
                 let Some(g) = self.guilds.get(&gid).filter(|_| dm_open(e, gid)) else {
@@ -369,6 +406,16 @@ impl State {
                 if let Some(pos) = matching.iter().position(|(gid, _)| Some(*gid) == home) {
                     matching[..=pos].rotate_right(1);
                 }
+                matching.truncate(MAX_CANDIDATES);
+                matching
+            }
+            GuildQuery::NextAfter(old) => {
+                let mut matching = self.alternatives(e, user, Some(old));
+                unchecked = matching.len() > MAX_CANDIDATES
+                    || self
+                        .unavailable
+                        .iter()
+                        .any(|&gid| gid != old && dm_open(e, gid));
                 matching.truncate(MAX_CANDIDATES);
                 matching
             }
@@ -396,6 +443,15 @@ impl State {
             }
         })
         .await;
+        if matches!(query, GuildQuery::NextAfter(_)) {
+            // 排在前面的服务器还没查清，就不能断言下次会用哪个。查到首个可用的即可。
+            for (guild, ok) in guilds.into_iter().zip(verified) {
+                if ok? {
+                    return Some(vec![guild]);
+                }
+            }
+            return (!unchecked).then(Vec::new);
+        }
         if !matches!(query, GuildQuery::Suggest { .. }) && verified.contains(&None) {
             return None;
         }
@@ -421,13 +477,14 @@ impl State {
         api: &impl Api,
         e: &mut Engine<'_>,
         db: &Store,
-        user: u64,
-        cid: u64,
+        (user, cid): (u64, u64),
+        retry_in: Option<u64>,
         now: f64,
     ) -> Result<Home> {
         let prev = db.dm_home(user as i64)?;
         let old = prev.map(|(g, _)| g as u64);
-        if prev.is_some_and(|(_, ch)| ch.is_some_and(|c| c != cid as i64))
+        if retry_in.is_some() && retry_in != old
+            || prev.is_some_and(|(_, ch)| ch.is_some_and(|c| c != cid as i64))
             || self.homes.get(&cid).is_some_and(|(u, _)| *u != user)
         {
             return Ok(Home::Nowhere(None));
@@ -447,10 +504,13 @@ impl State {
                 }
             }
         }
+        // 只有新发来的私信可以触发自动换服，不能用等待期间的旧话替用户切换。
+        if chosen.is_none() && retry_in.is_some() {
+            return Ok(Home::Nowhere(None));
+        }
         if chosen.is_none() {
             let mut unsure = !self.unavailable.is_empty();
-            let mut ranked = self.ranked(e, user);
-            ranked.retain(|(g, _)| Some(*g) != old);
+            let mut ranked = self.alternatives(e, user, old);
             ranked.truncate(MAX_CANDIDATES);
             // 几个一组同时问，按最近聊过的先后挑。外层到时限就停，问到的已经记下，下次接着问。
             for group in ranked.chunks(MEMBER_PARALLELISM) {
@@ -490,6 +550,16 @@ impl State {
         }
         if self.homes.insert(cid, (user, gid)) != Some((user, gid)) {
             self.notice_windows.remove(&cid);
+            // 首次绑定后，同一批尚未处理的消息也只能交给这一个服务器。
+            self.waiting_dms.retain(|_, w| {
+                if w.user != user {
+                    return true;
+                }
+                if old.is_none() {
+                    w.retry.guild = Some(gid);
+                }
+                w.channel == cid && w.retry.guild == Some(gid)
+            });
         }
         let mut note = String::new();
         if changed && !first {
@@ -520,17 +590,26 @@ impl State {
         Ok(Home::Bound(gid, (!note.is_empty()).then_some(note)))
     }
 
-    fn revoke_member_notices(&mut self, gid: u64, user: u64) {
+    fn revoke_member(&mut self, gid: u64, user: u64) {
         self.forget_speaker(gid, user);
+        self.waiting_dms
+            .retain(|_, w| w.user != user || w.retry.guild != Some(gid));
         self.notice_windows
             .retain(|cid, _| self.homes.get(cid) != Some(&(user, gid)));
     }
 
     // 通知和提醒没有聊天轮次。仅在目标位置有效且设置未撤回时允许从 REST 队列发出。
     pub fn notice_guard(&mut self, cid: u64, e: &Engine<'_>) -> impl Fn() -> bool + use<> {
-        let place = Rc::downgrade(self.notice_windows.entry(cid).or_default());
+        let place = Rc::downgrade(&self.notice_windows.entry(cid).or_default().location);
         let controls = Rc::downgrade(&e.settings.controls);
         move || place.strong_count() > 0 && controls.strong_count() > 0
+    }
+
+    pub fn link_guard(&mut self, cid: u64, e: &Engine<'_>) -> impl Fn() -> bool + use<> {
+        let valid = self.notice_guard(cid, e);
+        let window = self.notice_windows.entry(cid).or_default();
+        let send = Rc::downgrade(window.linked.get_or_insert_default());
+        move || valid() && send.strong_count() > 0
     }
 
     fn remove_channel(&mut self, cid: u64, e: &mut Engine<'_>) -> Result<()> {
@@ -568,6 +647,14 @@ impl State {
                 e.set_place(cid, p.clone(), name(g))?;
                 if self.channels.get(&cid) != Some(&p) {
                     self.notice_windows.remove(&cid);
+                } else if let Some(window) = self.notice_windows.get_mut(&cid)
+                    && window.linked.is_some()
+                    && matches!(
+                        text_access(g, v),
+                        Some(TextAccess::Hidden | TextAccess::ReadOnly)
+                    )
+                {
+                    window.linked = None;
                 }
                 self.channels.insert(cid, p);
                 stale.remove(&cid);
@@ -594,7 +681,18 @@ impl State {
             self.bot = data["user"].take();
             // 新会话会重新发来每个服务器的快照。到之前先记着频道的位置，等快照到了再对照，
             // 正在进行的回复和还没回答的点名不因为重连丢掉。只清掉已经不在的服务器。
-            self.unavailable = rows(&data["guilds"]).filter_map(|v| id(&v["id"])).collect();
+            let joined: HashSet<_> = rows(&data["guilds"]).filter_map(|v| id(&v["id"])).collect();
+            // 有些服务器没有任何可见频道，或在断线前已暂时不可用，不能靠频道列表判断退服。
+            for &gid in self.guilds.keys().chain(&self.unavailable) {
+                if !joined.contains(&gid) {
+                    e.set_guild(gid, None)?;
+                }
+            }
+            self.members.retain(|&(gid, _), _| joined.contains(&gid));
+            self.recent.retain(|&(gid, _), _| joined.contains(&gid));
+            self.unavailable = joined;
+            self.waiting_dms
+                .retain(|_, w| w.retry.guild.is_none_or(|g| self.unavailable.contains(&g)));
             self.guilds.clear();
             self.probes.clear();
             self.cache.clear();
@@ -603,11 +701,10 @@ impl State {
             self.asked.clear();
             let gone = (self.channels.iter())
                 .filter(|(_, p)| !self.unavailable.contains(&p.guild_id))
-                .map(|(&cid, p)| (cid, p.guild_id))
+                .map(|(&cid, _)| cid)
                 .collect::<Vec<_>>();
-            for (cid, gid) in gone {
+            for cid in gone {
                 self.remove_channel(cid, e)?;
-                e.set_guild(gid, None)?;
             }
             for (&cid, (_, gid)) in &self.homes {
                 if !self.unavailable.contains(gid) {
@@ -644,6 +741,7 @@ impl State {
             "GUILD_DELETE" | "GUILD_CREATE" => {
                 self.unavailable.remove(&gid);
                 self.guilds.remove(&gid);
+                self.waiting_dms.retain(|_, w| w.retry.guild != Some(gid));
                 self.members.retain(|&(g, _), _| g != gid);
                 self.probes.retain(|&(g, _), _| g != gid);
                 for (&cid, &(_, g)) in &self.homes {
@@ -664,8 +762,12 @@ impl State {
                             .and_then(|guild| guild["members"].as_array_mut())
                             .and_then(|v| v.iter_mut().find(|m| id(&m["user"]["id"]) == Some(user)))
                         {
+                            let roles_changed = me["roles"] != data["roles"];
                             me["roles"] = data["roles"].take();
                             me["nick"] = data["nick"].take();
+                            if roles_changed {
+                                return self.refresh(gid, e);
+                            }
                         }
                     }
                 }
@@ -673,7 +775,7 @@ impl State {
             }
             "GUILD_MEMBER_REMOVE" => {
                 if let Some(user) = id(&data["user"]["id"]) {
-                    self.revoke_member_notices(gid, user);
+                    self.revoke_member(gid, user);
                     self.members.remove(&(gid, user));
                     self.probes.remove(&(gid, user));
                     self.suspend_member(e, gid, user);

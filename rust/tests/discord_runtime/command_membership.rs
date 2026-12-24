@@ -5,6 +5,7 @@ use super::*;
 struct Members {
     mock: Mock,
     seen: Rc<RefCell<Vec<u64>>>,
+    missing_through: Rc<Cell<u64>>,
     active: Rc<Cell<usize>>,
     peak: Rc<Cell<usize>>,
     delay_ms: fn(u64) -> u64,
@@ -40,6 +41,12 @@ impl Api for Members {
         {
             return Err(err);
         }
+        if gid <= self.missing_through.get() {
+            return Err(DiscordError {
+                status: Some(404),
+                code: Some(10007),
+            });
+        }
         Ok(json!({"user":{"id":"11"}}))
     }
 
@@ -57,6 +64,7 @@ async fn online<'a>(
     let api = Members {
         mock: app.mock.clone(),
         seen: Default::default(),
+        missing_through: Default::default(),
         active: Default::default(),
         peak: Default::default(),
         delay_ms,
@@ -107,6 +115,12 @@ fn response(app: &App, iid: u64) -> Value {
     app.mock
         .sent(&format!("/interactions/{iid}/test-callback/callback"))
         .remove(0)
+}
+
+fn status(iid: u64) -> Event {
+    let mut state = invoke(iid, 2, None);
+    state.data["data"]["options"] = json!([{"name":"状态","type":1}]);
+    state
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -242,27 +256,165 @@ async fn status_after_leaving_the_server_names_the_next_one_without_switching() 
         status: Some(404),
         code: Some(10007),
     });
-    let mut state = invoke(720, 2, None);
-    state.data["data"]["options"] = json!([{"name":"状态","type":1}]);
-    bot.event(state, app.at).await?;
+    bot.event(status(720), app.at).await?;
     let out = response(&app, 720)["data"]["content"].clone();
     assert_eq!(
         out,
         "⚠️ 你已经不在私信原来用的「测试服 01」里了。下次私信时会改用「测试服 02」，私信记录会清空（也可以用 `/ds-dm 服务器` 自己选）。"
     );
     assert_eq!(probes.seen.borrow()[0], 1);
+    assert_eq!(
+        probes.seen.borrow().iter().filter(|&&gid| gid == 1).count(),
+        1
+    );
     assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
 
     // bot 自己被移出那个服务器：说的是另一个原因。
     bot.event(event("GUILD_DELETE", json!({"id":"1"})), app.at)
         .await?;
-    let mut state = invoke(721, 2, None);
-    state.data["data"]["options"] = json!([{"name":"状态","type":1}]);
-    bot.event(state, app.at).await?;
+    bot.event(status(721), app.at).await?;
     let out = response(&app, 721)["data"]["content"].to_string();
     assert!(
         out.contains("⚠️ 它已经不在私信原来用的那个服务器里了。下次私信时会改用「测试服 02」"),
         "{out}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ce_check_home_lookup_timeout() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, probes) = online(&app, &svc, 2, |gid| if gid == 2 { 5000 } else { 0 }).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(404),
+        code: Some(10007),
+    });
+    bot.event(status(780), app.at).await?;
+    let out = response(&app, 780)["data"]["content"].to_string();
+    assert_eq!(*probes.seen.borrow(), [1, 2]);
+    assert!(
+        out.contains("稍后重试") && !out.contains("现在没有别的"),
+        "超时后：{out}"
+    );
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ce_check_bot_removed_during_disconnect() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, _) = online(&app, &svc, 2, |_| 0).await?;
+    bot.event(event("DISCONNECTED", Value::Null), app.at + 1.)
+        .await?;
+    bot.event(
+        event(
+            "READY",
+            json!({"user":{"id":"999","bot":true},"guilds":[{"id":"2"}]}),
+        ),
+        app.at + 2.,
+    )
+    .await?;
+    bot.event(event("GUILD_CREATE", guild(2)), app.at + 3.)
+        .await?;
+    bot.event(status(781), app.at + 4.).await?;
+    let out = response(&app, 781)["data"]["content"].to_string();
+    assert!(
+        out.contains("它已经不在") && !out.contains("你已经不在"),
+        "重连后：{out}"
+    );
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn status_does_not_skip_an_unverified_higher_ranked_server() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, probes) = online(&app, &svc, 3, |gid| if gid == 2 { 5000 } else { 0 }).await?;
+    probes.missing_through.set(1);
+    bot.event(status(782), app.at).await?;
+    let out = response(&app, 782)["data"]["content"].to_string();
+    assert!(
+        out.contains("稍后重试") && !out.contains("测试服 03"),
+        "{out}"
+    );
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn status_checks_fifty_other_servers_before_concluding_none() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, probes) = online(&app, &svc, 52, |_| 0).await?;
+    probes.missing_through.set(50);
+    bot.event(status(783), app.at).await?;
+    assert!(
+        response(&app, 783)["data"]["content"]
+            .to_string()
+            .contains("测试服 51")
+    );
+    assert_eq!(probes.seen.borrow().len(), 51);
+    probes.missing_through.set(51);
+    bot.event(status(784), app.at).await?;
+    let partial = response(&app, 784)["data"]["content"].to_string();
+    assert!(
+        partial.contains("稍后重试") && !partial.contains("现在没有别的"),
+        "{partial}"
+    );
+    bot.event(event("GUILD_DELETE", json!({"id":"52"})), app.at)
+        .await?;
+    bot.event(status(785), app.at).await?;
+    let complete = response(&app, 785)["data"]["content"].to_string();
+    assert!(complete.contains("现在没有别的"), "{complete}");
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unavailable_servers_need_a_snapshot_or_an_explicit_removal() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, probes) = online(&app, &svc, 2, |_| 0).await?;
+    probes.missing_through.set(1);
+    let unavailable = |gid: u64| {
+        event(
+            "GUILD_DELETE",
+            json!({"id":gid.to_string(),"unavailable":true}),
+        )
+    };
+    bot.event(unavailable(2), app.at).await?;
+    bot.event(status(786), app.at).await?;
+    assert!(
+        response(&app, 786)["data"]["content"]
+            .to_string()
+            .contains("稍后重试")
+    );
+    bot.event(unavailable(1), app.at).await?;
+    bot.event(event("DISCONNECTED", Value::Null), app.at)
+        .await?;
+    bot.event(
+        event(
+            "READY",
+            json!({"user":{"id":"999","bot":true},"guilds":[{"id":"2"}]}),
+        ),
+        app.at,
+    )
+    .await?;
+    bot.event(event("GUILD_CREATE", guild(2)), app.at).await?;
+    bot.event(status(787), app.at).await?;
+    let out = response(&app, 787)["data"]["content"].to_string();
+    assert!(
+        out.contains("它已经不在") && !out.contains("你已经不在"),
+        "{out}"
+    );
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
     Ok(())
 }

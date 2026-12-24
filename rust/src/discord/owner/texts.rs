@@ -1,8 +1,10 @@
 //! 连组、退组、连通、断开：办之前说清楚会怎样，办完说结果。和 Python 版说的一样。
-use super::{Guilds, enabled, guild_list, guild_name, locate, notice_label};
+use super::{
+    Guilds, NoticeStatus, NoticeTarget, TextAccess, guild_list, guild_name, locate, notice_label,
+};
 use crate::{
     config::AppConfig,
-    discord::{admin::may_talk, commands::Context, id},
+    discord::commands::Context,
     engine::Engine,
     settings::Context as Target,
     store::{
@@ -263,6 +265,35 @@ pub(super) fn blocked(db: &Store, guilds: &Guilds, cid: u64) -> Result<Option<St
     })
 }
 
+pub(super) fn preview_notices(targets: &[NoticeTarget], connecting: bool) -> Vec<String> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut notes: Vec<_> = targets.iter().filter_map(|target| {
+        let name = &target.label;
+        let note = match target.status {
+            NoticeStatus::Disabled if connecting =>
+                format!("{name}没开“允许回应”，bot 目前不会处理那里的新消息，也不会发送连通说明。"),
+            NoticeStatus::Public(Some(TextAccess::ReadOnly)) if connecting =>
+                format!("{name}是只读频道。bot 能看到发言，内容仍会进入共用聊天记录，其他频道的回答可能引用这些内容。bot 无法在这里回复或发送连通说明，请手动告知频道成员。"),
+            NoticeStatus::Public(None) if connecting =>
+                format!("暂时无法确认 bot 在{name}的权限。能看到的发言仍可能进入共用聊天记录，发送说明也可能失败。"),
+            NoticeStatus::Public(None) =>
+                format!("暂时无法确认 bot 在{name}的权限，会尝试发送断开说明。"),
+            status => format!("{name}不会收到说明（{}）。", status.skip_reason()?),
+        };
+        Some(format!("⚠️ {note}"))
+    }).collect();
+    let plan = match (notes.is_empty(), connecting) {
+        (false, _) => "- bot 只会尝试在仍公开、允许回应且能发消息的频道发送说明。",
+        (true, true) if targets.len() > 2 => "- 组里的频道会收到说明。",
+        (true, true) => "- bot 会在这几个频道各发一条说明，让大家知道连通了。",
+        (true, false) => "- bot 会在相关的频道各发一条说明。",
+    };
+    notes.insert(0, plan.to_owned());
+    notes
+}
+
 /// members 是已经连通的那些，还没有组时是空的。
 pub(super) fn connect(
     e: &Engine<'_>,
@@ -284,7 +315,7 @@ pub(super) fn connect(
             group_name(group),
             names.join("、")
         ));
-        lines.push(format!("- {newcomer}也会看到组里已经共用的记录（更早的摘要、已经断开的频道连通期间说过的也算）；组里的频道会收到说明。"));
+        lines.push(format!("- {newcomer}也会看到组里已经共用的记录（更早的摘要、已经断开的频道连通期间说过的也算）。"));
         let before = servers(guilds, members);
         let joined = servers(guilds, &[new]);
         let after: BTreeSet<_> = before.union(&joined).copied().collect();
@@ -314,28 +345,10 @@ pub(super) fn connect(
         "- 连通以后几个频道共用一份聊天记录：在哪个频道叫它，它都知道别的频道在聊什么（记录里写明是哪个服务器、哪个频道的）。它只在被叫（或者主动发言）的那个频道说话，不会跑到别的频道去。",
         "- 连通之前各频道的旧聊天不给别的频道看（每个频道自己还记得）；私信记忆不带进来。",
         "- 人设、设置、预算还是各管各的；@ 人只认那个服务器里的人。",
-        "- bot 会在这几个频道各发一条说明，让大家知道连通了。",
         "- 以后断开时，每个频道留下连通期间自己这边的聊天。",
         "- ⚠️ 连通是 Beta 功能。共用的记录长得快，压缩得也勤，费用会比各聊各的高一些。还没备份过的话，最好先备份 `data/` 文件夹。",
     ] {
         lines.push(text.to_owned());
-    }
-    for cid in pair {
-        let Some(place) = locate(guilds, cid) else {
-            continue;
-        };
-        if !enabled(e, cid, &place) {
-            lines.push(format!("⚠️ {}没开“允许回应”：bot 看不到那里的消息（先在那个服务器用 `/dsadmin 区域 允许` 打开）。", label(cid)?));
-        }
-        let guild = &guilds[&place.guild_id];
-        let mut channels = guild["channels"].as_array().into_iter().flatten();
-        let silent = |ch: &Value| may_talk(guild, ch) == Some(false);
-        if channels.any(|ch| id(&ch["id"]) == Some(cid) && silent(ch)) {
-            lines.push(format!(
-                "⚠️ bot 在{}没有看消息、发消息的权限：连了也听不到、回不了。",
-                label(cid)?
-            ));
-        }
     }
     Ok(lines.join("\n"))
 }
@@ -375,7 +388,6 @@ pub(super) fn disconnect(
         let names = (rest.iter().map(|&c| label(c))).collect::<Result<Vec<_>>>()?;
         lines.push(format!("- 组里还剩{}，照样共用（{me}连通期间说过的，它们还记得；要让它们也忘掉，在{me}用 `/dsadmin 清空记忆`）。", names.join("、")));
     }
-    lines.push("- bot 会在相关的频道各发一条说明。".into());
     Ok(lines.join("\n"))
 }
 

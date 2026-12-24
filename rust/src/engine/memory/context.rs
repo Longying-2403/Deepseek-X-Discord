@@ -43,10 +43,10 @@ fn dm_key(m: &DmMemory) -> (i64, f64, &str) {
     (m.no, m.updated_at, &m.text)
 }
 
-pub(super) fn attached(store: &Store, channel: i64) -> Result<Vec<(i64, i64)>> {
+pub(super) fn attached(store: &Store, channel: i64) -> Result<Vec<(i64, i64, String)>> {
     store.connection().prepare_cached(
-        "SELECT turn_id, user_id FROM dm_memory_attached WHERE channel_id=? ORDER BY turn_id,user_id"
-    )?.query_map([channel], |row|Ok((row.get(0)?,row.get(1)?)))?.collect()
+        "SELECT turn_id, user_id, name FROM dm_memory_attached WHERE channel_id=? ORDER BY turn_id,user_id"
+    )?.query_map([channel], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect()
 }
 
 impl Snapshot {
@@ -352,14 +352,21 @@ impl MemoryRound {
         &mut self,
         env: Env<'_>,
         shown: &Shown,
-        oldest: Option<i64>,
+        conv: &crate::store::chat::Conversation,
         numbered: &[(i32, IncomingMessage)],
     ) -> Result<()> {
         if env.synced || env.dm.is_some() || !self.snapshot.dm_on {
             return Ok(());
         }
+        let oldest = conv.turns.first().map(|t| t.id);
         self.attached = attached(env.store, env.channel)?;
-        for &(_, uid) in &self.attached {
+        for &(turn, uid, ref name) in &self.attached {
+            if let Ok(i) = conv.turns.binary_search_by_key(&turn, |t| t.id)
+                && let Some(texts) =
+                    crate::engine::privacy::attached_texts(&conv.turns[i].content, name)
+            {
+                self.history_dm.entry(uid).or_default().extend(texts);
+            }
             if !self.sources.contains_key(&uid) {
                 self.sources
                     .insert(uid, self.snapshot.public_memory(env, uid)?);

@@ -10,7 +10,7 @@ use super::{
     id, incoming,
     owner::Owner,
     rest::{Api, DiscordError},
-    state::{Home, State},
+    state::{Home, Retry, State, Waiting},
 };
 use crate::{
     config::AppConfig,
@@ -61,14 +61,6 @@ const DM_RETRIES: [f64; 4] = [2., 5., 15., 60.];
 const ASK_WAIT: Duration = Duration::from_millis(1500);
 const MAX_FAILURES: u32 = 20;
 
-struct Waiting {
-    channel: u64,
-    message: u64,
-    data: Value,
-    due: f64,
-    tries: usize,
-}
-
 pub struct Bot<'a, A: Api, H: Http> {
     pub engine: Engine<'a>,
     db: &'a Store,
@@ -92,7 +84,6 @@ pub struct Bot<'a, A: Api, H: Http> {
     active: HashSet<u64>,
     /// 等对方把话说完的频道，到点就看一次，不等下一次定时检查。
     wakes: HashMap<u64, f64>,
-    waiting_dms: Vec<Waiting>,
     admin: Admin,
     owner: Owner,
     announcing: bool,
@@ -136,7 +127,6 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             logged_ready: false,
             active: HashSet::new(),
             wakes: HashMap::new(),
-            waiting_dms: Vec::new(),
             admin: Admin::default(),
             owner: Owner::default(),
             announcing: false,
@@ -241,7 +231,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             if *stop.borrow() || !valid() {
                 return Ok(Done::Sent(None));
             }
-            let result = delivery::send_checked(&api, cid, out, &Default::default(), &[], || {
+            let result = delivery::send_checked(&api, cid, out, &Default::default(), &[], |_| {
                 !*stop.borrow() && valid()
             })
             .await;
@@ -301,8 +291,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         let me = id(&self.state.bot["id"]);
         match kind.as_str() {
-            "MESSAGE_CREATE" => self.message(data, false, at, 0).await?,
-            "MESSAGE_UPDATE" => self.message(data, true, at, 0).await?,
+            "MESSAGE_CREATE" => self.message(data, false, at, Retry::default()).await?,
+            "MESSAGE_UPDATE" => self.message(data, true, at, Retry::default()).await?,
             "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" => {
                 // 归档的帖子不在快照里，那里删掉的消息也要从记录里去掉。
                 let Some(cid) = cid else { return Ok(()) };
@@ -326,7 +316,6 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 for &mid in &ids {
                     self.state.forget(mid);
                 }
-                self.waiting_dms.retain(|w| !ids.contains(&w.message));
                 self.engine.handle_delete(cid, &ids)?;
             }
             "TYPING_START" => {
@@ -431,13 +420,30 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         Ok(())
     }
-    async fn message(&mut self, mut data: Value, edit: bool, at: f64, tries: usize) -> Result<()> {
+    async fn message(&mut self, mut data: Value, edit: bool, at: f64, retry: Retry) -> Result<()> {
         let me = id(&self.state.bot["id"]);
         let gid = id(&data["guild_id"]);
         // Discord 的补发先于 RESUMED。允许入库和撤回，恢复后再驱动发送。
         let (Some(_), Some(cid), Some(mid)) = (me, id(&data["channel_id"]), id(&data["id"])) else {
             return Ok(());
         };
+        // 等待项已经核过私信入口。首次绑定前，局部编辑可能既没带作者，也查不到归属。
+        // 网关补发的原消息即使已挤出最近的去重记录，也不能覆盖编辑或提前触发处理。
+        if let Some(w) = self.state.waiting_dms.get_mut(&mid) {
+            if gid.is_none()
+                && w.channel == cid
+                && !self.state.channels.contains_key(&cid)
+                && data
+                    .get("author")
+                    .is_none_or(|a| id(&a["id"]) == Some(w.user))
+            {
+                self.state.messages.insert(mid);
+                if edit && let (Some(old), Some(new)) = (w.data.as_object_mut(), data.as_object()) {
+                    old.extend(new.clone());
+                }
+            }
+            return Ok(());
+        }
         if let Some(g) = gid
             && self.accepts_channel(cid)
         {
@@ -460,13 +466,6 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             return Ok(());
         }
         if edit {
-            if let Some(w) = self.waiting_dms.iter_mut().find(|w| w.message == mid) {
-                // 还在等着确认成员的私信：直接换成新的内容。
-                if let (Some(old), Some(new)) = (w.data.as_object_mut(), data.as_object()) {
-                    old.extend(new.clone());
-                }
-                return Ok(());
-            }
             if let Some(full) = self.state.merge(mid, &data) {
                 data = full;
             } else if data.get("content").is_none() || data.get("author").is_none() {
@@ -520,7 +519,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     .filter(|h| h.0 == user)
                     .map(|h| h.1)
             } else {
-                match self.dm_home(user, cid, &data, at, tries).await? {
+                match self.dm_home(user, cid, &data, at, retry).await? {
                     Some(home) => home,
                     None => return Ok(()),
                 }
@@ -580,24 +579,32 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         cid: u64,
         data: &Value,
         at: f64,
-        tries: usize,
+        mut retry: Retry,
     ) -> Result<Option<Option<u64>>> {
         let Some(mid) = id(&data["id"]) else {
             return Ok(None);
         };
         // 前面还有没确认完的：跟在它后面，不另外去问。
-        if let Some(due) = (self.waiting_dms.iter())
-            .filter(|w| w.channel == cid && w.message < mid)
-            .map(|w| w.due)
+        if let Some(due) = self
+            .state
+            .waiting_dms
+            .range(..mid)
+            .filter(|(_, w)| w.channel == cid)
+            .map(|(_, w)| w.due)
             .reduce(f64::max)
         {
-            self.wait_for_home(cid, mid, data, due, tries);
+            self.wait_for_home((user, cid), mid, data, at, due, retry)?;
             return Ok(None);
         }
         let home = {
-            let bind = self
-                .state
-                .bind(&self.api, &mut self.engine, self.db, user, cid, at);
+            let bind = self.state.bind(
+                &self.api,
+                &mut self.engine,
+                self.db,
+                (user, cid),
+                retry.guild,
+                at,
+            );
             match tokio::time::timeout(ASK_WAIT, bind).await {
                 Ok(home) => home?,
                 Err(_) => Home::Unsure,
@@ -607,8 +614,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             Home::Bound(gid, note) => (Some(gid), note),
             Home::Nowhere(note) => (None, note),
             Home::Unsure => {
-                if let Some(wait) = DM_RETRIES.get(tries) {
-                    self.wait_for_home(cid, mid, data, at + wait, tries + 1);
+                if let Some(wait) = DM_RETRIES.get(retry.tries) {
+                    retry.tries += 1;
+                    self.wait_for_home((user, cid), mid, data, at, at + wait, retry)?;
                 }
                 return Ok(None);
             }
@@ -639,25 +647,51 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         Ok(Some(chosen))
     }
 
-    fn wait_for_home(&mut self, channel: u64, message: u64, data: &Value, due: f64, tries: usize) {
-        self.state.messages.remove(message);
-        self.waiting_dms.push(Waiting {
-            channel,
+    fn wait_for_home(
+        &mut self,
+        (user, channel): (u64, u64),
+        message: u64,
+        data: &Value,
+        at: f64,
+        due: f64,
+        mut retry: Retry,
+    ) -> Result<()> {
+        if retry.guild.is_none() {
+            retry.guild = self.db.dm_home(user as i64)?.map(|(g, _)| g as u64);
+        }
+        // 已确认退服、但还没查到替代服务器时，也不能把原话重新排回旧服。
+        if let Some(gid) = retry.guild
+            && self.state.cached_member(gid, user, at) == Some(false)
+        {
+            return Ok(());
+        }
+        self.state.waiting_dms.insert(
             message,
-            data: data.clone(),
-            due,
-            tries,
-        });
+            Waiting {
+                user,
+                channel,
+                data: data.clone(),
+                due,
+                retry,
+            },
+        );
+        Ok(())
     }
 
     async fn retry_dms(&mut self, at: f64) -> Result<()> {
-        let (mut due, rest): (Vec<_>, _) = std::mem::take(&mut self.waiting_dms)
-            .into_iter()
-            .partition(|w| w.due <= at);
-        due.sort_by_key(|w| w.message);
-        self.waiting_dms = rest;
-        for w in due {
-            self.message(w.data, false, at, w.tries).await?;
+        // 按消息编号依次取。前一条确认退服时，同批后续消息也应立即失效。
+        let due = self
+            .state
+            .waiting_dms
+            .iter()
+            .filter_map(|(&mid, w)| (w.due <= at).then_some(mid))
+            .collect::<Vec<_>>();
+        for mid in due {
+            if let Some(w) = self.state.waiting_dms.remove(&mid) {
+                // 排队期间保留去重标记，只有真正重试时才放行。
+                self.state.messages.remove(mid);
+                self.message(w.data, false, at, w.retry).await?;
+            }
         }
         Ok(())
     }

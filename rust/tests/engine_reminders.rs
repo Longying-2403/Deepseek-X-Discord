@@ -3,7 +3,7 @@ use dsbot::{
     actions::{Action, parse_actions},
     config::AppConfig,
     engine::{Engine, Step, reminders::*},
-    models::{ChannelInfo, IncomingMessage},
+    models::{ChannelInfo, Completion, IncomingMessage},
     store::{Store, reminders::ReminderScope},
 };
 use serde_json::{Value, json};
@@ -368,6 +368,51 @@ fn resolve_exact_targets_and_never_leak_private_reminders() -> Test {
     assert_eq!(dispatch.text, "⏰ 提醒：开会");
     assert!(task.finish(Outcome::Rejected, NINE)?.is_none());
     assert_eq!(db.reminder(dm)?.unwrap().status, "failed");
+    Ok(())
+}
+
+#[test]
+fn reminders_stay_bound_to_the_original_call_in_a_shared_round() -> Test {
+    for (to, deleted, owner) in [
+        (Some(2), false, None),
+        (Some(2), true, None),
+        (None, true, None),
+        (Some(1), true, Some(11)),
+    ] {
+        let db = Store::in_memory()?;
+        let cfg = AppConfig::default();
+        let mut e = Engine::new(&db, &cfg, None)?;
+        let (_, mut first) = messages().pop().unwrap();
+        first.text = "提醒我开会".into();
+        let mut second = IncomingMessage {
+            message_id: 102,
+            author_id: 22,
+            author_name: "小红".into(),
+            ..first.clone()
+        };
+        e.handle_message(first, NOW)?;
+        e.handle_message(second.clone(), NOW)?;
+        let Step::Request(req) = e.start(100, &ChannelInfo::default(), NOW)? else {
+            panic!("没有收到两人的点名")
+        };
+        if deleted {
+            e.handle_delete(100, &[102])?;
+        } else {
+            second.text = "不用提醒了".into();
+            e.handle_edit(second, true, NOW + 1.)?;
+        }
+        let action = json!({"type":"remind","to":to,"text":"开会","minutes":10});
+        let output = Completion {
+            content: json!({"actions":[action]}).to_string(),
+            ..Default::default()
+        };
+        let _ = e.finish(req, Ok(output), NOW + 2.)?;
+        assert_eq!(
+            db.reminder(1)?.map(|r| r.owner_id),
+            owner,
+            "{to:?} {deleted}"
+        );
+    }
     Ok(())
 }
 

@@ -4,6 +4,12 @@
 
 ## 未发布 · Unreleased
 
+- **Rust 版提醒编号**。`/dsadmin` 和 `/ds-dm` 的提醒按到期时间排列。查看、自动补全和取消时都用同一个固定编号，顺序变化也不会取消错条目。
+- **Rust 版频道连通**。连通前会说明只读频道的发言仍会进入共用记录。连通或断开时，主人能看到哪些频道跳过了通知、哪些发送失败、哪些还不能确认送达。
+- **Rust 版私信和总览**。成员查询没完成时，`/ds-dm 状态` 会提示稍后重试。重连后能区分 Bot 被移除和用户退服。`/dsowner 总览` 按服务器分页，每页顶部保留合计和模型暂停警告。
+- **Rust 版的撤回和重试**。原指令被编辑或删除后，不再按旧话操作桌面、改人设或设置提醒。清空私信、换服或确认退服后，等待成员验证的旧私信会失效。
+- **Rust 版的隐私和历史**。发送前复查私信记忆和连通频道的消息来源，后台整理也会跳过已撤回的内容。Discord 重试前再次核对授权，回执不明的消息不会作为新消息重新排队。
+- **长回复**。Rust 和 Python 在修补被截断的输出时只保留完整的回复文字，避免因缺少范围等字段而误执行操作。
 - 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的 1～5 条回复和 3.0.7 的长回复修复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
 - **Rust 版：B 站点歌**。和 Python 版用同一份点歌代码，`/ds-music` 和聊天里点歌都能用。去掉了只能放本地文件、只能在一个频道用的旧做法，`DSBOT_MUSIC_DIR` 等四个环境变量不再使用。
 - **Rust 版：不再漏回**。以前有人改错字、删旧消息、别的频道记了记忆，或任何服务器改了设置，正在进行的回复都会作废，之后也不补。现在只有和这一轮有关的变化才作废，作废了会重新回答。
@@ -11,6 +17,12 @@
 - **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
 - **Rust 版：命令的回复补上提醒和数字**。比如长期记忆记了几条、满没满，这里关着发图时表情包不会发，主动私信多久找你一次、为什么现在发不了，余额不足时 `/dsowner 总览` 会说，连组和连通之前说清楚会怎样。
 - **Rust 版部署**：`docker-compose.rust.yml` 多了 KILL 权限，用来停掉超时的解析进程。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。
+- **Rust reminders.** Both `/dsadmin` and `/ds-dm` show the same reminder ID in lists, autocomplete and cancellation receipts, even when the order by due time changes.
+- **Rust channel links.** The preview explains that messages from read-only channels still enter shared history. Link and unlink receipts distinguish skipped notices, rejected messages and unconfirmed delivery.
+- **Rust DMs and spending.** Incomplete membership checks prompt a retry. After reconnecting, DM status distinguishes the bot's removal from the user's departure. Every spending overview page shows the total and any model pause warning at the top.
+- **Rust command and DM handling.** Editing or deleting a request revokes pending desktop commands, persona changes and reminders. Clearing a DM, changing its server or leaving that server discards messages still waiting for membership checks.
+- **Rust privacy and retries.** The bot rechecks DM memories and linked messages before delivery. Background reviews skip withdrawn content. Discord retries recheck authorization and avoid requeuing a message as new when delivery is uncertain.
+- **Long replies.** Both editions recover only complete reply text from truncated JSON so missing fields cannot change the scope of an operation.
 - This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5, flexible replies from 3.0.6 and the fix for cut-off long replies from 3.0.7. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
 - **Rust: music from Bilibili**, using the same code as the Python edition, through `/ds-music` or in chat. The local-library player and its four `DSBOT_MUSIC_*` variables are gone.
 - **Rust: replies are no longer dropped.** An edit, a deletion, a memory saved in another channel or a setting changed in any server used to cancel every reply in progress for good. Now only a change that affects the round cancels it, and the round is then answered again.

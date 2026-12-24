@@ -57,6 +57,13 @@ impl fmt::Display for DiscordError {
 }
 impl std::error::Error for DiscordError {}
 
+/// 本次检查被拒绝时，是否仍能确定消息没有送达。429 不会消除更早的未知结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    Unsent,
+    Uncertain,
+}
+
 /// path 是相对 /api/v10 的路径，包含开头的斜杠。仅调用方持有原始网关事件和密钥。
 #[allow(async_fn_in_trait)]
 pub trait Api: Clone {
@@ -80,9 +87,9 @@ pub trait Api: Clone {
         method: &str,
         path: &str,
         body: Option<Value>,
-        valid: impl Fn() -> bool,
+        valid: impl Fn(Submission) -> bool,
     ) -> Result<Value, DiscordError> {
-        if !valid() {
+        if !valid(Submission::Unsent) {
             return Err(DiscordError::default());
         }
         self.call(method, path, body).await
@@ -93,9 +100,9 @@ pub trait Api: Clone {
         body: Value,
         filename: &str,
         bytes: Vec<u8>,
-        valid: impl Fn() -> bool,
+        valid: impl Fn(Submission) -> bool,
     ) -> Result<Value, DiscordError> {
-        if !valid() {
+        if !valid(Submission::Unsent) {
             return Err(DiscordError::default());
         }
         self.upload(path, body, filename, bytes).await
@@ -196,9 +203,9 @@ impl Rest {
         path: &str,
         mut body: Option<Value>,
         file: Option<(&str, Vec<u8>)>,
-        valid: impl Fn() -> bool,
+        valid: impl Fn(Submission) -> bool,
     ) -> Result<Value, DiscordError> {
-        if !valid() {
+        if !valid(Submission::Unsent) {
             return Err(DiscordError::default());
         }
         let url = endpoint(path)?;
@@ -232,8 +239,18 @@ impl Rest {
                 (None, None) => request,
             };
             // 每个路由单独排队。等待限流时可能收到撤回或换服，提交之前再核对一次。
-            let slot = self.limits.acquire(&route).await?;
-            if uncertain == 0 && !valid() {
+            let slot = match self.limits.acquire(&route).await {
+                Ok(slot) => slot,
+                // 本地等不及限流也只能证明这一次没发，无法断定上一次没有送达。
+                Err(_) if uncertain != 0 => return Err(DiscordError::default()),
+                Err(error) => return Err(error),
+            };
+            let state = if uncertain == 0 {
+                Submission::Unsent
+            } else {
+                Submission::Uncertain
+            };
+            if !valid(state) {
                 return Err(DiscordError::default());
             }
             let (status, error) = match request.send().await {
@@ -265,6 +282,10 @@ impl Rest {
             }
             let lost = status.is_none_or(|s| s.is_server_error());
             if !lost || !repeatable || uncertain >= MAX_UNCERTAIN {
+                // 已经可能送达，后续拒绝不能让提醒回退到另一个收件位置。
+                if uncertain != 0 && error.rejected() {
+                    return Err(DiscordError::default());
+                }
                 return Err(error);
             }
             tokio::time::sleep(RETRY_AFTER * (1 + 2 * uncertain)).await;
@@ -293,14 +314,14 @@ impl Api for Rest {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, DiscordError> {
-        self.call_checked(method, path, body, || true).await
+        self.call_checked(method, path, body, |_| true).await
     }
     async fn call_checked(
         &self,
         method: &str,
         path: &str,
         body: Option<Value>,
-        valid: impl Fn() -> bool,
+        valid: impl Fn(Submission) -> bool,
     ) -> Result<Value, DiscordError> {
         let method = match method {
             "GET" => Method::GET,
@@ -319,7 +340,7 @@ impl Api for Rest {
         filename: &str,
         bytes: Vec<u8>,
     ) -> Result<Value, DiscordError> {
-        self.upload_checked(path, body, filename, bytes, || true)
+        self.upload_checked(path, body, filename, bytes, |_| true)
             .await
     }
     async fn upload_checked(
@@ -328,7 +349,7 @@ impl Api for Rest {
         body: Value,
         filename: &str,
         bytes: Vec<u8>,
-        valid: impl Fn() -> bool,
+        valid: impl Fn(Submission) -> bool,
     ) -> Result<Value, DiscordError> {
         if filename.is_empty()
             || filename.len() > 255

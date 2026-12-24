@@ -10,6 +10,7 @@ use crate::{
 };
 use rusqlite::{Error, Result};
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet, VecDeque},
     rc::{Rc, Weak},
 };
@@ -120,6 +121,26 @@ impl Queue {
     }
 }
 
+/// 普通对话可以继续，已修改或撤回的原话则不能再授权操作。改回原文也不恢复授权。
+pub(super) struct Batch {
+    pub ids: HashSet<u64>,
+    changed: RefCell<HashSet<u64>>,
+    pub cross_server: bool,
+    pub dm_revoked: Cell<bool>,
+}
+
+impl Batch {
+    fn revoke(&self, id: u64) {
+        if self.ids.contains(&id) {
+            self.changed.borrow_mut().insert(id);
+        }
+    }
+
+    pub fn current(&self, id: u64) -> bool {
+        self.ids.contains(&id) && !self.changed.borrow().contains(&id)
+    }
+}
+
 pub(super) struct Channel {
     pub room: Room,
     pub queue: Queue,
@@ -136,7 +157,7 @@ pub(super) struct Channel {
     pub last_upload_failed: bool,
     pub media_blocked_until: f64,
     // 请求和待发送的动作独占同一个频道，意外取消时弱引用自动失效。
-    pub busy: Weak<HashSet<u64>>,
+    pub busy: Weak<Batch>,
     window: Rc<()>,
     place: Rc<()>,
     // 模型还没答完，这一轮的消息就被改了、删了（None）：模型看到的是旧的，写进记录后再改。
@@ -177,18 +198,24 @@ impl Channel {
     }
 
     pub fn reserve(&mut self, access: super::privacy::Access) -> Lease {
-        let ids = Rc::new(self.queue.messages.iter().map(|m| m.message_id).collect());
-        self.busy = Rc::downgrade(&ids);
+        let batch = Rc::new(Batch {
+            ids: self.queue.messages.iter().map(|m| m.message_id).collect(),
+            changed: RefCell::default(),
+            cross_server: access.cross_server(),
+            dm_revoked: Cell::new(false),
+        });
+        self.busy = Rc::downgrade(&batch);
         self.window = Rc::new(());
         self.fixes.clear();
         Lease {
+            reply_turn: None,
             window: Rc::downgrade(&self.window),
             place: super::privacy::Revision::of(&self.place),
             people: Vec::new(),
             room: self.room,
             access: Box::new(access),
             sources: Vec::new(),
-            ids,
+            batch,
         }
     }
 
@@ -212,7 +239,7 @@ impl Channel {
             .queue
             .messages
             .iter()
-            .filter(|m| m.trigger && batch.contains(&m.message_id))
+            .filter(|m| m.trigger && batch.ids.contains(&m.message_id))
             .peekable();
         calls.peek().is_some() && calls.all(|m| ids.contains(&m.message_id))
     }
@@ -234,6 +261,8 @@ impl Channel {
 }
 
 pub(super) struct Lease {
+    /// 本轮最后一条助手记录。撤回只改这一条，即使有工具步骤或别的频道已经续写。
+    pub reply_turn: Option<i64>,
     window: Weak<()>,
     place: super::privacy::Revision,
     pub room: Room,
@@ -241,7 +270,7 @@ pub(super) struct Lease {
     pub people: Vec<(super::privacy::Revision, Vec<String>)>,
     pub access: Box<super::privacy::Access>,
     pub sources: Vec<super::privacy::Revision>,
-    pub ids: Rc<HashSet<u64>>,
+    pub batch: Rc<Batch>,
 }
 
 /// 跨越等待点后使用，不借用引擎，也不延长频道、隐私或设置授权的寿命。
@@ -303,13 +332,29 @@ impl Lease {
         guard
     }
 
+    /// 已选好一段待发消息。等待 REST 时有人撤回或设置变化，回到引擎重新筛选。
+    pub fn submission_guard(&self, st: &Channel, settings: &Rc<()>) -> DispatchGuard {
+        let mut guard = self.delivery_guard();
+        if !self.people.is_empty() {
+            guard.settings = Some(super::privacy::Revision::of(settings));
+            guard.sources.push(super::privacy::Revision::of(&st.place));
+            guard.sources.extend(
+                self.people
+                    .iter()
+                    .filter(|(t, _)| t.live())
+                    .map(|(t, _)| t.clone()),
+            );
+        }
+        guard
+    }
+
     /// 频道换了分类仍算同一处，设置变没变另外比较。
     pub fn matches(&self, st: &Channel) -> bool {
         (self.room.id, self.room.guild, self.room.dm) == (st.room.id, st.room.guild, st.room.dm)
             && st
                 .busy
                 .upgrade()
-                .is_some_and(|ids| Rc::ptr_eq(&ids, &self.ids))
+                .is_some_and(|batch| Rc::ptr_eq(&batch, &self.batch))
     }
 }
 
@@ -571,8 +616,8 @@ impl Engine<'_> {
     /// 只消费该轮的触发，保留网关补发的新点名和用户后来编辑过的消息。
     pub(crate) fn expire_session(&mut self) {
         for st in self.channels.values_mut() {
-            if let Some(ids) = st.busy.upgrade() {
-                st.queue.take_triggers(&ids);
+            if let Some(batch) = st.busy.upgrade() {
+                st.queue.take_triggers(&batch.ids);
                 st.invalidate();
             }
         }
@@ -640,6 +685,7 @@ impl Engine<'_> {
             if st.room.guild != room.guild || st.room.dm != room.dm || st.deleted.contains(&mid) {
                 return Ok(());
             }
+            let batch = st.busy.upgrade().filter(|b| b.ids.contains(&mid));
             if let Some(m) = st.queue.messages.iter_mut().find(|m| m.message_id == mid) {
                 if update.author_id != m.author_id || update.is_bot != m.is_bot {
                     return Ok(());
@@ -671,10 +717,20 @@ impl Engine<'_> {
                             .limiter
                             .allow((room.guild, m.author_id), limit as usize, 60., at);
                 }
-                if !m.is_bot && st.busy.upgrade().is_some_and(|ids| ids.contains(&mid)) {
+                if !m.is_bot
+                    && let Some(batch) = batch
+                {
+                    batch.revoke(mid);
                     st.fixes.insert(mid, Some(Box::new(m.clone())));
                 }
                 return Ok(());
+            }
+            // 等待期间原消息可能已经从限长队列淘汰，仍要让在途操作失效。
+            if edited
+                && !update.is_bot
+                && let Some(batch) = batch
+            {
+                batch.revoke(mid);
             }
         }
         let keys = self.store.message_keys(&[sql_id(mid)?])?;
@@ -727,7 +783,8 @@ impl Engine<'_> {
             if st.abandoned(ids) {
                 st.invalidate();
             } else if let Some(batch) = st.busy.upgrade() {
-                for &id in ids.iter().filter(|id| batch.contains(id)) {
+                for &id in ids.iter().filter(|id| batch.ids.contains(id)) {
+                    batch.revoke(id);
                     st.fixes.insert(id, None);
                 }
             }

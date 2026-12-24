@@ -30,7 +30,8 @@ pub(super) fn reminder_label(r: &Reminder, i: &Interaction, ctx: &Context<'_>) -
         _ => "",
     };
     format!(
-        "{} · {} · 提醒{}，{}{state}",
+        "({}) {} · {} · 提醒{}，{}{state}",
+        r.id,
         when_text(r.due_at, ctx.now, &ctx.cfg.bot.timezone),
         where_text(r),
         whom_text(r, Some(i.user as i64)),
@@ -67,12 +68,9 @@ pub(super) fn autocomplete(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>) -
             }
         }
         ("提醒 取消", "编号") => {
-            for (idx, r) in mine(i, ctx)?.iter().enumerate() {
+            for r in &mine(i, ctx)? {
                 if r.status != "uncertain" {
-                    push(
-                        format!("{}. {}", idx + 1, reminder_label(r, i, ctx)),
-                        r.id.into(),
-                    );
+                    push(reminder_label(r, i, ctx), r.id.into());
                 }
             }
         }
@@ -138,9 +136,7 @@ pub(super) fn reminders(i: &Interaction, ctx: &Context<'_>, index: usize) -> Res
         "**你的提醒**（{active} / {} 条）",
         ctx.cfg.engine.remind_max_per_person
     )];
-    for (n, r) in mine.iter().enumerate() {
-        lines.push(format!("({}) {}", n + 1, reminder_label(r, i, ctx)));
-    }
+    lines.extend(mine.iter().map(|r| reminder_label(r, i, ctx)));
     lines.push(
         if mine.is_empty() {
             "还没有提醒。请在聊天中说明时间和内容，点确认后才会设定。"

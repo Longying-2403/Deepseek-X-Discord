@@ -52,7 +52,7 @@ pub fn mentions_kinds(raw: &str, kinds: &[&str]) -> bool {
         })
 }
 
-fn load(content: &str) -> Option<Value> {
+fn response_body(content: &str) -> &str {
     let mut text = trim(content);
     if let Some(inner) = text.strip_prefix("```").and_then(|s| s.strip_suffix("```")) {
         text = if inner
@@ -64,6 +64,16 @@ fn load(content: &str) -> Option<Value> {
             trim(inner)
         };
     }
+    text
+}
+
+/// 判断是否真的写完，不能把未闭合数组中的单个对象当成完整回复。
+pub fn complete_response(content: &str) -> bool {
+    serde_json::from_str(response_body(content)).is_ok_and(|data| items(&data).is_some())
+}
+
+fn load(content: &str) -> Option<Value> {
+    let text = response_body(content);
     serde_json::from_str(text).ok().or_else(|| {
         let obj = text.get(text.find('{')?..=text.rfind('}')?)?;
         serde_json::from_str(obj).ok()
@@ -123,10 +133,15 @@ fn load_cut(content: &str) -> Option<Value> {
         })
 }
 
-/// 输出太长被截断时，只留已经写完整的动作和话，写进历史的也是这些。一个能用的都没有就是 None。
+/// 补括号可能丢失作用范围、目标等字段。只要整段没写完，就只保留已闭合的回复文字。
 pub fn salvage_response(content: &str) -> Option<(Vec<Action>, String)> {
-    let data = load_cut(content)?;
-    let actions = parse_actions(&data.to_string()).0;
+    let full = serde_json::from_str(response_body(content)).ok();
+    let replies_only = full.is_none();
+    let data = full.or_else(|| load_cut(content))?;
+    if !data.is_object() && !data.is_array() {
+        return None;
+    }
+    let actions = parse_items(items(&data).unwrap_or_default(), replies_only).actions;
     let stored = dump_actions(&actions);
     Some((actions, stored))
 }
@@ -225,7 +240,7 @@ impl Round {
         }
     }
 
-    fn read_item(&mut self, item: &Value) {
+    fn read_item(&mut self, item: &Value, replies_only: bool) {
         let Some(kind) = item.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -238,6 +253,7 @@ impl Round {
         let kind = trim(kind).to_lowercase();
         match canonical(&kind) {
             "reply" | "message" | "say" | "send" | "text" => self.reply(item, target),
+            _ if replies_only => {}
             "react" | "reaction" | "emoji" => {
                 let Some(emoji) = item["emoji"].as_str().map(trim) else {
                     return;
@@ -414,14 +430,18 @@ impl Round {
     }
 }
 
-fn parse(content: &str) -> Option<Round> {
-    let data = load(content)?;
+fn parse_items(items: &[Value], replies_only: bool) -> Round {
     let mut round = Round::default();
-    for item in items(&data)?.iter().take(MAX_ACTIONS) {
-        round.read_item(item);
+    for item in items.iter().take(MAX_ACTIONS) {
+        round.read_item(item, replies_only);
     }
     round.limit_messages();
-    Some(round)
+    round
+}
+
+fn parse(content: &str) -> Option<Round> {
+    let data = load(content)?;
+    Some(parse_items(items(&data)?, false))
 }
 
 /// 第二项为解析是否成功。空动作且成功表示模型选择沉默。

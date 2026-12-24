@@ -329,6 +329,22 @@ async fn reconnect_before_rate_limit_ends_preserves_the_original_mention_once() 
 struct LostAck(Mock);
 
 impl Api for LostAck {
+    async fn call_checked(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        valid: impl Fn(Submission) -> bool,
+    ) -> Result<Value, DiscordError> {
+        assert!(valid(Submission::Unsent));
+        let result = self.call(method, path, body).await;
+        if result.is_err() && method == "POST" && path == POSTS {
+            // 丢了第一次回执，再次提交前连接已经失效。不能把它当成从没尝试发送。
+            assert!(!valid(Submission::Uncertain));
+        }
+        result
+    }
+
     async fn call(
         &self,
         method: &str,

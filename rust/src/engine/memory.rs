@@ -24,6 +24,11 @@ pub use ops::{DmResult, apply_dm_ops, memory_op, reveals};
 pub use quotes::{copies_card, screen_texts};
 pub(in crate::engine) use writes::unsay;
 
+/// 撤回后也要识别不足四个字的短原文。较长的内容再检查近似复述。
+pub(super) fn quotes_dm(text: &str, private: &[String]) -> bool {
+    private.iter().any(|s| !s.is_empty() && text.contains(s)) || reveals(text, private, "")
+}
+
 pub fn card_scope(store: &Store, cards: Option<&CardStore>, guild: i64) -> Result<i64> {
     if cards
         .map(CardStore::shared)
@@ -136,7 +141,8 @@ pub struct MemoryRound {
     visible_dm: BTreeSet<i64>,
     cleared: Option<f64>,
     shared: Vec<(i64, DmMemory)>,
-    attached: Vec<(i64, i64)>,
+    attached: Vec<(i64, i64, String)>,
+    history_dm: BTreeMap<i64, BTreeSet<String>>,
     sources: BTreeMap<i64, Option<Vec<String>>>,
     seen: Vec<String>,
     said: Vec<String>,
@@ -161,7 +167,7 @@ pub fn prepare(
     // 名单先取快照，本轮的改名和首次出现从下一轮才进入系统提示词。
     round.snapshot.list_cards(env, info, system)?;
     round.card_lines(env, shown, oldest, numbered)?;
-    round.dm_lines(env, shown, oldest, numbered)?;
+    round.dm_lines(env, shown, conv, numbered)?;
     round.trusted = numbered
         .iter()
         .all(|(_, m)| !m.is_bot && m.files.is_empty() && m.images.is_empty() && m.links.is_empty());
@@ -252,13 +258,17 @@ impl MemoryRound {
         !self.seen.is_empty() || !self.private.is_empty() || self.quoted().next().is_some()
     }
 
-    /// 这一轮新附上的私信记忆和授权共享的条目：谁的、写了什么。
+    /// 记下模型能看到的原文，包括旧轮次里仍在的片段，即使它已不在最新条目之列。
     pub fn quoted(&self) -> impl Iterator<Item = (u64, Vec<String>)> + '_ {
         let own = self.dm_marks.iter().filter_map(|(&uid, (text, _))| {
             let text = text.as_ref()?;
             Some((uid as u64, text.lines().map(str::to_owned).collect()))
         });
-        own.chain(
+        let history = self
+            .history_dm
+            .iter()
+            .map(|(&uid, entries)| (uid as u64, entries.iter().cloned().collect()));
+        own.chain(history).chain(
             self.shared
                 .iter()
                 .map(|(uid, entry)| (*uid as u64, vec![entry.text.clone()])),

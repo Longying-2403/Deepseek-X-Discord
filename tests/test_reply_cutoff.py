@@ -8,10 +8,10 @@
 import json
 import unittest
 
-from helpers import CHANNEL, make_engine, msg
+from helpers import CHANNEL, GUILD, OWNER, make_engine, msg
 from test_mentions import ACTIONS, REPLY, chat
 
-from dsbot.actions import parse_response, salvage_response
+from dsbot.actions import complete_response, parse_response, salvage_response
 from dsbot.models import Completion, Usage
 
 PART = "从前有一座山，山里有座庙。" * 150  # 1950 字一段
@@ -74,6 +74,19 @@ class CutOffReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(llm.calls), 2)
         self.assertEqual(transport.sent, [])  # 写了一半的话不发
 
+    async def test_cut_persona_change_never_writes_or_widens_scope(self):
+        change = '{"type":"persona","to":1,"text":"新设定","scope":"channel"}'
+        for raw in ('{"actions":[' + change[:-5], "[" + change, "```json\n" + change):
+            with self.subTest(raw=raw):
+                engine, llm, _, _ = make_engine(lambda call: cut_off(raw, len(raw)))
+                self.addCleanup(engine.store.close)
+                await engine.handle_message(msg(501, "@小D 只改本频道人设", author=OWNER, mentions_bot=True))
+                await engine.drain()
+                self.assertEqual(len(llm.calls), 2)
+                self.assertNotIn("persona", engine.settings.overrides("guild", GUILD))
+                self.assertNotIn("persona", engine.settings.overrides("channel", CHANNEL))
+                self.assertEqual(engine.store.db.execute("SELECT COUNT(*) FROM persona_history").fetchone()[0], 0)
+
     async def test_uncalled_round_keeps_the_finished_messages_without_a_retry(self):
         full = reply_json(PART, PART, to=None)
         engine, llm, transport, clock = make_engine(lambda call: cut_off(full, len(full) - 300), defaults={"proactive": True})
@@ -109,12 +122,29 @@ class Salvage(unittest.TestCase):
             for keep in range(len(full) + 1):
                 with self.subTest(ascii_only=ascii_only, keep=keep):
                     actions, stored = salvage_response(full[:keep])
+                    if keep < len(full):
+                        self.assertTrue(all(a.kind == "reply" for a in actions))
                     said = [text for a in actions if a.kind == "reply" for text in a.messages]
                     self.assertEqual(said, whole[: len(said)])  # 只有写完整的，而且按原来的顺序
                     if stored is not None:
                         again, ok = parse_response(stored)
                         self.assertEqual([(a.kind, a.messages) for a in again], [(a.kind, a.messages) for a in actions])
             self.assertEqual([a.kind for a in salvage_response(full)[0]], ["react", "reply"])
+
+    def test_repair_never_keeps_side_effects_or_incomplete_fields(self):
+        raw = ('[{"type":"desktop","op":"open","app":"画板"},{"type":"dm_memory","add":"保密"},'
+               '{"type":"remind","text":"早起","minutes":10},{"type":"reply","messages":["好","还没写完')
+        actions, stored = salvage_response(raw)
+        self.assertEqual([a.kind for a in actions], ["reply"])
+        self.assertEqual(json.loads(stored), {"actions": [{"type": "reply", "messages": ["好"]}]})
+        item = '{"type":"persona","text":"局部人设","scope":"channel"}'
+        for raw in ("[" + item, "```json\n" + item, "说明 " + item):
+            self.assertIsNotNone(parse_response(raw)[1])
+            self.assertFalse(complete_response(raw))
+            self.assertEqual(salvage_response(raw)[0], [])
+        for raw in (f"[{item}]", f"```JSON\n{item}\n```"):
+            self.assertTrue(complete_response(raw))
+            self.assertEqual([a.kind for a in salvage_response(raw)[0]], ["persona"])
 
     def test_fenced_and_bare_list(self):
         actions, _ = salvage_response('```json\n{"actions": [{"type": "reply", "messages": ["好", "写到一半')
