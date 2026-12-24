@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, closing
+from fnmatch import fnmatch
 from pathlib import Path
 from unittest.mock import patch
 
@@ -147,3 +148,24 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(migration.InvalidSnapshot):
             migration.migrate("restore", self.snapshot, self.new)
         self.assertFalse(self.new.exists())
+
+
+class BuildContextTests(unittest.TestCase):
+    def test_both_ignore_files_allow_everything_the_image_copies(self):
+        """旧版 Docker（群晖）只认根目录的 .dockerignore，新版只认 Dockerfile 旁边的那份：两份要放行同样的文件。"""
+        root = Path(migration.__file__).resolve().parents[1]
+        rules = [
+            [line for line in (root / name).read_text(encoding="utf-8").splitlines() if line and line[0] != "#"]
+            for name in (".dockerignore", "rust/Dockerfile.dockerignore")
+        ]
+        self.assertEqual(*rules)
+        allowed = [line[1:] for line in rules[0] if line[0] == "!"]
+        copied = [
+            source
+            for line in (root / "rust/Dockerfile").read_text(encoding="utf-8").splitlines()
+            if line.startswith("COPY ") and "--from=" not in line
+            for source in line.split()[1:-1]
+        ]
+        self.assertIn("requirements.txt", copied)
+        for source in copied:
+            self.assertTrue(any(fnmatch(source, rule) for rule in allowed), source)

@@ -1,5 +1,6 @@
 # 仅上传编译和运行所需的源码、默认配置。密钥、数据库和本机构建产物不进入上下文。
 **
+!requirements.txt
 !config.toml
 !dsbot/*.py
 !tools/rust_migration.py
