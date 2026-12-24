@@ -209,3 +209,41 @@ async fn a_private_question_is_answered_as_soon_as_the_other_side_pauses() -> Te
     assert!((2.9..4.).contains(&waited), "等了 {waited} 秒");
     Ok(())
 }
+
+/// 一个频道的记录写不进去，不能带着别的服务器一起退出。叫它的人看得到 ⚠️。
+#[tokio::test(flavor = "current_thread")]
+async fn one_failing_channel_does_not_stop_the_others() -> Test {
+    let app = App::new()?;
+    app.db.connection().execute_batch(
+        "CREATE TRIGGER broken BEFORE INSERT ON turns WHEN NEW.channel_id=100
+         BEGIN SELECT RAISE(ABORT, '写不进去'); END;",
+    )?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    tx.send(event("MESSAGE_CREATE", message(760, "<@999> 一问")))
+        .await?;
+    let mut other = message(761, "<@999> 二问");
+    other["guild_id"] = "2".into();
+    other["channel_id"] = "200".into();
+    tx.send(event("MESSAGE_CREATE", other)).await?;
+    let warned = |calls: &[Value]| {
+        calls.iter().any(|c| {
+            let path = c[1].as_str().unwrap_or_default();
+            path.starts_with("/channels/100/messages/760/reactions/")
+        })
+    };
+    let settled = async {
+        while app.mock.sent("/channels/200/messages").is_empty()
+            || !warned(&app.mock.calls.borrow())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        done = bot.run_events(&mut rx) => panic!("整个进程跟着退出了 {done:?}"),
+        done = timeout(Duration::from_secs(5), settled) => done?,
+    }
+    assert!(app.mock.sent(POSTS).is_empty());
+    Ok(())
+}

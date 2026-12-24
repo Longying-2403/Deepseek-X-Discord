@@ -82,6 +82,12 @@ fn static_fields_reject_unsafe_ranges_and_redact_raw_values() {
 }
 
 #[test]
+fn version_matches_the_python_package() {
+    let python = include_str!("../../dsbot/__init__.py");
+    assert!(python.contains(&format!("__version__ = \"{}\"", dsbot::VERSION)));
+}
+
+#[test]
 fn zero_disables_optional_features_and_hours_allow_a_complete_day() {
     AppConfig::from_toml(
         r#"

@@ -282,6 +282,11 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         return command_sync::sync(&api, &r, cfg.bot.shared_cards, command_sync::Mode::Explicit)
             .await;
     }
+    dsbot::log::init(&cfg.bot.log_level, &cfg.bot.timezone);
+    dsbot::info!("dsbot {}（Rust）启动中", dsbot::VERSION);
+    if let Ok(time) = dsbot::render::now_text(now(), &cfg.bot.timezone) {
+        dsbot::info!("时区：{}，它看到的现在是 {time}", cfg.bot.timezone);
+    }
     let http = HttpClient::new().map_err(|_| "HTTP 客户端初始化失败")?;
     let (tx, rx) = mpsc::channel(512);
     let (voice_tx, voice_rx) = mpsc::channel(16);
@@ -402,7 +407,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     } else if owner_dm {
         bot = bot.with_owner_dm();
     }
-    println!(
+    dsbot::info!(
         "{}，主人私信 {}，桌面 {}，语音 {}",
         if production {
             "正式服务身份已校验"

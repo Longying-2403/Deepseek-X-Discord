@@ -48,6 +48,16 @@ pub struct Features {
     memes: MemeLibrary,
 }
 
+impl Features {
+    /// 只写这里装了什么。开关和当天的次数由调用方再看。
+    pub(super) fn describe(&self, guild: u64, s: &mut super::status::Status) {
+        s.can_search = self.search;
+        s.can_find_images = self.pictures;
+        s.links_mode = self.mode;
+        s.memes = self.memes.counts(guild);
+    }
+}
+
 impl<'a, H: Http> Services<'a, H> {
     pub(crate) fn http(&self) -> &H {
         self.web.http()
@@ -576,6 +586,17 @@ impl<'a> Engine<'a> {
             .collect::<std::collections::BTreeSet<_>>();
         self.store
             .set_outcome(row, &kinds.into_iter().collect::<Vec<_>>().join("+"))?;
+        self.decided(
+            round.lease.room,
+            match (&actions[0], round.mode) {
+                (Action::Music { .. }, _) => "被点名，先去点歌",
+                (_, Mode::Mention) => "被点名，先去查资料",
+                (Action::Search { .. }, _) => "想接话，先去搜一下",
+                (Action::Read { .. }, _) => "想接话，先打开链接看看",
+                _ => "想发图，先去找",
+            }
+            .into(),
+        );
         round.persona_next = round.steps.is_empty()
             && round.owner
             && actions.iter().any(|a| matches!(a, Action::Read { .. }));

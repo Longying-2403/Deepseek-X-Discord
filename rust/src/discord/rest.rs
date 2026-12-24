@@ -13,7 +13,11 @@ use serde_json::{Value, json};
 use std::{fmt, sync::Arc, time::Duration};
 
 const API: &str = "https://discord.com/api/v10";
-const AGENT: &str = "DiscordBot (https://github.com/Longying-2403/Deepseek-X-Discord, 3.1.0)";
+const AGENT: &str = concat!(
+    "DiscordBot (https://github.com/Longying-2403/Deepseek-X-Discord, ",
+    crate::version!(),
+    ")"
+);
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// 被限流的请求肯定没办，等到时间再发。没等到回执的只重发不会办两次的那几种。
 const MAX_LIMITED: u32 = 5;

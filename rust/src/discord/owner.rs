@@ -178,6 +178,95 @@ fn enabled(e: &Engine<'_>, cid: u64, p: &ChannelPlace) -> bool {
     e.settings.get("enabled", target).and_then(Value::as_bool) == Some(true)
 }
 
+fn join<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    names.collect::<Vec<_>>().join("、")
+}
+
+/// 「服务器」#频道。找不到、变成私密的用连的时候记下的名字：私密频道现在叫什么，别的服务器的人不该知道。
+fn notice_label(guilds: &Guilds, db: &Store, cid: u64) -> Result<String> {
+    let saved = db.sync_place(cid as i64)?;
+    let place = locate(guilds, cid);
+    let guild = place
+        .as_ref()
+        .map(|p| p.guild_id)
+        .or_else(|| saved.as_ref().map(|(g, _)| *g as u64));
+    let name = match (&place, saved) {
+        (Some(p), None) => p.name.clone(),
+        (Some(p), Some(_)) if p.public => p.name.clone(),
+        (_, Some((_, name))) => name,
+        (None, None) => cid.to_string(),
+    };
+    let server = guild
+        .and_then(|g| guilds.get(&g))
+        .and_then(|g| g["name"].as_str())
+        .map_or_else(|| "别的服务器".to_owned(), |s| one_line(s, 60));
+    Ok(format!(
+        "「{}」#{}",
+        neutralize(&server),
+        neutralize(&one_line(&name, 60))
+    ))
+}
+
+fn linked_notices(members: &[(u64, String)], joined: &[u64]) -> Vec<(u64, String)> {
+    let others = |cid: u64| {
+        join(
+            (members.iter())
+                .filter(|(id, _)| *id != cid)
+                .map(|(_, n)| n.as_str()),
+        )
+    };
+    let new = join(
+        (members.iter())
+            .filter(|(id, _)| joined.contains(id))
+            .map(|(_, n)| n.as_str()),
+    );
+    let all = join(members.iter().map(|(_, n)| n.as_str()));
+    members
+        .iter()
+        .map(|(cid, _)| {
+            let text = if !joined.contains(cid) {
+                format!("📡 {new}也连进来了：现在{all}共用一份聊天记录。这里之前共用的记录（连同更早的摘要），那边以后也看得到。")
+            } else if joined.len() < members.len() {
+                format!("📡 bot 主人把这个频道加进了连通组（{}）：之后这里说的话，bot 记在和那几个频道共用的聊天记录里，那几个频道之前共用的记录它也知道（它在哪个频道就只在那里说话）。连通之前这里的聊天不会给那边看，私信里的事也不会带过来。", others(*cid))
+            } else {
+                format!("📡 bot 主人把这个频道和{}连通了：之后这几个频道里说的话，bot 记在同一份聊天记录里，在哪个频道它都知道别的频道在聊什么（它在哪个频道就只在那里说话）。连通之前这里的聊天不会给那边看，私信里的事也不会带过来。", others(*cid))
+            };
+            (*cid, text)
+        })
+        .collect()
+}
+
+/// 只剩一个频道时整组散掉，那一个也算断开了。
+fn unlinked_notices(members: &[(u64, String)], gone: u64) -> Vec<(u64, String)> {
+    let rest = members.len() > 2;
+    let name = |cid: u64| {
+        (members.iter())
+            .find(|(id, _)| *id == cid)
+            .map_or("", |(_, n)| n.as_str())
+    };
+    members
+        .iter()
+        .map(|(cid, _)| {
+            let text = if *cid != gone && rest {
+                format!("📡 {}断开了连通，之后不再和这里共用聊天记录（它连通期间说过的，这里还记得）。", name(gone))
+            } else {
+                let others = join(
+                    (members.iter())
+                        .filter(|(id, _)| id != cid)
+                        .map(|(_, n)| n.as_str()),
+                );
+                let tail = if rest {
+                    "，还连着的频道也还记得：要让它们也忘掉，在这里用 /dsadmin 清空记忆"
+                } else {
+                    ""
+                };
+                format!("📡 这个频道和{others}不再连通了：之后各记各的（连通期间这边说过的，这里还记得{tail}）。")
+            };
+            (*cid, text)
+        })
+        .collect()
+}
+
 fn channel_label(guilds: &Guilds, cid: i64) -> String {
     match locate(guilds, cid as u64) {
         Some(p) if p.public => format!(
@@ -637,6 +726,13 @@ impl Owner {
         if pending.action.preview(e, ctx, guilds).as_ref() != Ok(&pending.preview) {
             return Ok(update("状态或权限已变化，请重新执行命令。"));
         }
+        // 断开以后就查不到了：名字、原来有谁先记下。
+        let channels = pending.preview.channels.clone();
+        let mut before = Vec::new();
+        for &cid in &channels {
+            before.push((cid, notice_label(guilds, ctx.db, cid)?));
+        }
+        let mut notices = Vec::new();
         let msg = match pending.action {
             Action::Delete(uid) => {
                 let Some(cards) = e.cards else {
@@ -671,34 +767,43 @@ impl Owner {
                         .unwrap_or_default();
                     e.set_place(cid, p, label)?;
                 }
+                let mut joined = Vec::new();
+                for cid in [a, b] {
+                    if ctx.db.sync_of(cid as i64)?.is_none() {
+                        joined.push(cid);
+                    }
+                }
                 match e.link_channels(a, b, ctx.now) {
-                    Ok(group) => format!("已连通，加入连通{}。", group_name(group)),
+                    Ok(group) => {
+                        let members = ctx.db.sync_members(group)?;
+                        let mut names = Vec::new();
+                        for &id in &members {
+                            names.push((id as u64, notice_label(guilds, ctx.db, id as u64)?));
+                        }
+                        notices = linked_notices(&names, &joined);
+                        format!(
+                            "已经连通：连通{}现在有 {}。",
+                            group_name(group),
+                            join(names.iter().map(|(_, n)| n.as_str()))
+                        )
+                    }
                     Err(err) => return Ok(update(&err.to_string())),
                 }
             }
             Action::Disconnect(cid) => match e.unlink_channel(cid, ctx.now) {
-                Ok(_) => "已断开连通。".into(),
+                Ok(_) => {
+                    notices = unlinked_notices(&before, cid);
+                    "已断开连通。".into()
+                }
                 Err(err) => return Ok(update(&err.to_string())),
             },
         };
-        let channels = &pending.preview.channels;
-        for &cid in channels {
-            if !locate(guilds, cid).is_some_and(|p| p.public && enabled(e, cid, &p)) {
-                continue;
+        crate::info!("bot 主人的操作：{}", one_line(&msg, 300));
+        // 说明要写清楚和谁共用。这里只发到现在仍然公开、允许回应的频道。
+        for (cid, notice) in notices {
+            if locate(guilds, cid).is_some_and(|p| p.public && enabled(e, cid, &p)) {
+                self.notices.push((cid, notice));
             }
-            let notice = match pending.action {
-                Action::Connect(..) => {
-                    "此频道已加入或扩展聊天连通组。Bot 回复时会用到其他频道的记录，这里的新聊天也可能出现在其他频道的回复里。"
-                }
-                Action::Disconnect(left) if cid != left && channels.len() > 2 => {
-                    "一个频道已退出聊天连通组。其余频道仍然连通，已有的共享记录保留。"
-                }
-                Action::Disconnect(_) => {
-                    "此频道已断开聊天连通。新的聊天记录不再与原连通组共享，之前共享过的记录可能保留。"
-                }
-                _ => continue,
-            };
-            self.notices.push((cid, notice.into()));
         }
         Ok(update(&msg))
     }

@@ -50,6 +50,8 @@ pub(super) struct Round {
     pub persona_next: bool,
     /// 已经点了歌、操作了电脑、改了人设：这一轮作废时不从头再来，免得办两次。
     pub acted: bool,
+    /// 这一轮已经花了多少，写进日志。
+    pub spent: f64,
     pub thinking: Thinking,
 }
 
@@ -424,6 +426,7 @@ impl<'a> Engine<'a> {
             steps: Vec::new(),
             persona_next: false,
             acted: false,
+            spent: 0.,
             thinking,
             mode,
             conv,
@@ -510,6 +513,12 @@ impl<'a> Engine<'a> {
         let st = self.channels.get_mut(&room.id).unwrap();
         st.schedule.defer(&policy, mode, at, (self.roll)());
         let targets = st.queue.take_triggers(&lease.ids);
+        st.decision = if at < self.paused_until {
+            "DeepSeek 暂停中"
+        } else {
+            "剩余额度不足以发起这次请求"
+        }
+        .into();
         if targets.is_empty() {
             return Ok(Step::Idle);
         }

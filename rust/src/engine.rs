@@ -14,6 +14,7 @@ pub mod persona;
 mod privacy;
 mod round;
 mod sharing;
+pub mod status;
 
 use crate::{
     actions::{self, Action, Target},
@@ -95,6 +96,12 @@ impl Request<'_> {
     }
     pub fn mode(&self) -> Mode {
         self.round.mode
+    }
+    /// 最后叫它的那条消息。
+    pub(crate) fn last_call(&self) -> Option<u64> {
+        let last = self.round.targets.last()?;
+        let mut all = self.round.numbered.iter();
+        all.find(|(sid, _)| sid == last).map(|(_, m)| m.message_id)
     }
 }
 
@@ -254,6 +261,7 @@ impl<'a> Engine<'a> {
             return Ok(give_up(round, last));
         }
         let receipt = receipt?;
+        round.spent += receipt.cost;
         if retry {
             round.retried = true;
             return self.request(round, input, Thinking::Off, at);
@@ -344,6 +352,17 @@ impl<'a> Engine<'a> {
     ) -> Result<Step<'a>> {
         let live = self.live(&round.lease);
         let last = self.retire(&round, &live);
+        let problem = match &failure {
+            Failure::Timeout => "超时".to_owned(),
+            Failure::Rejected { status: None, .. } => "连不上".into(),
+            Failure::Rejected { status, .. } => format!("HTTP {}", status.unwrap_or_default()),
+            Failure::Ledger(_) | Failure::Cancelled(_) => String::new(),
+        };
+        if !problem.is_empty() {
+            let name = self.log_name(round.lease.room);
+            crate::warning!("{name} DeepSeek 调用失败：{problem}");
+            self.decided(round.lease.room, format!("出错：{problem}"));
+        }
         let (status, cancelled) = match failure {
             Failure::Ledger(err) => return Err(err),
             Failure::Cancelled(usage) => {
@@ -412,8 +431,18 @@ impl<'a> Engine<'a> {
     /// key 不对或余额不足：先停一阵，别一直白问。
     fn pause_on(&mut self, status: Option<u16>, at: f64) {
         match status {
-            Some(401) => self.paused_until = at + 3600.,
-            Some(402) => self.paused_until = at + 600.,
+            Some(401) => {
+                crate::error!(
+                    "DeepSeek API key 无效，暂停 1 小时。请检查 .env 里的 DEEPSEEK_API_KEY。"
+                );
+                self.paused_until = at + 3600.;
+            }
+            Some(402) => {
+                crate::error!(
+                    "DeepSeek 余额不足，暂停 10 分钟。请到 platform.deepseek.com 充值。"
+                );
+                self.paused_until = at + 600.;
+            }
             _ => {}
         }
     }
@@ -670,6 +699,7 @@ impl<'a> Engine<'a> {
             self.remember_recent(&round, &actions, at);
         }
         self.store.set_outcome(row, outcome)?;
+        self.log_round(&round, outcome, &actions, &completion);
         if actions.is_empty() && cards.is_empty() {
             return Ok(Step::Idle);
         }

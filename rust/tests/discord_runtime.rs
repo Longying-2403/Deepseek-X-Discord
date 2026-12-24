@@ -237,6 +237,7 @@ impl Api for Mock {
                 Ok(self.rooms.borrow()[path].clone())
             }
             ("PUT", path) if path.ends_with("/commands") => Ok(json!([])),
+            ("PUT", path) if path.contains("/reactions/") => Ok(Value::Null),
             ("PATCH", "/webhooks/999/test-callback/messages/@original") => Ok(json!({})),
             _ => panic!("意外的 Discord 调用 {method} {path}"),
         }

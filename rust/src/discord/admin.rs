@@ -7,9 +7,7 @@ use super::{
 use crate::{
     config::{self, Kind, Level, PRESETS, RESET_WORDS, format_value},
     engine::{
-        persona,
-        Engine,
-        budget::Budget,
+        Engine, persona,
         reminders::{when_text, where_text, whom_text},
     },
     files::{MemeLibrary, Parser},
@@ -28,6 +26,7 @@ use rusqlite::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+mod status;
 pub(super) mod upload;
 
 pub struct AdminInput<'a> {
@@ -206,8 +205,10 @@ fn configure(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>, room: Room)
     if key == "enabled" && raw == false && matches!(target, Scope::Guild(_)) {
         text.push_str("\n要单独放开某个频道或类别，请在对应频道使用 /dsadmin 区域 允许。");
     }
-    if key == "share_memory" && e.settings.get(key, room) == Some(&Value::Bool(true)) {
-        text.push_str("\n仅共享确认所有人都能看到的频道记忆。");
+    let value = e.settings.overrides(target).get(key).cloned();
+    for note in status::notes(e, ctx, room, key, value.as_ref(), target)? {
+        text.push('\n');
+        text.push_str(&note);
     }
     Ok(reply(text))
 }
@@ -459,11 +460,7 @@ fn listing(
         ),
         List::Interests => (
             "本频道的兴趣".into(),
-            ctx.db
-                .interests(i.channel as i64)?
-                .into_iter()
-                .map(|(topic, kind, _, _)| format!("{topic}（{}）", interest_label(&kind)))
-                .collect(),
+            status::interests(e, ctx, i.channel)?,
         ),
         List::Memes => (
             "可用的表情包".into(),
@@ -482,31 +479,6 @@ fn listing(
             rows.join("\n")
         }
     ))
-}
-
-fn status(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Value> {
-    let day = Budget::new(ctx.db, ctx.cfg)?.day(ctx.now)?;
-    let total = ctx.db.day_stats(&day, i.guild.map(|v| v as i64), None)?;
-    let spent = ctx.db.channel_spent(&day, i.channel as i64)?;
-    let mut lines = vec![format!("**<#{0}> 当前设置**", i.channel)];
-    for spec in config::SPECS.iter().filter(|s| s.level == Level::Admin) {
-        lines.push(format!(
-            "{} · {}（{}）",
-            spec.label,
-            show(e, room, spec.key),
-            e.settings.source(spec.key, room)
-        ));
-    }
-    lines.push(format!(
-        "今日服务器共调用 {} 次，花费 {:.4}{}，本频道 {:.4}。",
-        total.calls,
-        total.cost,
-        super::commands::estimate_note(
-            total.outcomes.get("uncertain").copied().unwrap_or_default()
-        ),
-        spent
-    ));
-    Ok(reply(lines.join("\n")))
 }
 
 fn interest(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Value> {
@@ -850,7 +822,7 @@ impl Admin {
             "兴趣 查看" => List::Interests,
             "提醒 查看" => List::Reminders,
             "表情包 查看" => List::Memes,
-            "状态" => return status(i, e, ctx, place),
+            "状态" => return status::panel(i, e, ctx, place),
             "设置" | "档位" | "区域 允许" | "区域 禁止" | "区域 跟随上级" => {
                 return configure(i, e, ctx, place);
             }

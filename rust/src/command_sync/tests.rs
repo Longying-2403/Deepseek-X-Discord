@@ -220,6 +220,15 @@ async fn missing_dm_context_can_only_be_used_as_a_verified_subset() -> Result<()
     Ok(())
 }
 
+/// 应用在后台允许“装给个人”时，Discord 给没写范围的命令补上 [0, 1]，不能因此启动不了。
+#[tokio::test(flavor = "current_thread")]
+async fn commands_of_an_app_that_users_may_install_are_accepted() {
+    let mut actual = commands::control(false);
+    actual[0]["integration_types"] = json!([0, 1]);
+    let api = ApiMock::script([Ok(commands::control(false)), Ok(actual)]);
+    assert!(run(&api, Mode::Startup).await.is_ok());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn stale_permissions_wrong_scope_and_changed_arguments_never_fall_back() {
     for (key, value) in [
@@ -229,7 +238,7 @@ async fn stale_permissions_wrong_scope_and_changed_arguments_never_fall_back() {
         ("contexts", json!([0, 1])),
         ("dm_permission", json!(true)),
         ("options", json!([])),
-        ("integration_types", json!([0, 1])),
+        ("integration_types", json!([1])),
     ] {
         let mut actual = commands::control(false);
         actual[0][key] = value;

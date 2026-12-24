@@ -7,9 +7,10 @@ use dsbot::{
     },
     engine::Engine,
     files::{MemeLibrary, Parser},
+    models::{ChannelPlace, Usage},
     net::HttpClient,
     settings::Scope,
-    store::{CardStore, MemoryStore, Store, reminders::Reminder},
+    store::{CardStore, MemoryStore, Store, reminders::Reminder, usage::UsageRecord},
 };
 use serde_json::{Value, json};
 
@@ -210,7 +211,7 @@ async fn settings_use_real_thread_ancestry_and_fixed_scopes() -> Test {
             .len(),
         5
     );
-    assert!(content(&s.run(slash("状态", json!([]))).await?).contains("今日"));
+    assert!(content(&s.run(slash("状态", json!([]))).await?).contains("今天本频道"));
     Ok(())
 }
 
@@ -446,4 +447,95 @@ async fn memes_reject_invalid_attachments_and_isolate_servers() -> Test {
         .is_none()
     );
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn status_covers_every_switch_and_explains_what_is_wrong() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    let at = NOW - 60.;
+    s.e.set_place(10, public("茶室"), "测试服")?;
+    app.cards.put(1, 11, "甲", "爱喝茶", "user", at)?;
+    app.memory.add(1, "周五开黑", "user", at, None)?;
+    app.db.set_announce_channel(1, Some(10))?;
+    let day = dsbot::engine::budget::Budget::new(&app.db, &app.cfg)?.day(NOW)?;
+    for (kind, outcome, cost) in [
+        ("mention", "reply", 0.5),
+        ("mention", "recited", 0.1),
+        ("proactive", "pass", 0.),
+        ("search", "search", 0.),
+        ("image", "image", 0.),
+        ("link", "link", 0.),
+    ] {
+        app.db.record_usage(&UsageRecord {
+            ts: at,
+            day: &day,
+            guild_id: 1,
+            channel_id: 10,
+            kind,
+            outcome,
+            tokens: Usage {
+                hit: 90,
+                miss: 10,
+                ..Default::default()
+            },
+            cost,
+        })?;
+    }
+    let first = s.run(slash("状态", json!([]))).await?;
+    let text = content(&first);
+    for part in [
+        "**<#10> 的状态**",
+        "（时区 Asia/Taipei，在 config.toml 的 timezone 改",
+        "档位：普通",
+        "主动的节奏：平时每 5～8 分钟看一眼，聊起来就跟着（主动发言没开，现在用不上）",
+        "上次发言：还没说过",
+        "冒泡：关",
+        "发图：开 · 表情包库 0 张（本服务器 0、通用 0）· 上网找图：关",
+        "人设卡：开 · 这个服务器有 1 张",
+        "长期记忆：开 · 1 / 300 条",
+        "更新公告：发到 <#10>",
+        "点歌：没启用",
+        "今天本频道：调用 4 次（说话 1、表情 0、沉默 1、出错 0、照念人设卡被拦下 1）",
+        "缓存命中率 90%",
+    ] {
+        assert!(text.contains(part), "缺少「{part}」：\n{text}");
+    }
+    assert!(!text.contains("🔒 私密频道"));
+
+    // 关掉区域、打开冒泡和主动、花超预算：都要说出来。
+    s.run(slash("区域 禁止", json!([]))).await?;
+    let warned = s.run(setting("proactive", "开", "channel")).await?;
+    assert!(content(&warned).contains("这个频道不在允许的区域，它不会说话"));
+    let bubble = s.run(setting("bubble", "中", "channel")).await?;
+    assert!(content(&bubble).contains("冒泡：中 · 安静"), "{bubble}");
+    s.e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(0.5))
+        .unwrap();
+    let mut private = public("密室");
+    private.public = false;
+    s.e.set_place(10, private, "测试服")?;
+    let shared = s.run(setting("share_memory", "开", "guild")).await?;
+    assert!(content(&shared).contains("🔒 这是私密频道，这里的内容不会分享出去"));
+    let second = s.run(slash("状态", json!([]))).await?;
+    let text = content(&second);
+    for part in [
+        "🚫 这里不在允许的区域（来自本频道）",
+        "冒泡：中",
+        "🔒 私密频道：这里聊的不会被自动整理",
+        "⚠️ 今天已超预算",
+    ] {
+        assert!(text.contains(part), "缺少「{part}」：\n{text}");
+    }
+    assert!(text.chars().count() < 6000);
+    Ok(())
+}
+
+fn public(name: &str) -> ChannelPlace {
+    ChannelPlace {
+        guild_id: 1,
+        name: name.into(),
+        public: true,
+        ..Default::default()
+    }
 }

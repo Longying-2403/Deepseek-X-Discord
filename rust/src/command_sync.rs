@@ -109,8 +109,9 @@ fn scope_matches(cmd: &Value, def: &Value, app: u64, guild: Option<u64>) -> bool
     } else if guild.is_none() && cmd["dm_permission"].is_null() {
         return false;
     }
+    // 应用允许装给个人时，没写范围的命令会带上 [0, 1]，照样能在服务器里用。
     cmd["integration_types"].is_null()
-        || matches!(items(&cmd["integration_types"]), Some([value]) if *value == 0)
+        || items(&cmd["integration_types"]).is_some_and(|all| all.contains(&Value::from(0)))
 }
 
 // 启动可接受已有清单缺少某些顶层命令。每个仍在使用的命令必须具有完整且兼容的参数树。

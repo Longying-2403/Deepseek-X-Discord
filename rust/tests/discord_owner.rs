@@ -306,7 +306,12 @@ fn chatsync_rechecks_public_status_and_disconnects_missing_channels() -> rusqlit
     let press = click(&preview, true);
     owner.handle(&press, &mut engine, &ctx, &guilds)?;
     assert!(ctx.db.sync_of(200)?.is_some());
-    assert_eq!(owner.take_notices().len(), 2);
+    // 要写明和哪个服务器的哪个频道共用。
+    let notices = owner.take_notices();
+    assert_eq!(notices.len(), 2);
+    for (cid, text) in &notices {
+        assert_eq!(text.contains("和「天空」#聊天连通了"), *cid == 100, "{text}");
+    }
     owner.handle(&press, &mut engine, &ctx, &guilds)?;
     assert!(owner.take_notices().is_empty());
     guilds.remove(&1);
@@ -324,5 +329,6 @@ fn chatsync_rechecks_public_status_and_disconnects_missing_channels() -> rusqlit
     let notices = owner.take_notices();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].0, 200);
+    assert!(notices[0].1.contains("不再连通了"), "{notices:?}");
     Ok(())
 }

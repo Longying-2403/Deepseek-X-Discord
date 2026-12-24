@@ -247,6 +247,11 @@ impl MemoryRound {
         Ok(true)
     }
 
+    /// 模型这一轮看得到人设卡或私信记忆，它的想法里可能引用了。
+    pub fn has_private(&self) -> bool {
+        !self.seen.is_empty() || !self.private.is_empty() || self.quoted().next().is_some()
+    }
+
     /// 这一轮新附上的私信记忆和授权共享的条目：谁的、写了什么。
     pub fn quoted(&self) -> impl Iterator<Item = (u64, Vec<String>)> + '_ {
         let own = self.dm_marks.iter().filter_map(|(&uid, (text, _))| {

@@ -253,6 +253,16 @@ pub struct BubbleStatus {
 }
 
 impl Schedule {
+    pub(super) fn following_now(&self, p: &Policy<'_>, now: f64) -> bool {
+        self.following && p.follow && now - self.last_activity_at < FOLLOW_IDLE
+    }
+    pub(super) fn spoke_ago(&self, now: f64) -> Option<f64> {
+        (self.last_speak_at > 0.).then_some(now - self.last_speak_at)
+    }
+    pub(super) fn send_blocked(&self, now: f64) -> bool {
+        self.send_failures >= SEND_FAIL_LIMIT && now < self.send_backoff_until
+    }
+
     /// 只在收到真人消息时调用。打字事件只需更新 last_activity_at。
     pub fn heard(&mut self, p: &Policy<'_>, now: f64, roll: f64) -> Result<()> {
         self.awaiting_check = false;

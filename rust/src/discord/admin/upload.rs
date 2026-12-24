@@ -72,14 +72,12 @@ impl Edit {
                     .fetch(&url, max, Some(&hosts))
                     .await
                     .map_err(|_| reply("下载图片失败。"))?;
-                let parser = parser.clone();
-                let (data, _) =
-                    tokio::task::spawn_blocking(move || parser.upload_ready(&bytes, max))
-                        .await
-                        .ok()
-                        .flatten()
-                        .ok_or_else(|| reply("图片无效、太大或格式不支持。"))?;
-                Ok(Prepared::Upload(name, data))
+                // 只核对能不能解码，存的是原图：转一遍会丢掉透明底和动图。
+                parser
+                    .data_uri_bytes(bytes.clone(), 64)
+                    .await
+                    .ok_or_else(|| reply("图片无效、太大或格式不支持。"))?;
+                Ok(Prepared::Upload(name, bytes))
             }
         }
     }

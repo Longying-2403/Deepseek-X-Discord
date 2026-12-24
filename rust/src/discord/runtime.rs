@@ -58,6 +58,7 @@ pub async fn sync_commands(
 /// 问不到他在不在服务器里的私信，隔这么久各再试一次，都不行才放弃。
 const DM_RETRIES: [f64; 4] = [2., 5., 15., 60.];
 const ASK_WAIT: Duration = Duration::from_millis(1500);
+const MAX_FAILURES: u32 = 20;
 
 struct Waiting {
     channel: u64,
@@ -98,6 +99,8 @@ pub struct Bot<'a, A: Api, H: Http> {
     uploads: uploads::Queue,
     name_limits: super::mentions::Limits,
     last_prune: f64,
+    /// 接连出了几次错。一直出错多半是磁盘或数据库坏了，交给外面重启。
+    failures: u32,
 }
 
 impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
@@ -140,6 +143,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             uploads: Default::default(),
             name_limits: Default::default(),
             last_prune: 0.,
+            failures: 0,
         })
     }
 
@@ -353,7 +357,13 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                         || self.policy.channels.iter().any(|&cid| self.permitted(cid)))
                 {
                     self.logged_ready = true;
-                    eprintln!("Discord 网关与服务器已就绪");
+                    crate::info!(
+                        "已登录：{}（ID {}），在 {} 个服务器里（dsbot {}）",
+                        self.state.bot["username"].as_str().unwrap_or("bot"),
+                        self.policy.application,
+                        self.state.guilds.len() + self.state.unavailable.len(),
+                        crate::VERSION
+                    );
                 }
                 if back && self.state.online {
                     self.resume_deferred(at)?;
@@ -689,14 +699,30 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         while !*self.stopping.borrow() {
             let wake = self.wakes.values().copied().fold(f64::INFINITY, f64::min);
             let pause = Duration::from_secs_f64((wake - now()).clamp(0., 60.));
-            tokio::select! {
-                e=rx.recv()=>if let Some(e)=e{self.event(e,now()).await?}else{break},
-                _=interval.tick()=>self.tick(now()).await?,
-                Some(done)=self.jobs.next(),if !self.jobs.is_empty()=>self.completed(done?,now())?,
-                _=tokio::time::sleep(pause),if wake.is_finite()=>self.wake(now())?,
-            }
+            let result = tokio::select! {
+                e=rx.recv()=>if let Some(e)=e{self.event(e,now()).await}else{break},
+                _=interval.tick()=>self.tick(now()).await,
+                Some(done)=self.jobs.next(),if !self.jobs.is_empty()=>done.and_then(|done|self.completed(done,now())),
+                _=tokio::time::sleep(pause),if wake.is_finite()=>self.wake(now()),
+            };
+            self.survive(result)?;
         }
         Ok(())
+    }
+
+    /// 某个频道的一次操作出错，不能带着所有服务器正在回的话一起退出。
+    fn survive(&mut self, result: Result<()>) -> Result<()> {
+        let Err(err) = result else {
+            self.failures = 0;
+            return Ok(());
+        };
+        self.failures += 1;
+        crate::error!("处理时出错，跳过这一次：{err}");
+        if self.failures < MAX_FAILURES {
+            Ok(())
+        } else {
+            Err(err)
+        }
     }
 
     fn wake(&mut self, at: f64) -> Result<()> {

@@ -206,7 +206,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 map.remove("flags");
             }
             if api.call("PATCH", &path, Some(body)).await.is_err() {
-                eprintln!("表情包交互回执更新失败");
+                crate::warning!("表情包的处理结果没能告诉管理员");
             }
             Ok(Done::Upload(Progress::Finished(iid)))
         }));

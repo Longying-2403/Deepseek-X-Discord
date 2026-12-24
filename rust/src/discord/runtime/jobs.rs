@@ -379,9 +379,18 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     .finish_probe(&mut self.engine, gid, user, start, ok)
             }
             Done::Chat(req, res) => {
-                let cid = req.channel();
-                let step = self.engine.finish(req, res, at)?;
-                self.proceed(cid, step, at)?;
+                let (cid, last) = (req.channel(), req.last_call());
+                match self.engine.finish(req, res, at) {
+                    Ok(step) => self.proceed(cid, step, at)?,
+                    Err(err) => {
+                        // 出错了也要让叫它的人知道。
+                        if let Some(message_id) = last {
+                            let emoji = "⚠️".into();
+                            self.aside(cid, Outgoing::React { message_id, emoji });
+                        }
+                        return Err(err);
+                    }
+                }
             }
             Done::Tools(ready) => {
                 let cid = ready.channel();
@@ -433,10 +442,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 self.dispatch(out)?;
             }
             Done::Ack(mut out, res) => {
-                eprintln!(
-                    "Discord 回复投递{}",
-                    if res.is_ok() { "成功" } else { "失败" }
-                );
+                if let Err(err) = &res {
+                    crate::warning!("频道 {}：发消息失败，{err}", out.channel());
+                }
                 self.engine.acknowledge(&mut out, res.is_ok())?;
                 if let Ok(Some(mid)) = res {
                     self.state.own.insert(mid);

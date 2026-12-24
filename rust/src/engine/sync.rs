@@ -93,7 +93,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn public_at(&self, id: u64, guild: u64) -> bool {
+    pub(super) fn public_at(&self, id: u64, guild: u64) -> bool {
         self.places
             .get(&id)
             .is_some_and(|(place, _)| place.guild_id == guild && is_public(place))

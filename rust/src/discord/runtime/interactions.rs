@@ -46,7 +46,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     async fn callback(&mut self, iid: u64, token: &str, body: Value) -> bool {
         let path = format!("/interactions/{iid}/{token}/callback");
         let result = self.interaction_write("POST", iid, path, body).await;
-        eprintln!("Discord 交互回调{}", if result { "成功" } else { "失败" });
+        if !result {
+            crate::warning!("Discord 交互没能回应，对方会看到“应用没有响应”");
+        }
         result
     }
     fn plan(&self, scope: &str, at: f64) -> Result<Plan> {
@@ -69,7 +71,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 guild: i.guild,
                 channel: i.channel,
                 scope: scope.to_owned(),
-                expires: at + 600.,
+                expires: at + 1800.,
                 content: None,
             });
             return Ok(Some(
@@ -118,6 +120,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 {"type":2,"style":2,"label":"取消","custom_id":format!("news:cancel:{key}")}
             ]}]);
             notice.content = Some((title.into(), body.into(), plan));
+            notice.expires = at + 600.;
             self.notices.current = Some(notice);
             return Ok(Some(response));
         }
@@ -381,7 +384,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let res = self
             .respond(&i, &event, token, at)
             .await
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|err| {
+                // 只写是哪个命令，不写参数和按钮编号。
+                crate::error!("斜杠命令 /{} {} 出错：{err}", i.command, i.path);
                 Some(if i.kind == 4 {
                     commands::choices(vec![])
                 } else {

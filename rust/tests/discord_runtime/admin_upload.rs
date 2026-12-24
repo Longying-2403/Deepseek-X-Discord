@@ -206,7 +206,7 @@ async fn a_paused_upload_does_not_block_another_guilds_commands_chat_or_reminder
     }
     assert!(!app.mock.paused.replied.get());
     let answer = &app.mock.sent(STATUS)[0]["data"]["content"];
-    assert!(answer.as_str().unwrap().contains("今日"));
+    assert!(answer.as_str().unwrap().contains("今天本频道"));
     let posts = app.mock.sent(POSTS);
     assert!(posts.iter().any(|post| post["content"] == "收到啦"));
     assert!(

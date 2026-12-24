@@ -248,6 +248,12 @@ impl Engine<'_> {
         (!place.dm).then(|| Room::from_place(id, place))
     }
 
+    /// 这里聊的平时会不会整理进人设卡、长期记忆。
+    pub(in crate::engine) fn review_access_at(&self, room: Room) -> (bool, bool) {
+        let access = self.review_access(room);
+        (access.cards, access.memory)
+    }
+
     pub(super) fn review_access(&self, room: Room) -> Access {
         let place = self.places.get(&room.id).map(|(p, _)| p);
         let enabled = |key| {

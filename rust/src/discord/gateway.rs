@@ -296,7 +296,7 @@ pub async fn listen_with_voice(
             (failures + 1).min(4)
         };
         let delay = (1u64 << failures).max(if state.id.is_some() { 1 } else { 5 });
-        eprintln!("Discord 网关已断开，{delay} 秒后重连");
+        crate::info!("Discord 网关已断开，{delay} 秒后重连");
         sleep(Duration::from_secs(delay)).await;
     }
     Ok(())
