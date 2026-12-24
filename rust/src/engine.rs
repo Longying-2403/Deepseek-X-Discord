@@ -619,8 +619,6 @@ impl<'a> Engine<'a> {
             self.withdraw_dm_memory(Some(user), None)?;
         }
         *round.lease.access = self.access(room)?;
-        let st = self.channels.get_mut(&room.id).unwrap();
-        let view = self.settings.view(room.context());
         let mut dropped = false;
         actions.retain_mut(|a| match a {
             Action::Sticker { name, .. } => {
@@ -647,6 +645,17 @@ impl<'a> Engine<'a> {
             Action::Reply { .. } | Action::Remind { .. } => true,
             _ => false,
         });
+        // 提醒别人时按名字找人，不只认这一轮里出现过的。
+        let asked = actions.iter().any(|a| {
+            matches!(a, Action::Remind { op: actions::ReminderOp::Add { who, .. }, .. } if !who.is_empty())
+        });
+        let people = if asked && room.dm.is_none() {
+            self.known_people(room.id)?
+        } else {
+            Vec::new()
+        };
+        let view = self.settings.view(room.context());
+        let st = self.channels.get_mut(&room.id).unwrap();
         let cards = self.reminders.actions(
             &ReminderRound {
                 guild_id: sql_id(room.guild)?,
@@ -658,7 +667,7 @@ impl<'a> Engine<'a> {
                 numbered: &round.numbered,
                 targets: &round.targets,
                 deleted: st.deleted.make_contiguous(),
-                people: &[],
+                people: &people,
             },
             &actions,
         )?;

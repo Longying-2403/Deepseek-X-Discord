@@ -1,6 +1,9 @@
 //! 只在发出普通聊天文字前建立所需索引，不将模型文字中的 ID 作为授权。
 use super::{State, id, incoming, name, rows};
-use crate::discord::{admin, mentions::Directory};
+use crate::discord::{
+    admin,
+    mentions::{Directory, Names},
+};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -44,6 +47,7 @@ impl State {
         &mut self,
         cid: u64,
         text: &mut String,
+        known: &[(u64, String)],
         allowed: Option<&[u64]>,
         now: f64,
     ) -> Option<Links> {
@@ -88,6 +92,13 @@ impl State {
                     expires = expires.min(at + MAX_AGE);
                 }
             }
+            let mut older = Names::default();
+            for (uid, label) in known {
+                if *uid != bot && !seen.contains(uid) {
+                    older.add(label, *uid);
+                }
+            }
+            directory.people.fall_back(older);
         }
         if channels {
             let parents: HashMap<u64, &Value> = rows(&guild["channels"])

@@ -496,7 +496,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     if out.skip_links {
                         None
                     } else {
-                        self.state.link_names(cid, text, allowed, at)
+                        let known = if text.contains(['@', '＠']) {
+                            self.engine.known_people(cid)?
+                        } else {
+                            Vec::new()
+                        };
+                        self.state.link_names(cid, text, &known, allowed, at)
                     }
                 }
                 _ => None,

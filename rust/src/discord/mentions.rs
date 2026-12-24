@@ -81,6 +81,15 @@ impl Names {
         }
     }
 
+    /// 并入更早说过话的、只有人设卡的人。同一个名字以刚说过话的那位为准，
+    /// 更早那批里就分不清是谁的，仍然不 @。
+    pub fn fall_back(&mut self, older: Self) {
+        for (name, id) in older.ids {
+            self.max_len = self.max_len.max(name.chars().count());
+            self.ids.entry(name).or_insert(id);
+        }
+    }
+
     fn longest(&self, rest: &str) -> Option<(usize, u64)> {
         let mut found = None;
         let mut key = String::new();

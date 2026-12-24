@@ -452,3 +452,39 @@ fn a_reply_cut_inside_its_first_message_sends_nothing() -> Test {
     assert!(sent(&mut e, step)?.is_empty());
     Ok(())
 }
+
+/// 提醒别人：以前在这个频道说过话的、有人设卡的都认得，不只认这一轮里出现过的。
+#[test]
+fn a_reminder_can_name_someone_who_spoke_earlier_or_has_a_card() -> Test {
+    let f = Fixture::new()?;
+    f.cards.put(1, 33, "丙", "爱迟到", "user", T - 9000.)?;
+    {
+        let mut e = f.engine()?;
+        let other = IncomingMessage {
+            author_id: 22,
+            author_name: "乙".into(),
+            ..msg(100, 1, "晚点说")
+        };
+        e.handle_message(other, T - 5000.)?;
+        let r = req(e.start(100, &info(), T - 5000.)?);
+        let step = e.finish(r, Ok(reply("好")), T - 4999.)?;
+        sent(&mut e, step)?;
+    }
+    for (mid, name, uid) in [(2, "乙", 22), (3, "丙", 33)] {
+        let mut e = f.engine()?;
+        e.handle_message(msg(100, mid, "提醒他交表"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let remind = output(json!([
+            {"type":"remind","who":[name],"text":"交表","minutes":10}
+        ]));
+        let Step::Send(mut out) = e.finish(r, Ok(remind), T + 1.)? else {
+            panic!("没有确认卡")
+        };
+        let Some(Outgoing::Card { text, confirm }) = e.next_send(&mut out)? else {
+            panic!("没有确认卡")
+        };
+        let id = confirm.unwrap_or_else(|| panic!("没设成：{text}"));
+        assert_eq!(f.db.reminder(id)?.unwrap().targets, [(uid, name.into())]);
+    }
+    Ok(())
+}

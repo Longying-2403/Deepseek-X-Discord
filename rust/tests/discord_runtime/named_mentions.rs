@@ -235,3 +235,34 @@ async fn channel_hidden_while_waiting_for_rest_is_never_linked() -> Test {
     );
     Ok(())
 }
+
+/// 重启以后，记录里说过话的人照样 @ 得到。刚说过话的同名的人优先，早先就同名的不猜。
+#[tokio::test(flavor = "current_thread")]
+async fn people_in_the_record_can_be_mentioned_after_a_restart() -> Test {
+    let app = app()?;
+    let svc = app.services();
+    {
+        let mut bot = app.online(&svc, policy()).await?;
+        for (mid, uid, name) in [
+            (601, 12, "小雨"),
+            (602, 13, "阿光"),
+            (603, 14, "双胞胎"),
+            (604, 15, "双胞胎"),
+        ] {
+            bot.event(event("MESSAGE_CREATE", participant(mid, uid, name)), app.at)
+                .await?;
+        }
+        ask(&app, &mut bot, 605, &["都来啦"]).await?;
+        bot.drain().await?;
+    }
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("MESSAGE_CREATE", participant(611, 16, "阿光")), now())
+        .await?;
+    ask(&app, &mut bot, 612, &["@小雨 @阿光 @双胞胎 吃饭"]).await?;
+    bot.drain().await?;
+    let posts = app.mock.sent(POSTS);
+    let last = posts.last().unwrap();
+    assert_eq!(last["content"], "<@12> <@16> @双胞胎 吃饭");
+    check_allowed(last, &["12", "16"]);
+    Ok(())
+}

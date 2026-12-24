@@ -1,5 +1,11 @@
 //! 只有启用共享且有当前可见性信息的频道才可查询。私信永远不可作为翻记录的来源。
-use super::{Engine, channel::Channel, memory, round::Round, sync::SyncContext};
+use super::{
+    Engine,
+    channel::{Channel, sql_id},
+    memory,
+    round::Round,
+    sync::SyncContext,
+};
 use crate::{
     actions::Action,
     models::{ChannelPlace, ChatMessage, IncomingMessage, Role},
@@ -13,7 +19,7 @@ use crate::{
 };
 use rusqlite::{Error, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Default)]
 pub(super) struct Shared {
@@ -182,6 +188,9 @@ fn ago(delta: f64) -> String {
     }
 }
 
+/// 每个频道记住最近多少个说过话的人，按名字 @ 人、设提醒时用。
+const PEOPLE_KEEP: usize = 300;
+
 impl Engine<'_> {
     fn dm_recents_enabled(&self, guild: u64) -> bool {
         let ctx = Context {
@@ -236,6 +245,41 @@ impl Engine<'_> {
         }
         Ok(out)
     }
+    /// 能按名字找到的人：最近在这个频道说过话的，其次是有人设卡的。重启以后也认得。
+    /// 和别的服务器的频道连通时不看人设卡：写的名字多半是那边的人，这里同名的人会被认错。
+    pub(crate) fn known_people(&self, channel: u64) -> Result<Vec<(u64, String)>> {
+        let Some(room) = self.channels.get(&channel).map(|st| st.room) else {
+            return Ok(Vec::new());
+        };
+        let cid = sql_id(channel)?;
+        let key = self.store.conversation_key(cid)?;
+        let mut out = self
+            .store
+            .recent_authors(key, PEOPLE_KEEP, (key < 0).then_some(cid))?;
+        let guild = sql_id(room.guild)?;
+        if let Some(cards) = self.cards
+            && room.dm.is_none()
+            && !self.sync_context(room)?.foreign
+        {
+            let taken: HashSet<_> = out.iter().map(|(_, name)| one_line(name, 32)).collect();
+            let scope = memory::card_scope(self.store, Some(cards), guild)?;
+            let owners = if scope == guild {
+                cards.owners(scope)?
+            } else {
+                cards.owners_seen(scope, guild)?
+            };
+            out.extend(
+                owners
+                    .into_iter()
+                    .filter(|(_, name)| !taken.contains(&one_line(name, 32))),
+            );
+        }
+        Ok(out
+            .into_iter()
+            .filter_map(|(uid, name)| Some((u64::try_from(uid).ok()?, name)))
+            .collect())
+    }
+
     fn display(&self, place: &ChannelPlace) -> String {
         let n = neutralize(&one_line(&place.name, 40));
         match place.parent_id {
