@@ -33,6 +33,7 @@ from .actions import (
     parse_actions,
     parse_response,
     reply_messages,
+    salvage_response,
 )
 from .config import AppConfig
 from .dstools import BilledCancellation
@@ -3003,6 +3004,12 @@ class Engine:
     ) -> tuple[list[Action], str]:
         """解析模型输出，返回 (动作, 写进历史的内容)。cards_here：这次请求里新附了人设卡（还没记进 cards_shown）。"""
         actions, stored = parse_response(completion.content)
+        if stored is None and completion.finish_reason == "length":
+            # 写到一半被截断（太长）：发已经写完的那几条，写了一半的那条不要
+            actions, stored = salvage_response(completion.content)
+            if stored is not None:
+                kept = sum(len(a.messages) for a in actions if a.kind == "reply")
+                log.warning("频道 %s：输出太长被截断，只发已经写完的 %d 条", st.channel_id, kept)
         if stored is None:
             # 对话里有人设卡时不把输出写进日志（里面可能照抄了别人的卡）
             shown = "（附着人设卡或私信记忆，内容略）" if st.cards_shown or st.dm_memory_shown or st.private or cards_here else one_line(completion.content, 200)
@@ -6251,7 +6258,9 @@ class Engine:
             )
             if empty and st.generation == generation:  # 记忆刚被清空就别再花一次钱了
                 self.store.set_outcome(row, "empty")
-                completion, cost, row = await self._call(st, kind, messages, "off", max_tokens)
+                # 重试时不思考，输出上限取两种上限里大的那个：长回复（最多 5 条 × 2000 字）被截断了，这次放得下
+                room = max(max_tokens or 0, self.ec.max_output_tokens, self.ec.max_thinking_tokens)
+                completion, cost, row = await self._call(st, kind, messages, "off", min(MAX_OUTPUT_CAP, room))
         return completion, cost, row
 
     async def _call(

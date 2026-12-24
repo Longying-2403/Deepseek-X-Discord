@@ -766,7 +766,10 @@ class Review(unittest.IsolatedAsyncioTestCase):
         async def hook(call):
             if is_review(call):
                 await engine.handle_message(msg(900, "@小D 在吗", mentions_bot=True))
-                await asyncio.sleep(0.05)  # 模型还在整理……
+                for _ in range(100):  # 模型还在整理……最多等 1 秒（固定等 0.05 秒在慢的机器上偶尔不够）
+                    if len(transport.sent) > sent_before:
+                        break
+                    await asyncio.sleep(0.01)
                 answered.append(len(transport.sent) - sent_before)
 
         llm.hook = hook

@@ -4,8 +4,8 @@
 
 ## 未发布 · Unreleased
 
-- 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词和 3.0.6 的 1～5 条回复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
-- This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5 and flexible replies from 3.0.6. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
+- 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的 1～5 条回复和 3.0.7 的长回复修复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
+- This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5, flexible replies from 3.0.6 and the fix for cut-off long replies from 3.0.7. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
 
 ## [3.1.0] - 2026-12-11
 
@@ -71,6 +71,21 @@
 - `prompts.py`: `build_system_prompt(auto_links=…)`; the link line of the tools block adds "（没人叫你时也能打开）"; one sentence added to the link rules, and the `read` sentence of the action rules changed.
 - `commands.py`: the link line of `/dsadmin 状态`; `whatsnew.py`: the 3.1.0 announcement draft.
 - There are now 1683 tests (new `tests/test_auto_links.py`).
+## [3.0.7] - 2026-12-18
+
+### 中文
+
+- 回复太长、写到一半被截断时，不再整条丢掉。被叫到时，会关掉思考，用 `max_output_tokens` 和 `max_thinking_tokens` 里大的那个上限（默认 6000）重写一次。还是太长的话，先发已经写完的几条，写了一半的那条不发，聊天记录里也只记发出去的。
+- 提示词让它一轮的文字加起来别超过 6000 字左右。
+
+从 3.0.6 升级时，更新 `dsbot` 并重新构建即可，无需更改配置或数据库。
+
+### English
+
+- Replies that are cut off for being too long are no longer dropped. When the bot was called, it retries once without thinking, using the larger of `max_output_tokens` and `max_thinking_tokens` (6000 by default) as the output limit. If the reply is still too long, it sends the messages it finished and leaves out the incomplete one. Only what was sent goes into the chat history.
+- The prompt asks the bot to keep the text of a turn under about 6,000 characters.
+
+To upgrade from 3.0.6, update `dsbot` and rebuild. No configuration or database changes are required.
 
 ## [3.0.6] - 2026-12-18
 

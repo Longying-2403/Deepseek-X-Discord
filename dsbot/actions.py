@@ -16,6 +16,7 @@ MAX_MESSAGE_CHARS = DISCORD_LIMIT
 MAX_MESSAGES_PER_ROUND = MAX_MESSAGES_PER_REPLY  # 多个回复、超长文字分段和图片共用
 SEND_KINDS = ("sticker", "meme", "pick")
 MAX_QUERY_CHARS = 200
+MAX_SALVAGE_TRIES = 200  # 输出被截断时，最多往回试几个“写完整的地方”
 MAX_PERSONA_PARSE_CHARS = 8000  # 解析时先留这么多；超过人设上限（4000 字）的由引擎拒绝并告诉模型
 MAX_CARD_PARSE_CHARS = 4000  # 人设卡同理（上限由引擎按配置检查）
 MAX_MEMORY_OPS = 3  # 一轮里最多改几条长期记忆
@@ -150,6 +151,58 @@ def _load(text: str) -> Any:
             except json.JSONDecodeError:
                 return None
     return None
+
+
+def _load_cut(text: str) -> Any:
+    """写到一半被截断的 JSON：退回到最后一个写完整的字符串或括号，补上没闭合的括号再解析。
+    写了一半的字符串（比如只写了一半的那条话）不要；一个能用的都没有就是 None。"""
+    text = text.strip()
+    fence = re.match(r"```(?:json)?\s*", text, re.I)
+    if fence:
+        text = text[fence.end():]
+    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
+    if not starts:
+        return None
+    text = text[min(starts):]
+    closers: list[str] = []  # 还没闭合的括号，要补的那一半
+    cuts: list[tuple[int, str]] = []  # (写完整到哪里, 那里要补的括号)
+    in_string = escaped = False
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+                cuts.append((i + 1, "".join(reversed(closers))))
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            closers.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not closers:
+                break
+            closers.pop()
+            cuts.append((i + 1, "".join(reversed(closers))))
+            if not closers:
+                break
+    for end, tail in reversed(cuts[-MAX_SALVAGE_TRIES:]):
+        try:
+            return json.loads(text[:end] + tail)
+        except json.JSONDecodeError:
+            continue  # 停在键名后面之类的：再往前退
+    return None
+
+
+def salvage_response(content: str) -> tuple[list[Action], str | None]:
+    """输出太长被截断（finish_reason = length）时：只留已经写完整的动作和话，写进历史的也是这些。
+    一个能用的都没有就是 ([], None)。"""
+    data = _load_cut(content)
+    if data is None:
+        return [], None
+    actions, _ = parse_response(json.dumps(data, ensure_ascii=False))
+    return actions, dump_actions(actions)
 
 
 def reply_messages(raw: list[Any]) -> list[str]:
