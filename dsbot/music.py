@@ -787,6 +787,8 @@ class BiliSource:
                 # 用第一步拿到的信息直接下载（和 yt-dlp 的 --load-info-json 一样），不用再向 B站要一次
                 info = ydl.process_ie_result(yt_dlp.YoutubeDL.sanitize_info(track.info, True), download=True)
             path = _downloaded(info)
+            if path:  # yt-dlp 交回的是绝对路径。下载目录是相对路径时照样用相对的：放完才认得出是自己下载的，删得掉
+                path = str(self.cache / Path(path).name)
             if track.cancel.is_set():
                 raise MusicError("取消了")
             if not path or not Path(path).is_file():

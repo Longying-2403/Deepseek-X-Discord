@@ -22,7 +22,7 @@ Python 继续运行。Rust 先在仓库的 `rust/` 目录建立一个独立 Carg
 | P6 | **本地已完成**。接入人设卡、长期和私信记忆、摘要与复查、服务器组和频道连通 | 已离线验证私信撤回、共享来源、编辑删除、退组、在途权限变化和中断恢复。Discord 权限变化用网关事件回放验证 |
 | P7 | **本地已完成**。接入 DeepSeek 客户端、搜索、X 帖子、网页、图片、表情包和受限文件解析 | 已离线验证逐跳公网校验、工具降级、预算、主动读链接和二次请求的隐私范围。已在 NAS 上验证 Linux 降权和 DeepSeek 短请求 |
 | P8 | **独立测试 Bot 已联调**。接入 Discord 网关、REST 投递和命令 | 在 NAS 测试频道验证点名、编辑、删除和 `/dsadmin 状态`。回读四组全局命令及控制服的 `/dsowner`。成员资格、权限变化、批删、提醒和公告用离线事件回放验证 |
-| P9 | **已完成桌面协议、语音连接和 B 站点歌**。Rust 管理授权、搜索次数和主网关，点歌的辅助进程沿用 Python 的点歌代码 | 已验证签名、拒绝重放、停止与切歌、重连和无人离场。NAS 已实测静音加入及退出，以及从 B 站找歌、下载、解码。在真实语音频道里听歌、真实电脑的开关程序留待单独验收 |
+| P9 | **已完成桌面协议、语音连接和 B 站点歌**。Rust 管理授权、搜索次数和主网关，点歌的辅助进程沿用 Python 的点歌代码 | 已验证签名、拒绝重放、停止与切歌、重连和无人离场。NAS 已实测静音加入及退出，另在正式镜像里从 B 站下载、解码、放完删除。在真实语音频道里听歌、真实电脑的开关程序留待单独验收 |
 | P10 | **独立 NAS 演练通过**。显式选择 [Rust 服务入口](RUST_DEPLOYMENT.md) | 保留 `.env`、只读 `config.toml`、`./data` 及可选桌面端口。关停时结束投递、退出语音、关闭数据库。生产切换需单独执行 |
 
 ## 第一批可复查的结果
@@ -195,6 +195,7 @@ docker run --rm --env-file "$TEST_ENV" --read-only --cap-drop ALL \
 - **权限**　Rust 告诉辅助进程谁在哪个语音频道，以及 Bot 能不能进、能不能说话。没有权限、满员或是舞台频道时说明原因，不去白等。
 - **找歌**　按歌名找歌要用联网搜索，由 [Rust 代办](rust/src/engine/tools/songs.rs)，和搜索共用每日次数，按次记账。超了预算就只用免费的搜索。
 - **结果**　`/ds-music` 的结果大家都看得到。换到下一首、下载失败或没人听了，会在点歌的频道说一声。外来的歌名在发出前转义。
+- **下载**　音频放在 `data/music-cache`。辅助进程先进入这个目录再降权，之后只用相对路径，数据目录本身仍然只有 root 能进。
 - **故障**　辅助进程意外退出时，正在等的人马上得到回话，过几秒自动重启。文字聊天不受影响。
 
 [控制测试](rust/src/voice/tests.rs)、[回放](rust/tests/discord_runtime/music.rs)和[辅助进程测试](tests/test_rust_voice.py)使用替身，不连接 Discord 和 B 站。播放、切歌、删歌和离场的规则由 Python 版的 [test_music.py](tests/test_music.py) 覆盖。
@@ -269,7 +270,7 @@ docker run --rm --env-file "$TEST_ENV" --read-only --cap-drop ALL \
 | --- | --- | --- |
 | Bot 主程序 | [Rust 镜像](rust/Dockerfile) 以 Rust 为入口，保留 Python 解析和语音依赖。原 [Python 镜像](Dockerfile) 继续使用原有挂载 | 加载 [Rust 覆盖配置](docker-compose.rust.yml) 切换，同一数据目录只运行一个实例 |
 | 文件与图片 | [受限子进程](dsbot/files.py) 使用 Python、charset-normalizer、Pillow 和 pypdf 的加密扩展。Linux 上保留降权、内存、CPU 和时间限制 | P7 验证受限用户可以读取解析代码，超时可终止，主进程不直接解析上传文件 |
-| 点歌与语音 | 辅助进程沿用 [dsbot/music.py](dsbot/music.py)、yt-dlp、FFmpeg、discord.py 语音扩展、PyNaCl 和 davey | NAS 实测连接与退出，以及 B 站找歌、下载和解码。待在真实语音频道试听 |
+| 点歌与语音 | 辅助进程沿用 [dsbot/music.py](dsbot/music.py)、yt-dlp、FFmpeg、discord.py 语音扩展、PyNaCl 和 davey | NAS 实测连接与退出，以及 B 站下载和解码。待在真实语音频道试听 |
 | 桌面操作 | 主人电脑上的 [小程序](desktop_agent/agent.py) 使用 Python 3.11 以上、aiohttp 和独立的 `agent.toml`，主动连回 Bot | P9 保留现有授权协议和可选端口 |
 
 切换 Bot 主程序后，镜像中仍有依赖 Python 的辅助组件时，逐项替换并验收后再移除相应依赖。

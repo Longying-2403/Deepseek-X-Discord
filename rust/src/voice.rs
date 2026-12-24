@@ -538,7 +538,7 @@ impl Inner {
                 }
             }
             Some("log") => {
-                let text = one_line(v["text"].as_str().unwrap_or_default(), 300);
+                let text = one_line(v["text"].as_str().unwrap_or_default(), 800);
                 match v["level"].as_str() {
                     Some("INFO") => crate::info!("点歌：{text}"),
                     _ => crate::warning!("点歌：{text}"),

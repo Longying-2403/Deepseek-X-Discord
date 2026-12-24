@@ -661,8 +661,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if let Some(voice) = &self.services.voice
             && let Some(work) = voice.restart(at)
         {
-            self.jobs
-                .push(Box::pin(async move { Ok(Done::Voice(work.await)) }));
+            // 关机时不等它启动完。
+            self.background(async move { Ok(Done::Voice(work.await)) });
         }
         self.expire_deferred(at)?;
         if !self.state.online {

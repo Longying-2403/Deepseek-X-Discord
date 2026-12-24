@@ -425,7 +425,10 @@ class Relay(logging.Handler):
 
     def emit(self, record):
         try:
-            emit("log", level=record.levelname, text=record.getMessage()[:500])
+            text = record.getMessage()[:500]
+            if record.exc_info and record.exc_info[1] is not None:
+                text += f"：{record.exc_info[1]!r}"[:300]
+            emit("log", level=record.levelname, text=text)
         except Exception:
             pass
 
@@ -492,10 +495,11 @@ async def main():
     if discord.VoiceClient.warn_nacl or discord.VoiceClient.warn_dave:
         emit("unavailable", reason="缺少语音加密用的库（用新的 Dockerfile 重新构建镜像）")
         return
-    log = logging.getLogger("dsbot")
-    log.setLevel(logging.INFO)
-    log.addHandler(Relay())
-    log.propagate = False
+    for name, level in (("dsbot", logging.INFO), ("discord", logging.WARNING)):
+        log = logging.getLogger(name)
+        log.setLevel(level)
+        log.addHandler(Relay())
+        log.propagate = False
     async with aiohttp.ClientSession() as http:
         worker = Worker(bot, http, discord.VoiceClient, discord.FFmpegOpusAudio)
         source, client = source_type(worker)

@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -308,6 +309,18 @@ class Player(Gateway):
         self.playing()
         texts, _ = await self.ask({"op": "play", "query": "BV1xx411c7mX", "said": "放 BV1xx411c7mD 吧"})
         self.assertIn("歌7mD", texts[0])
+
+    async def test_errors_reach_the_log_with_their_reason(self):
+        record = logging.LogRecord("discord.voice_state", logging.WARNING, "", 0, "连不上 %s", ("语音",), None)
+        with patch.object(worker, "emit") as sent:
+            worker.Relay().emit(record)
+            try:
+                raise RuntimeError("断了")
+            except RuntimeError as exc:
+                record.exc_info = (type(exc), exc, None)
+            worker.Relay().emit(record)
+        self.assertEqual([c.kwargs["text"] for c in sent.call_args_list],
+                         ["连不上 语音", "连不上 语音：RuntimeError('断了')"])
 
     async def test_it_leaves_when_nobody_listens(self):
         self.playing()

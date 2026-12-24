@@ -292,40 +292,35 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     let (tx, rx) = mpsc::channel(512);
     let (voice_tx, voice_rx) = mpsc::channel(16);
     let check_voice = mode == "--voice-check";
-    let folder = Path::new(if deployed { "data" } else { "test-data" });
     // 演练不连语音，免得和正式的抢同一个语音会话。
-    let voice = if !cfg.bot.music {
-        Err("config.toml 里关掉了（[bot] music = false）".to_owned())
-    } else if mode == "--rehearse" {
-        Err("演练时不连语音".into())
-    } else {
-        fs::create_dir_all(folder)?;
-        let cache = folder.join("music-cache");
-        tokio::select! {
-            biased;
-            _=&mut shutdown=>return Ok(()),
-            v=Voice::launch(app, parser.project(), &cache, voice_tx, tx.clone())=>v,
+    let start_voice = async |events: mpsc::Sender<gateway::Event>| {
+        if !cfg.bot.music {
+            return Err("config.toml 里关掉了（[bot] music = false）".to_owned());
         }
+        if mode == "--rehearse" {
+            return Err("演练时不连语音".into());
+        }
+        let cache = Path::new(if deployed { "data" } else { "test-data" }).join("music-cache");
+        Voice::launch(app, parser.project(), &cache, voice_tx, events).await
     };
-    match &voice {
-        Ok(_) => dsbot::info!("点歌：开（B站）"),
-        Err(why) => dsbot::warning!("点歌用不了：{why}"),
-    }
+    let events = tx.clone();
     let mut rx = rx;
     let listener = gateway::listen_with_voice(&s.discord_token, tx, voice_rx);
     tokio::pin!(listener);
     if check_voice {
-        let v = voice
-            .as_ref()
-            .map_err(|why| format!("语音验证未启动：{why}"))?;
         let channel = required("DSBOT_TEST_VOICE_ID")?;
         launch::voice_channel(&api, r.guilds[0], channel).await?;
+        let v = tokio::select! {
+            biased;
+            _=&mut shutdown=>return Ok(()),
+            v=start_voice(events)=>v.map_err(|why| format!("语音验证未启动：{why}"))?,
+        };
         return tokio::select! {
             out=&mut listener=>out.map_err(Into::into),
-            out=launch::probe(v,&mut rx,app,r.guilds[0],channel)=>out,
+            out=launch::probe(&v,&mut rx,app,r.guilds[0],channel)=>out,
             _=&mut shutdown=>tokio::select! {
                 out=&mut listener=>out.map_err(Into::into),
-                out=launch::close(v,rx)=>out
+                out=launch::close(&v,rx)=>out
             }
         };
     }
@@ -378,17 +373,32 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     if let Some((hub, _)) = &desktop {
         services = services.with_desktop(hub.clone());
     }
-    services = match &voice {
-        Ok(v) => services.with_voice(v.clone()),
-        Err(why) => services.without_voice(why.as_str()),
-    };
-    if production && cfg.bot.sync_commands_on_start {
-        tokio::select! {
-            biased;
-            _=&mut shutdown=>return Ok(()),
-            out=command_sync::sync(&api,&r,cfg.bot.shared_cards,command_sync::Mode::Startup)=>out?,
+    // 点歌的程序启动时会清空下载目录，所以等拿到数据目录的独占锁以后再启动。
+    let synced = async {
+        if production && cfg.bot.sync_commands_on_start {
+            let mode = command_sync::Mode::Startup;
+            command_sync::sync(&api, &r, cfg.bot.shared_cards, mode).await?;
         }
-    }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let voice = tokio::select! {
+        biased;
+        _=&mut shutdown=>return Ok(()),
+        (synced, voice)=async { tokio::join!(synced, start_voice(events)) }=>{
+            synced?;
+            voice
+        }
+    };
+    services = match &voice {
+        Ok(v) => {
+            dsbot::info!("点歌：开（B站）");
+            services.with_voice(v.clone())
+        }
+        Err(why) => {
+            dsbot::warning!("点歌用不了：{why}");
+            services.without_voice(why.as_str())
+        }
+    };
     let mut bot = Bot::new(engine, &data.db, &cfg, &services, &http, api, r)?;
     if production {
         bot = bot.with_joined_guilds();

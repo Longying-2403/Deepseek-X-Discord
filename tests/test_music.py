@@ -1602,6 +1602,18 @@ class RangedDownloadRealYtdlp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(_CdnHandler.hits), 1)  # 一段就下完了
         self.assertRegex(_CdnHandler.hits[0][1], r"^bytes=0-\d+$")  # 带着封顶的 Range
 
+    def test_relative_download_folder(self):
+        """Rust 版的点歌进程先进到下载目录里，之后只用相对路径：它不一定进得去上一层。"""
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.source.cache)
+        source = BiliSource(".")
+        track = Track(url=LINK, title="晴天", info=self.resolved("waf"))
+        track.path = source._download(track)
+        self.assertFalse(Path(track.path).is_absolute())
+        self.assertEqual(Path(track.path).read_bytes(), _CdnHandler.body)
+        source.discard(track)
+        self.assertEqual(os.listdir("."), [])
+
     def test_long_audio_in_several_ranges(self):
         music.CHUNK_BYTES = 16 * 1024  # 假装每段只有 16 KiB：200 KiB 的文件要分十几段
         path = self.source._download(Track(url=LINK, title="晴天", info=self.resolved("waf")))
