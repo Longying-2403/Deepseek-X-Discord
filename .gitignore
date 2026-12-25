@@ -3,9 +3,5 @@ data/
 __pycache__/
 *.pyc
 .venv/
-/rust/target/
-test-data/
-/snapshots/
-/data-rollback/
 desktop_agent/agent.toml
 desktop_agent/agent.log

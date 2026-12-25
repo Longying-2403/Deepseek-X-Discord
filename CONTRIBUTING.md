@@ -1,5 +1,9 @@
 # 参与贡献
 
+> **Python 版不再更新，也不再收改动。** 想参与请看 [`main` 分支的说明](https://github.com/Longying-2403/Deepseek-X-Discord/blob/main/CONTRIBUTING.md)。下面的内容留给想自己接着改这份代码的人。
+>
+> **The Python edition takes no more changes.** Please contribute to the [`main` branch](https://github.com/Longying-2403/Deepseek-X-Discord/blob/main/CONTRIBUTING.md). The rest of this page is for anyone who wants to keep working on this code on their own.
+
 欢迎一起改进这个 bot！报 bug、提建议、改文档、写代码都可以。
 
 > English speakers are welcome too — issues and pull requests in English are fine.

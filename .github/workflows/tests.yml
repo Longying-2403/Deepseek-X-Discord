@@ -1,145 +1,18 @@
-# 中文版、英文版和 Rust 迁移分支都保留 Python 回归测试。
+# Python 版存档：推送到 python 分支时，在几个 Python 版本上跑单元测试和离线自检。
 name: tests
 
 on:
   push:
-    branches: [main, english, rust]
-  pull_request:
+    branches: [python]
   workflow_dispatch: # 也可以在 Actions 页面手动运行
 
 permissions:
   contents: read
 
-env:
-  # 不带调试信息：编译快、缓存小，出错时照样有文件名和行号
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_INCREMENTAL: "0"
-
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
-  # 同一个 PR 又推了新提交时，取消还没跑完的旧一轮
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: tests-${{ github.ref }}
 
 jobs:
-  # 各项分开跑：格式或 clippy 不过时，测试和镜像照样有结果
-  lint:
-    name: Rust 格式和静态检查
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            rust/target
-          key: lint-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}
-      - name: 准备 rust-toolchain.toml 指定的版本
-        run: rustup toolchain install && cargo --version
-      - name: 格式
-        run: cargo fmt --manifest-path rust/Cargo.toml --check
-      - name: clippy
-        run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-
-  rust:
-    name: Rust 测试（逐项对照 Python）
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            rust/target
-          key: test-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}
-      - name: 准备 rust-toolchain.toml 指定的版本
-        run: rustup toolchain install && cargo --version
-
-      - name: 安装解析和桌面协议互通测试依赖
-        run: |
-          python -m pip install 'Pillow>=10.0' 'pypdf[crypto]>=5.0' 'charset-normalizer>=3.0' 'aiohttp>=3.9'
-          echo "DSBOT_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-
-      - name: 对照对话、记忆、工具、解析子进程与 SQLite 三库读写
-        run: python -S tests/compare_rust.py
-
-      - name: 验证以 root 启动时解析子进程先降权再读取附件
-        run: |
-          worker=$(cargo test --locked --manifest-path rust/Cargo.toml --test files_worker --no-run --message-format=json |
-            python -c 'import json,sys; print(next(x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and x["target"]["name"]=="files_worker"))')
-          test -n "$worker"
-          libs=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
-          docker run --rm --read-only --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL \
-            --security-opt no-new-privileges --pids-limit 64 --memory 1g \
-            -v "$worker:/worker:ro" -v "$PWD/dsbot:/project/dsbot:ro" \
-            -v "$libs:/usr/local/lib/python3.12/site-packages:ro" \
-            -e DSBOT_TEST_PYTHON=/usr/local/bin/python -e DSBOT_TEST_PROJECT=/project -e DSBOT_TEST_ROOT=1 \
-            python:3.12-slim-trixie /worker --exact root_is_dropped_and_worker_can_import_parsers
-
-  image:
-    name: 正式镜像（自检、建库、升级、备份还原）
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: 构建上下文包含嵌套源码，不带凭据和数据
-        run: |
-          probe=$(mktemp -d)
-          cp .dockerignore "$probe/"
-          mkdir -p "$probe/rust" "$probe/data"
-          cp -r rust/src "$probe/rust/"
-          touch "$probe/.env" "$probe/data/example.sqlite3"
-          printf 'FROM scratch\nCOPY . /context\nCMD ["unused"]\n' | docker build --network none -t dsbot-context-check -f - "$probe"
-          id=$(docker create dsbot-context-check)
-          trap 'docker rm "$id" >/dev/null' EXIT
-          docker cp "$id:/context" "$probe/export"
-          diff -r -x __pycache__ "$probe/rust/src" "$probe/export/rust/src"
-          test ! -e "$probe/export/.env"
-          test ! -e "$probe/export/data/example.sqlite3"
-
-      - name: 构建正式镜像
-        run: docker build --target deployment -f rust/Dockerfile --build-arg CARGO_BUILD_JOBS=4 -t dsbot-rust:local .
-
-      # 语音加密库升级后可能不配套：头像会亮，别人却听不到。放一段声音，在对面解密了听
-      - name: 点歌放出来的声音对面听得到
-        run: >-
-          docker run --rm --network none --read-only --tmpfs /tmp -e DSBOT_NEED_SOUND=1 -e PYTHONDONTWRITEBYTECODE=1
-          -v "$PWD/tests:/t/tests:ro" -v "$PWD/rust/src/voice:/t/rust/src/voice:ro" -w /t
-          --entrypoint python dsbot-rust:local -m unittest tests.test_voice_sound
-
-      - name: 用正式的 Compose 文件离线跑一遍
-        run: |
-          work=$(mktemp -d)
-          mkdir "$work/data" "$work/snapshots"
-          cp config.toml docker-compose.yml docker-compose.rust.yml "$work/"
-          cd "$work"
-          printf 'DISCORD_TOKEN=ci-dummy\nDEEPSEEK_API_KEY=ci-dummy\nOWNER_ID=1\nDSBOT_APP_ID=2\n' > .env
-          printf 'services:\n  dsbot:\n    network_mode: none\n    volumes: ["./snapshots:/snapshots"]\n' > offline.yml
-          # NAS 上的文件夹多半属于自己的帐号，不属于容器里的 root
-          sudo chown 1026:100 data snapshots
-          compose() { docker compose -f docker-compose.yml -f docker-compose.rust.yml -f offline.yml "$@"; }
-          compose config -q
-          bot() { compose run --rm --no-deps -T "$@"; }
-          snapshot() { bot --entrypoint python dsbot -I -B /app/tools/rust_migration.py "$@"; }
-          check=$(bot dsbot --check)
-          echo "$check"
-          grep -q '点歌可以用' <<< "$check"  # yt-dlp、ffmpeg、语音库都在，降权以后也起得来
-          bot dsbot --init-data
-          if bot dsbot --init-data; then echo '已有数据时不该再建库'; exit 1; fi
-          sudo chown -R 1026:100 data  # 数据库文件也可能属于别的帐号
-          snapshot backup /app/data /snapshots/before
-          snapshot verify /snapshots/before
-          bot dsbot --migrate
-          bot dsbot --migrate
-          snapshot restore /snapshots/before /snapshots/rollback
-          refused=$(bot -e DSBOT_TEST_APP_ID=1 dsbot --serve 2>&1) && { echo '测试范围不该能启动正式服务'; exit 1; }
-          grep -q '不能混用测试范围' <<< "$refused"  # 是因为这个才停的，不是别的错
-
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
