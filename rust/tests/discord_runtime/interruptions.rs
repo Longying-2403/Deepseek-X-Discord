@@ -51,6 +51,55 @@ async fn a_new_session_keeps_the_reply_in_flight_and_the_question_behind_it() ->
     Ok(())
 }
 
+/// 回复在发送队列里等的时候，连通的另一个频道有人删了消息：没提到它的照常发，提到了的不发，但要加个记号。
+#[tokio::test(flavor = "current_thread")]
+async fn a_linked_message_deleted_at_the_send_queue_only_holds_back_its_quote() -> Test {
+    for quoting in [false, true] {
+        let app = App::new()?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        bot.engine.link_channels(100, 200, now())?;
+        let mut other = message(600, "我家在南京路八号");
+        other["channel_id"] = "200".into();
+        other["guild_id"] = "2".into();
+        other["mentions"] = json!([]);
+        bot.event(event("MESSAGE_CREATE", other), now()).await?;
+        let text = if quoting {
+            "小明说我家在南京路八号"
+        } else {
+            "没聊什么，@小明 自己看"
+        };
+        let answer = json!({"actions":[{"type":"reply","messages":[text]}]});
+        app.mock.answer.replace(Some(answer));
+        let ask = message(601, "<@999> 他们在聊什么");
+        bot.event(event("MESSAGE_CREATE", ask), now()).await?;
+        app.mock
+            .paused
+            .interrupt("before-guild-post", bot.drain())
+            .await?;
+        assert!(app.mock.prompts.borrow()[0].to_string().contains("南京路"));
+        let gone = json!({"id":"600","channel_id":"200","guild_id":"2"});
+        bot.event(event("MESSAGE_DELETE", gone), now()).await?;
+        app.mock.paused.release.notify_one();
+        bot.drain().await?;
+        let posts = app.mock.sent(POSTS);
+        let marks = app
+            .mock
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| c[0] == "PUT")
+            .count();
+        assert_eq!((posts.len(), marks), if quoting { (0, 1) } else { (1, 0) });
+        if !quoting {
+            // 名字照样换成提醒，不能因为别处的删除少了这一步。
+            assert!(contents(&posts)[0].contains("<@11>"));
+        }
+        assert_eq!(app.mock.prompts.borrow().len(), 1);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_guild_outage_holds_its_replies_without_touching_other_guilds() -> Test {
     for removed in [false, true] {

@@ -1,9 +1,10 @@
 //! 对应 tests/test_chatsync*.py 中的会话隔离、历史、来源、拒绝和重启场景。
 use dsbot::{
     config::AppConfig,
-    engine::{Engine, Failure, Outgoing, Request, Step},
+    engine::{Engine, Failure, Outbox, Outgoing, Request, Step},
     models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage},
     prompts::PASSIVE_REJECTED,
+    settings::Scope,
     store::{Store, sync::SyncError},
 };
 use serde_json::{Value, json};
@@ -517,42 +518,166 @@ fn edits_reach_both_copies_and_clear_removes_a_former_origin() -> Test {
     Ok(())
 }
 
+/// 发完这一轮，返回发出去的文字和加的表情。
+fn delivered(e: &mut Engine<'_>, mut out: Outbox) -> rusqlite::Result<Vec<String>> {
+    let mut all = Vec::new();
+    while let Some(item) = e.next_send(&mut out)? {
+        match item {
+            Outgoing::Text { text, .. } => all.push(text),
+            Outgoing::React { message_id, emoji } => all.push(format!("{message_id}{emoji}")),
+            _ => {}
+        }
+        e.acknowledge(&mut out, true)?;
+    }
+    Ok(all)
+}
+fn sending(step: Step<'_>) -> Outbox {
+    let Step::Send(out) = step else {
+        panic!("回复不见了")
+    };
+    out
+}
+
+/// 和同一个频道一样：另一边改了、删了旧消息，这边正在进行的回复照常发出，也不多问一次模型。
 #[test]
-fn audit_sync_withdrawal() -> Test {
-    let cfg = AppConfig::default();
-    let db = Store::in_memory()?;
-    let mut e = world(&db, &cfg)?;
-    e.link_channels(A, B, T)?;
-    say(&mut e, 1, B, "待撤回", T)?;
-    e.handle_message(msg(2, A, "刚才聊什么", true), T + 2.)?;
-    let r = request(e.start(A, &info(), T + 2.)?);
-    assert!(json!(r.payload()).to_string().contains("待撤回"));
-    e.handle_delete(B, &[1])?;
-    assert!(matches!(
-        e.finish(r, Ok(reply("待撤回")), T + 3.)?,
-        Step::Idle
-    ));
-    let retry = request(e.start(A, &info(), T + 4.)?);
-    assert!(!json!(retry.payload()).to_string().contains("待撤回"));
+fn old_messages_changing_in_a_linked_channel_never_drop_a_reply() -> Test {
+    for (edit, typing) in [(true, false), (true, true), (false, false), (false, true)] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, "周六去爬山吗", T)?;
+        e.handle_message(msg(2, A, "中午吃什么", true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        assert!(json!(r.payload()).to_string().contains("周六去爬山吗"));
+        let change = |e: &mut Engine<'_>| {
+            if edit {
+                e.handle_edit(msg(1, B, "周日去爬山吗", true), true, T + 3.)
+            } else {
+                e.handle_delete(B, &[1])
+            }
+        };
+        if !typing {
+            change(&mut e)?;
+        }
+        let out = sending(e.finish(r, Ok(reply("吃面吧")), T + 4.)?);
+        if typing {
+            change(&mut e)?;
+        }
+        assert_eq!(delivered(&mut e, out)?, ["吃面吧"], "{edit} {typing}");
+        assert_eq!(db.day_stats("2026-10-07", None, None)?.calls, 2);
+        let stored = history(&db, key)?;
+        assert!(!stored.contains("周六去爬山吗") && stored.contains("吃面吧"));
+        assert_eq!(stored.contains("周日去爬山吗"), edit);
+    }
+    Ok(())
+}
+
+/// 改了字的照常回答，哪怕提到了它。删掉的才不再说出去。
+#[test]
+fn a_reply_only_leaves_out_what_was_deleted_in_the_linked_channel() -> Test {
+    const SAID: &str = "我家在南京路八号";
+    let both = || Completion {
+        content: json!({"actions":[{"type":"reply","messages":
+            [format!("小红说{SAID}"), "别的没聊什么"]}]})
+        .to_string(),
+        ..Default::default()
+    };
+    for (edit, expected) in [
+        (true, vec!["小红说我家在南京路八号", "别的没聊什么"]),
+        (false, vec!["别的没聊什么"]),
+    ] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, SAID, T)?;
+        e.handle_message(msg(2, A, "他们在聊什么", true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        let out = sending(e.finish(r, Ok(both()), T + 3.)?);
+        if edit {
+            e.handle_edit(msg(1, B, "我家在北京路八号", true), true, T + 4.)?;
+        } else {
+            e.handle_delete(B, &[1])?;
+        }
+        assert_eq!(delivered(&mut e, out)?, expected);
+        assert_eq!(history(&db, key)?.contains(SAID), edit);
+    }
     Ok(())
 }
 
 #[test]
-fn only_the_remote_messages_in_the_request_can_cancel_delivery() -> Test {
+fn a_deleted_remote_message_is_asked_about_again_or_flagged_but_never_ignored() -> Test {
+    const SAID: &str = "我家在南京路八号";
+    for typing in [false, true] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, SAID, T)?;
+        e.handle_message(msg(2, A, "他们在聊什么", true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        let answer = Ok(reply("小红说我家在南京路八号"));
+        if typing {
+            // 只有这一段，不能发了，就在叫它的消息上加个记号。
+            let out = sending(e.finish(r, answer, T + 3.)?);
+            e.handle_delete(B, &[1])?;
+            assert_eq!(delivered(&mut e, out)?, ["2⚠️"]);
+        } else {
+            e.handle_delete(B, &[1])?;
+            assert!(matches!(e.finish(r, answer, T + 3.)?, Step::Idle));
+            let again = request(e.start(A, &info(), T + 4.)?);
+            assert!(!json!(again.payload()).to_string().contains(SAID));
+            let out = sending(e.finish(again, Ok(reply("他删掉了")), T + 5.)?);
+            assert_eq!(delivered(&mut e, out)?, ["他删掉了"]);
+        }
+        assert!(!history(&db, key)?.contains(SAID));
+    }
+    Ok(())
+}
+
+/// 回复里提到过的那句后来删了：同一个人到别的频道叫它时，不再把那段回复带过去。
+#[test]
+fn a_reply_quoting_a_message_deleted_later_does_not_travel_to_other_channels() -> Test {
+    const SAID: &str = "我家在南京路八号";
+    for deleted in [false, true] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        e.settings
+            .set(Scope::Guild(1), "share_memory", &json!(true))?;
+        e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, SAID, T)?;
+        e.handle_message(msg(2, A, "他们在聊什么", true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        let out = sending(e.finish(r, Ok(reply("小红说我家在南京路八号")), T + 3.)?);
+        assert_eq!(delivered(&mut e, out)?.len(), 1);
+        if deleted {
+            e.handle_delete(B, &[1])?;
+        }
+        let same = IncomingMessage {
+            author_id: A + 11,
+            ..msg(3, C, "在吗", true)
+        };
+        e.handle_message(same, T + 10.)?;
+        let r = request(e.start(C, &info(), T + 10.)?);
+        assert_eq!(json!(r.payload()).to_string().contains(SAID), !deleted);
+    }
+    Ok(())
+}
+
+/// 发错频道，删了重发到这边：这边的回答提到同样的话是应该的。
+#[test]
+fn moving_a_question_to_the_other_linked_channel_still_gets_an_answer() -> Test {
     let cfg = AppConfig::default();
     let db = Store::in_memory()?;
     let mut e = world(&db, &cfg)?;
-    let key = e.link_channels(A, B, T)?;
-    say(&mut e, 1, B, "稍后撤回的原话", T)?;
-    e.handle_message(msg(2, A, "刚才聊什么", true), T + 2.)?;
+    e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, "今晚八点开黑有人吗", T)?;
+    e.handle_message(msg(2, A, "今晚八点开黑有人吗", true), T + 2.)?;
     let r = request(e.start(A, &info(), T + 2.)?);
-    e.handle_delete(B, &[99])?;
-    let Step::Send(mut out) = e.finish(r, Ok(reply("我看到稍后撤回的原话")), T + 3.)?
-    else {
-        panic!("无关删除不应打断对话");
-    };
-    e.handle_edit(msg(1, B, "改过的话", true), true, T + 4.)?;
-    assert!(e.next_send(&mut out)?.is_none());
-    assert!(!history(&db, key)?.contains("我看到稍后撤回的原话"));
+    e.handle_delete(B, &[1])?;
+    let out = sending(e.finish(r, Ok(reply("今晚八点开黑，算我一个")), T + 3.)?);
+    assert_eq!(delivered(&mut e, out)?, ["今晚八点开黑，算我一个"]);
     Ok(())
 }

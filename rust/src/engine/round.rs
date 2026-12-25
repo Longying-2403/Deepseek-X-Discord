@@ -4,11 +4,13 @@ use super::{
     budget::{Call, Limits},
     channel::{Lease, Room, same_home, sql_id},
     memory::{self, MemoryRound},
+    privacy::Quote,
     proactive::{Mode, Policy},
     sharing::Shared,
     sync::SyncContext,
 };
 use crate::{
+    actions::Action,
     config::AppConfig,
     llm::{RequestOptions, Thinking, build_messages},
     models::{ChannelInfo, ChatMessage, IncomingMessage, Role},
@@ -19,7 +21,7 @@ use crate::{
 };
 use rusqlite::{Error, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::{collections::BTreeMap, rc::Rc};
 
 const OUTPUT_CAP: usize = 8000;
 
@@ -43,7 +45,7 @@ pub(super) struct Round {
     pub shared: Shared,
     pub bot_name: String,
     /// 照念了人设卡、正在让它重说：原来的动作，和那次请求的记账行。
-    pub rewrite: Option<(Vec<crate::actions::Action>, i64)>,
+    pub rewrite: Option<(Vec<Action>, i64)>,
     /// 先去办的每一步：问了什么、它要办什么。最后和回话一起写进记录。
     pub steps: Vec<(Value, String)>,
     /// 看完主人指的文件以后，还能照着改一次人设。
@@ -60,8 +62,8 @@ impl Round {
         self.lease.batch.current(id)
     }
 
-    /// 先按模型看到的点名确定发起人，再检查原话。不能转由同轮的其他人授权。
-    pub(super) fn caller(&self, to: Option<i32>) -> Option<&IncomingMessage> {
+    /// 按模型看到的点名确定是谁要办的。
+    fn asker(&self, to: Option<i32>) -> Option<&IncomingMessage> {
         let sid = to
             .filter(|n| self.targets.contains(n))
             .or_else(|| self.targets.last().copied())?;
@@ -69,7 +71,41 @@ impl Round {
             .iter()
             .find(|(n, m)| *n == sid && m.trigger && !m.is_bot)
             .map(|(_, m)| m)
-            .filter(|m| self.source_current(m.message_id))
+    }
+
+    /// 先确定发起人，再检查原话。不能转由同轮的其他人授权。
+    pub(super) fn caller(&self, to: Option<i32>) -> Option<&IncomingMessage> {
+        self.asker(to).filter(|m| self.source_current(m.message_id))
+    }
+
+    /// 等模型的时候，要它办事的那句话被改了。照旧话办不对，不办又和回话里说的对不上，
+    /// 只能拿改过的内容重新问。删掉的不用问，那件事不办就是了。
+    pub(super) fn outdated<'b>(&self, mut ops: impl Iterator<Item = &'b Action>) -> bool {
+        let batch = &self.lease.batch;
+        let edited = |m: &IncomingMessage| batch.edited(m.message_id);
+        ops.any(|op| match op {
+            Action::Remind { to, .. }
+            | Action::Music { to, .. }
+            | Action::Desktop { to, .. }
+            | Action::Persona { to, .. } => self.asker(*to).is_some_and(edited),
+            Action::Card { to, .. } => {
+                self.targets.contains(to) && self.asker(Some(*to)).is_some_and(edited)
+            }
+            // 记忆没写是谁要记的，叫它的几条里有一条变了，就分不清还该不该记。
+            Action::Memory(_) | Action::DmMemory(_) => {
+                let mut calls = self.numbered.iter().filter(|(_, m)| m.trigger);
+                calls.clone().any(|(_, m)| !batch.current(m.message_id))
+                    && calls.any(|(_, m)| !batch.gone(m.message_id))
+            }
+            _ => false,
+        })
+    }
+
+    /// 回话里提到了别的频道的一条消息，它在等模型的时候被删了。
+    pub(super) fn leaks(&self, actions: &[Action]) -> bool {
+        actions.iter().any(|a| {
+            matches!(a, Action::Reply { messages, .. } if messages.iter().any(|m| self.lease.leaks(m)))
+        })
     }
 
     pub fn kind(&self) -> &'static str {
@@ -416,17 +452,12 @@ impl<'a> Engine<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         if !remote.is_empty() {
-            // msgmap 还保留了压缩以前的编号。只监听实际进入这次请求的异地消息。
-            let mut seen = BTreeMap::<u64, HashSet<u64>>::new();
-            for (sid, _) in crate::render::numbered_history(&history, &info.bot_name) {
+            // msgmap 还保留了压缩以前的编号。只登记实际进入这次请求的异地消息。
+            for (sid, line) in crate::render::numbered_history(&history, &info.bot_name) {
                 if let Some(&(source, mid)) = sid.and_then(|n| remote.get(&n)) {
-                    seen.entry(source).or_default().insert(mid);
+                    let kept = self.sources.watch_message(source, mid);
+                    shared.quotes.push(Quote::new(kept, &line));
                 }
-            }
-            for (source, ids) in seen {
-                shared
-                    .sources
-                    .push(self.sources.watch_messages(source, ids));
             }
         }
         let input = build_messages(system, history, content);
@@ -445,7 +476,14 @@ impl<'a> Engine<'a> {
         lease.people = memory
             .quoted()
             .map(|(user, texts)| (self.sources.watch_person(user), texts))
+            .chain(std::mem::take(&mut shared.people))
             .collect();
+        lease.quotes = Rc::new(std::mem::take(&mut shared.quotes));
+        lease.asked = numbered
+            .iter()
+            .map(|(_, m)| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let restarts = st.restarts;
         if restarts > 0 && mode != Mode::Mention {
             st.restarts = 0;

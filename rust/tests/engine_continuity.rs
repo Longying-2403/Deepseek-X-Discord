@@ -192,6 +192,125 @@ fn fixing_a_typo_keeps_the_reply_and_updates_the_record() -> Test {
     Ok(())
 }
 
+/// 要它办事的那句改了错字：照改过的重新问一次再办，不能嘴上说办好了其实没办。
+#[test]
+fn fixing_a_typo_in_a_request_asks_again_and_then_does_it() -> Test {
+    for (op, fields) in [
+        ("memory", json!({"op":"add","text":"周五晚上开黑"})),
+        ("card", json!({"to":1,"text":"爱打游戏"})),
+        ("remind", json!({"to":1,"text":"开黑","minutes":30})),
+    ] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        let done = |f: &Fixture| -> rusqlite::Result<bool> {
+            Ok(match op {
+                "memory" => !f.mem.entries(1)?.is_empty(),
+                "card" => f.cards.get(1, 11)?.is_some(),
+                _ => f.db.reminder(1)?.is_some(),
+            })
+        };
+        let answer = |text: &str| {
+            let mut act = fields.clone();
+            act["type"] = json!(op);
+            output(json!([act, {"type":"reply","messages":[text]}]))
+        };
+        e.handle_message(msg(100, 2, "记住周五晚上开嘿"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        e.handle_edit(msg(100, 2, "记住周五晚上开黑"), true, T + 1.)?;
+        assert!(matches!(
+            e.finish(r, Ok(answer("旧的")), T + 3.)?,
+            Step::Idle
+        ));
+        assert!(!done(&f)?, "{op}");
+        let r = req(e.start(100, &info(), T + 3.)?);
+        let body = json!(r.payload()).to_string();
+        assert!(body.contains("开黑") && !body.contains("开嘿"));
+        // Discord 补上预览、重发同样的内容不算改过。
+        e.handle_edit(msg(100, 2, "记住周五晚上开黑"), true, T + 4.)?;
+        let step = e.finish(r, Ok(answer("办好了")), T + 5.)?;
+        assert_eq!(sent(&mut e, step)?, ["办好了"], "{op}");
+        assert!(done(&f)?, "{op}");
+        assert_eq!(f.calls()?, 2);
+        assert!(!f.stored(100)?.contains("旧的"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_that_keeps_changing_ends_with_a_warning() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 2, "记住第 0 版"), T)?;
+    for turn in 1..=3 {
+        let at = T + f64::from(turn) * 10.;
+        let r = req(e.start(100, &info(), at)?);
+        e.handle_edit(msg(100, 2, &format!("记住第 {turn} 版")), true, at + 1.)?;
+        let old = json!([{"type":"memory","op":"add","text":format!("第 {} 版", turn - 1)},
+            {"type":"reply","messages":["记住了"]}]);
+        let step = e.finish(r, Ok(output(old)), at + 2.)?;
+        if turn < 3 {
+            assert!(matches!(step, Step::Idle));
+            continue;
+        }
+        let Step::Send(mut out) = step else {
+            panic!("也要让他知道")
+        };
+        assert!(matches!(
+            e.next_send(&mut out)?,
+            Some(Outgoing::React { message_id: 2, emoji }) if emoji == "⚠️"
+        ));
+    }
+    assert!(f.mem.entries(1)?.is_empty());
+    Ok(())
+}
+
+/// 改成不叫它了，就是不要它办了：不办，也不用再回。
+#[test]
+fn taking_the_mention_out_of_a_request_cancels_it() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 2, "记住周五开黑"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    let mut update = msg(100, 2, "算了");
+    update.mentions_bot = false;
+    e.handle_edit(update, true, T + 1.)?;
+    let old = json!([{"type":"memory","op":"add","text":"周五开黑"},{"type":"reply","messages":["记住了"]}]);
+    assert!(matches!(e.finish(r, Ok(output(old)), T + 2.)?, Step::Idle));
+    assert!(matches!(e.start(100, &info(), T + 3.)?, Step::Idle));
+    assert!(f.mem.entries(1)?.is_empty());
+    assert_eq!(f.calls()?, 1);
+    Ok(())
+}
+
+/// 两个人同时叫它，其中一个删了自己的话：要记的事分不清是谁说的，只拿剩下那个人的重新问。
+#[test]
+fn a_memory_is_checked_again_when_one_of_two_callers_deletes_the_request() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 2, "记住我周五请假"), T)?;
+    let other = IncomingMessage {
+        author_id: 22,
+        author_name: "乙".into(),
+        ..msg(100, 3, "记住周六开黑")
+    };
+    e.handle_message(other, T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.handle_delete(100, &[2])?;
+    let add = |text: &str| json!({"type":"memory","op":"add","text":text});
+    let say = json!({"type":"reply","messages":["都记住了"]});
+    let both = json!([add("甲周五请假"), add("周六开黑"), say]);
+    assert!(matches!(e.finish(r, Ok(output(both)), T + 2.)?, Step::Idle));
+    assert!(f.mem.entries(1)?.is_empty());
+    let r = req(e.start(100, &info(), T + 3.)?);
+    assert!(!json!(r.payload()).to_string().contains("请假"));
+    let step = e.finish(r, Ok(output(json!([add("周六开黑"), say]))), T + 5.)?;
+    assert_eq!(sent(&mut e, step)?, ["都记住了"]);
+    let saved = f.mem.entries(1)?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].text, "周六开黑");
+    Ok(())
+}
+
 #[test]
 fn deleting_the_question_skips_only_its_answer() -> Test {
     let f = Fixture::new()?;
@@ -447,6 +566,33 @@ fn a_reply_cut_inside_its_first_message_sends_nothing() -> Test {
     let retry = req(e.finish(first, Ok(cut_off(&story(1), 600)), T + 5.)?);
     let step = e.finish(retry, Ok(cut_off(&story(1), 600)), T + 9.)?;
     assert!(sent(&mut e, step)?.is_empty());
+    Ok(())
+}
+
+/// 没按格式写的一大段话，两次都太长：写出来的照发，不能一声不吭。
+#[test]
+fn a_plain_text_answer_cut_off_twice_is_still_sent() -> Test {
+    let story = "从前有座山[笑]，山里有座庙。".repeat(150);
+    for text in [
+        story.as_str(),
+        "说明 {\"type\":\"persona\",\"text\":\"新的\"}",
+        "[\"半句",
+    ] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.handle_message(msg(100, 2, "讲个很长的故事"), T)?;
+        let first = req(e.start(100, &info(), T)?);
+        let cut = || Ok(cut_off(text, usize::MAX));
+        let retry = req(e.finish(first, cut(), T + 5.)?);
+        let step = e.finish(retry, cut(), T + 9.)?;
+        let texts = sent(&mut e, step)?;
+        if text == story {
+            assert!(texts.len() > 1);
+            assert_eq!(texts.concat(), story);
+        } else {
+            assert!(texts.is_empty(), "残缺的指令不能当成话发出去：{texts:?}");
+        }
+    }
     Ok(())
 }
 

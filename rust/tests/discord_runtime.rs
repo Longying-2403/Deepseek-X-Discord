@@ -138,6 +138,8 @@ struct Mock {
     calls: Rc<RefCell<Vec<Value>>>,
     prompts: Rc<RefCell<Vec<Value>>>,
     primary: Rc<RefCell<Option<DiscordError>>>,
+    /// 查第二个服务器的成员时，先失败这么多次。
+    failing: Rc<Cell<u32>>,
     paused: Rc<Pause>,
     answer: Rc<RefCell<Option<Value>>>,
     response: Rc<RefCell<Option<(u16, Value)>>>,
@@ -227,6 +229,13 @@ impl Api for Mock {
         match (method, path) {
             ("GET", "/guilds/1/members/11") if self.primary.borrow().is_some() => {
                 Err(self.primary.borrow().unwrap())
+            }
+            ("GET", "/guilds/2/members/11") if self.failing.get() > 0 => {
+                self.failing.set(self.failing.get() - 1);
+                Err(DiscordError {
+                    status: Some(503),
+                    code: None,
+                })
             }
             ("GET", "/guilds/1/members/11" | "/guilds/2/members/11") => {
                 Ok(json!({"user":{"id":"11"}}))

@@ -557,8 +557,11 @@ fn editing_an_undo_request_keeps_the_change_available_to_undo_later() -> Test {
     e.handle_message(msg(502, OWNER, "撤销上次修改"), T + 30.)?;
     let r = req(e.start(100, &info(), T + 30.)?);
     e.handle_edit(msg(502, OWNER, "先别撤销"), true, T + 31.)?;
-    let second = req(e.finish(r, Ok(done(undo.clone())), T + 32.)?);
-    assert!(body(&second).contains("没改人设"));
+    let step = e.finish(r, Ok(done(undo.clone())), T + 32.)?;
+    assert!(matches!(step, Step::Idle));
+    // 照改过的话重新问，不是只告诉它没办成。
+    let second = req(e.start(100, &info(), T + 32.)?);
+    assert!(body(&second).contains("先别撤销") && !body(&second).contains("撤销上次修改"));
     assert!(e.take_marks().is_empty());
     assert_eq!(f.history()?.len(), 1);
     assert_eq!(persona(&e, Scope::Guild(1)).as_deref(), Some(NEW));
@@ -568,6 +571,26 @@ fn editing_an_undo_request_keeps_the_change_available_to_undo_later() -> Test {
     let (_, marks) = turn(&mut e, T + 90., msg(503, OWNER, "现在撤销"), undo)?;
     assert_eq!(marks, [503]);
     assert!(persona(&e, Scope::Guild(1)).is_none());
+    Ok(())
+}
+
+/// 主人改了个错字：重新问一次就按改过的办好，不用他再说一遍。
+#[test]
+fn fixing_a_typo_in_a_persona_request_still_changes_it() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(501, OWNER, "以后说话毒蛇一点"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    e.handle_edit(msg(501, OWNER, "以后说话毒舌一点"), true, T + 1.)?;
+    let step = e.finish(r, Ok(done(change(1, "变成一条毒蛇"))), T + 2.)?;
+    assert!(matches!(step, Step::Idle));
+    assert!(f.history()?.is_empty());
+    let r = req(e.start(100, &info(), T + 2.)?);
+    let second = req(e.finish(r, Ok(done(change(1, NEW))), T + 3.)?);
+    let step = e.finish(second, Ok(done(say("改好了"))), T + 4.)?;
+    assert_eq!(sent(&mut e, step)?, ["改好了"]);
+    assert_eq!(e.take_marks(), [(100, 501, "📝")]);
+    assert_eq!(persona(&e, Scope::Guild(1)).as_deref(), Some(NEW));
     Ok(())
 }
 

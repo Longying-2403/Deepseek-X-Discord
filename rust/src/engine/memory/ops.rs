@@ -23,27 +23,46 @@ fn pairs(text: &str) -> HashSet<(char, char)> {
     text.chars().zip(text.chars().skip(1)).collect()
 }
 
-/// 四字以上的原话或六成相邻字对相符时视为涉及同一件事。
-pub fn reveals(text: &str, secrets: &[String], already: &str) -> bool {
-    if secrets.is_empty() || text.is_empty() {
-        return false;
+/// 一段话，用来逐条核对它涉及了哪些内容。原本就公开的 already 不算。
+pub struct Speech {
+    text: (String, HashSet<(char, char)>),
+    already: (String, HashSet<(char, char)>),
+}
+
+impl Speech {
+    pub fn new(text: &str, already: &str) -> Self {
+        let split = |s: &str| {
+            let s = squash(s);
+            let grams = pairs(&s);
+            (s, grams)
+        };
+        Self {
+            text: split(text),
+            already: split(already),
+        }
     }
-    let text = squash(text);
-    let already = squash(already);
-    let current = pairs(&text);
-    let old = pairs(&already);
-    secrets.iter().any(|secret| {
+
+    /// 四字以上的原话或六成相邻字对相符时视为涉及同一件事。
+    pub fn mentions(&self, secret: &str) -> bool {
         let secret = squash(secret);
         if secret.chars().count() < 4 {
             return false;
         }
         let needed = pairs(&secret);
-        let overlaps = |s: &str, grams: &HashSet<_>| {
+        let overlaps = |(s, grams): &(String, HashSet<_>)| {
             s.contains(&secret)
                 || (needed.len() >= 3 && needed.intersection(grams).count() * 5 >= needed.len() * 3)
         };
-        overlaps(&text, &current) && !overlaps(&already, &old)
-    })
+        overlaps(&self.text) && !overlaps(&self.already)
+    }
+}
+
+pub fn reveals(text: &str, secrets: &[String], already: &str) -> bool {
+    if secrets.is_empty() || text.is_empty() {
+        return false;
+    }
+    let speech = Speech::new(text, already);
+    secrets.iter().any(|secret| speech.mentions(secret))
 }
 
 pub fn memory_op(

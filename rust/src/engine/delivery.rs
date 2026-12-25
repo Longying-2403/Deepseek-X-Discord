@@ -85,6 +85,8 @@ pub struct Outbox {
     upload_failure: Option<bool>,
     prepared_at: f64,
     fallback: Option<u64>,
+    // 有话因为撤回而没发。
+    withheld: bool,
 }
 
 impl Outbox {
@@ -108,6 +110,7 @@ impl Outbox {
             upload_failure: None,
             prepared_at: 0.,
             fallback: None,
+            withheld: false,
         }
     }
     pub fn channel(&self) -> u64 {
@@ -295,9 +298,14 @@ impl Outbox {
 
 impl Engine<'_> {
     pub(crate) fn submission_guard(&self, out: &Outbox) -> super::DispatchGuard {
+        let text = match out.queue.front().map(|item| &item.message) {
+            Some(Outgoing::Text { text, .. } | Outgoing::Card { text, .. }) => text,
+            _ => "",
+        };
         out.lease.submission_guard(
             &self.channels[&out.channel()],
             &self.settings.privacy_revision,
+            text,
         )
     }
 
@@ -308,7 +316,11 @@ impl Engine<'_> {
             .get(&out.channel())
             .map_or(out.lease.room, |st| st.room);
         let revoked = !out.lease.people.is_empty() && self.dm_revoked(room, &out.lease.batch);
-        if !sources_gone && !revoked && out.lease.people.iter().all(|(token, _)| token.live()) {
+        if !sources_gone
+            && !revoked
+            && out.lease.people.iter().all(|(token, _)| token.live())
+            && out.lease.quotes.is_empty()
+        {
             return Ok(());
         }
         let mut index = 0;
@@ -321,10 +333,12 @@ impl Engine<'_> {
                 }
             };
             if sources_gone
+                || out.lease.leaks(text)
                 || out.lease.people.iter().any(|(token, private)| {
                     (revoked || !token.live()) && super::memory::quotes_dm(text, private)
                 })
             {
+                out.withheld = true;
                 if let Sent::Card(Some(id)) = item.sent {
                     self.reminders.card_failed(id)?;
                 } else if let Some(turn) = out.lease.reply_turn {
@@ -360,6 +374,16 @@ impl Engine<'_> {
             return Ok(None);
         }
         self.remove_withdrawn(out)?;
+        if out.withheld
+            && out.queue.is_empty()
+            && !out.attempted
+            && !out.spoke
+            && !out.reacted
+            && let Some(mid) = out.fallback.take()
+        {
+            // 要说的话全都不能发了，也要让叫它的人知道。
+            out.react(mid, "⚠️");
+        }
         let st = &self.channels[&out.channel()];
         while let Some(item) = out.queue.front() {
             if item.depends_on.is_some_and(|mid| st.deleted.contains(&mid)) {

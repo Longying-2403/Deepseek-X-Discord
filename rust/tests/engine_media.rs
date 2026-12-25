@@ -201,6 +201,40 @@ async fn attachment_read_once_even_when_model_requests_same_message_again() -> T
     Ok(())
 }
 
+/// 作废以后重新回答：叫它的那条带着的附件要照样看得到。
+#[tokio::test(flavor = "current_thread")]
+async fn asking_again_still_reads_the_attachment() -> Test {
+    let Some(p) = parser() else { return Ok(()) };
+    for edited in [true, false] {
+        let tmp = tempdir()?;
+        let cfg = config(&tmp);
+        let db = Store::in_memory()?;
+        let http = Mock::default();
+        let services = Services::new(&http, &cfg, &p, "dummy", Some("fake"));
+        let mut e = Engine::new(&db, &cfg, None)?.with_tools(&services);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let body = "附件文字甲乙".as_bytes().to_vec();
+        let mut m = message(70);
+        m.files.push(attachment("阅读.txt", body, &hits));
+        e.handle_message(m.clone(), T)?;
+        let step = e.start(100, &ChannelInfo::default(), T + 1.)?;
+        let req = tools(&mut e, &services, step).await?;
+        assert!(last(&req).to_string().contains("附件文字甲乙"));
+        if edited {
+            m.text = "看完提醒我交作业".into();
+            e.handle_edit(m, true, T + 2.)?;
+        } else {
+            e.settings.set(Scope::Guild(1), "vision", &json!(false))?;
+        }
+        let old = reply(json!({"type":"remind","to":1,"text":"看","minutes":5}));
+        assert!(matches!(e.finish(req, old, T + 2.)?, Step::Idle));
+        let step = e.start(100, &ChannelInfo::default(), T + 3.)?;
+        let again = tools(&mut e, &services, step).await?;
+        assert!(last(&again).to_string().contains("附件文字甲乙"));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_read_uses_visible_short_id_and_obeys_files_setting() -> Test {
     let Some(p) = parser() else { return Ok(()) };

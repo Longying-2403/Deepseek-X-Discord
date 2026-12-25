@@ -38,7 +38,7 @@ use rusqlite::{Error, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-/// 结果因为撤回记忆、改设置而作废时，同一批点名最多重来几次。还不行就加个 ⚠️，不一直花钱。
+/// 结果因为撤回记忆、改设置、改了要它办的事而作废时，同一批点名最多重来几次。还不行就加个 ⚠️，不一直花钱。
 const MAX_RESTARTS: u8 = 2;
 
 /// 时钟和外部 I/O 都交给适配器。一个实例管理所有频道，共享同一份全局费用预留。
@@ -274,6 +274,22 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
+        let stale = if picked.is_empty() {
+            let earlier = round.rewrite.iter().flat_map(|(first, _)| first);
+            let ops = earlier.chain(&actions).filter(|a| !tools::is_tool(a));
+            round.outdated(ops) || round.leaks(&actions)
+        } else {
+            round.outdated(picked.iter())
+        };
+        if stale {
+            // 照旧话办不对，提到刚删掉的话也不合适：这份不要，拿现在的内容重新问。
+            self.store.set_outcome(receipt.row, "discarded")?;
+            let (room, why) = (round.lease.room, "原话改了或删了，重新回答");
+            crate::info!("{} {why} | ${:.5}", self.log_name(room), round.spent);
+            self.decided(room, why.into());
+            let last = self.again(&round);
+            return Ok(give_up(round, last));
+        }
         if round.rewrite.is_some() {
             input.truncate(input.len().saturating_sub(2));
         } else if !picked.is_empty() {
@@ -336,10 +352,19 @@ impl<'a> Engine<'a> {
         }
         if matches!(live, Ok(false)) {
             st.forget_context();
-            if st.restarts < MAX_RESTARTS && !round.acted {
-                st.restarts += 1;
-                return None;
-            }
+            return self.again(round);
+        }
+        st.restarts = 0;
+        st.queue.take_triggers(&round.lease.batch.ids).pop()
+    }
+
+    /// 这份回答不能用，点名留在队列里重新回答。已经办过事、或者重来几次还不行，就不再问了，
+    /// 返回最后叫它的那条，由调用方加个 ⚠️。
+    fn again(&mut self, round: &Round) -> Option<u64> {
+        let st = self.channels.get_mut(&round.lease.room.id)?;
+        if st.restarts < MAX_RESTARTS && !round.acted {
+            st.restarts += 1;
+            return None;
         }
         st.restarts = 0;
         st.queue.take_triggers(&round.lease.batch.ids).pop()
@@ -747,6 +772,7 @@ fn give_up<'a>(mut round: Round, last: Option<u64>) -> Step<'a> {
     };
     round.lease.sources.clear();
     round.lease.people.clear();
+    round.lease.quotes = Default::default();
     let mut out = Outbox::new(round.lease, round.mode);
     out.react(mid, "⚠️");
     Step::Send(out)
@@ -754,15 +780,22 @@ fn give_up<'a>(mut round: Round, last: Option<u64>) -> Step<'a> {
 
 fn interpret(round: &Round, completion: &Completion) -> (Vec<Action>, String) {
     let content = completion.content.as_str();
-    // 截断的数组可能恰好包着完整的对象，不能让宽松解析把它当成独立指令。
-    if completion.finish_reason.as_deref() == Some("length") && !actions::complete_response(content)
-    {
-        return actions::salvage_response(content)
+    let cut = completion.finish_reason.as_deref() == Some("length")
+        && !actions::complete_response(content);
+    let mut parsed = Vec::new();
+    if !cut {
+        let (whole, raw) = actions::parse_response(content);
+        if let Some(raw) = raw {
+            return (whole, raw.into_owned());
+        }
+    } else {
+        // 截断的数组可能恰好包着完整的对象，不能让宽松解析把它当成独立指令。
+        let (kept, stored) = actions::salvage_response(content)
             .unwrap_or_else(|| (Vec::new(), actions::dump_actions(&[])));
-    }
-    let (mut parsed, raw) = actions::parse_response(content);
-    if let Some(raw) = raw {
-        return (parsed, raw.into_owned());
+        // 一个大括号都没有，就是没按格式写的一大段话，照旧发出去。
+        if !kept.is_empty() || content.contains('{') {
+            return (kept, stored);
+        }
     }
     let text = content.trim();
     if round.mode == Mode::Mention

@@ -1,6 +1,7 @@
 //! 事件入口。私信只采用绑定服务器的设置，连通频道共享历史，单独检查发送权限。
 use super::{
     Engine,
+    privacy::Quote,
     proactive::{Policy, Schedule},
 };
 use crate::{
@@ -121,23 +122,40 @@ impl Queue {
     }
 }
 
+/// 等模型的时候，这一批里的一条消息怎么了。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// 改了内容。新的在队列里，可以重新问。
+    Edited,
+    /// 删了，或者已经被挤出队列。
+    Gone,
+}
+
 /// 普通对话可以继续，已修改或撤回的原话则不能再授权操作。改回原文也不恢复授权。
 pub(super) struct Batch {
     pub ids: HashSet<u64>,
-    changed: RefCell<HashSet<u64>>,
+    changed: RefCell<BTreeMap<u64, Change>>,
     pub cross_server: bool,
     pub dm_revoked: Cell<bool>,
 }
 
 impl Batch {
-    fn revoke(&self, id: u64) {
+    fn revoke(&self, id: u64, change: Change) {
         if self.ids.contains(&id) {
-            self.changed.borrow_mut().insert(id);
+            self.changed.borrow_mut().insert(id, change);
         }
     }
 
     pub fn current(&self, id: u64) -> bool {
-        self.ids.contains(&id) && !self.changed.borrow().contains(&id)
+        self.ids.contains(&id) && !self.changed.borrow().contains_key(&id)
+    }
+
+    pub fn edited(&self, id: u64) -> bool {
+        self.changed.borrow().get(&id) == Some(&Change::Edited)
+    }
+
+    pub fn gone(&self, id: u64) -> bool {
+        self.changed.borrow().get(&id) == Some(&Change::Gone)
     }
 }
 
@@ -212,6 +230,8 @@ impl Channel {
             window: Rc::downgrade(&self.window),
             place: super::privacy::Revision::of(&self.place),
             people: Vec::new(),
+            quotes: Rc::default(),
+            asked: String::new(),
             room: self.room,
             access: Box::new(access),
             sources: Vec::new(),
@@ -253,7 +273,10 @@ impl Channel {
     }
 
     pub fn forget_context(&mut self) {
-        self.media = Default::default();
+        // 还没回答的那几条带着的附件留着，重新回答时要看。
+        let waiting = &self.queue.messages;
+        self.media
+            .keep(|mid| waiting.iter().any(|m| m.message_id == mid));
         self.shown = Default::default();
         self.listed = None;
         self.digests.clear();
@@ -266,9 +289,13 @@ pub(super) struct Lease {
     window: Weak<()>,
     place: super::privacy::Revision,
     pub room: Room,
-    // 这一轮附上的私信记忆：谁的、写了什么。本人撤回后，提到它的那几段不再发。
+    // 这一轮附上的私信记忆和私信里刚说过的话：谁的、写了什么。本人撤回后，提到它的那几段不再发。
     pub people: Vec<(super::privacy::Revision, Vec<String>)>,
+    // 这一轮看过的别的频道的消息，和叫它的人自己说的话。
+    pub quotes: Rc<Vec<Quote>>,
+    pub asked: String,
     pub access: Box<super::privacy::Access>,
+    // 读过的别的频道还让不让看。变成私密、关掉共享、清空记录后，整份回复都不发。
     pub sources: Vec<super::privacy::Revision>,
     pub batch: Rc<Batch>,
 }
@@ -333,7 +360,7 @@ impl Lease {
     }
 
     /// 已选好一段待发消息。等待 REST 时有人撤回或设置变化，回到引擎重新筛选。
-    pub fn submission_guard(&self, st: &Channel, settings: &Rc<()>) -> DispatchGuard {
+    pub fn submission_guard(&self, st: &Channel, settings: &Rc<()>, text: &str) -> DispatchGuard {
         let mut guard = self.delivery_guard();
         if !self.people.is_empty() {
             guard.settings = Some(super::privacy::Revision::of(settings));
@@ -345,7 +372,14 @@ impl Lease {
                     .map(|(t, _)| t.clone()),
             );
         }
+        let mentioned = Quote::mentioned(&self.quotes, text, &self.asked);
+        guard.sources.extend(mentioned.cloned());
         guard
+    }
+
+    /// 这段话提到了别的频道里已经删掉的消息。
+    pub fn leaks(&self, text: &str) -> bool {
+        Quote::leaked(&self.quotes, text, &self.asked)
     }
 
     /// 频道换了分类仍算同一处，设置变没变另外比较。
@@ -382,7 +416,7 @@ impl Engine<'_> {
             && self.sync_allowed(room)?)
     }
 
-    /// 写进记录的回复能不能发出去。只看频道还在不在、让不让说话、归属对不对，以及引用过的别处内容有没有被撤回。
+    /// 写进记录的回复能不能发出去。只看频道还在不在、让不让说话、归属对不对，以及读过的别的频道还让不让看。
     pub(super) fn deliverable(&self, lease: &Lease) -> Result<bool> {
         let Some(st) = self
             .channels
@@ -660,6 +694,7 @@ impl Engine<'_> {
     }
 
     /// 尚未提交的编辑直接更新缓冲。模型正在答的那一批照常回答，写进记录后再改成新的样子。
+    /// 要它办事的那句被改了，才按新的内容重新问，见 Round::outdated。
     pub fn handle_edit(
         &mut self,
         mut update: IncomingMessage,
@@ -702,6 +737,8 @@ impl Engine<'_> {
                 if !edited {
                     return Ok(());
                 }
+                // Discord 补上预览、重发同样的内容不算改过。
+                let reworded = m.text != update.text;
                 m.text = update.text;
                 m.authored_text = update.authored_text;
                 m.mentioned = update.mentioned;
@@ -720,7 +757,9 @@ impl Engine<'_> {
                 if !m.is_bot
                     && let Some(batch) = batch
                 {
-                    batch.revoke(mid);
+                    if reworded {
+                        batch.revoke(mid, Change::Edited);
+                    }
                     st.fixes.insert(mid, Some(Box::new(m.clone())));
                 }
                 return Ok(());
@@ -730,7 +769,7 @@ impl Engine<'_> {
                 && !update.is_bot
                 && let Some(batch) = batch
             {
-                batch.revoke(mid);
+                batch.revoke(mid, Change::Gone);
             }
         }
         let keys = self.store.message_keys(&[sql_id(mid)?])?;
@@ -738,7 +777,6 @@ impl Engine<'_> {
             return Ok(());
         }
         self.recent.remove(room.id, &[mid]);
-        self.sources.withdraw(room.id, &[mid]);
         self.maintenance.withdraw(room.id, &[mid]);
         if keys.is_empty() {
             return Ok(());
@@ -784,7 +822,7 @@ impl Engine<'_> {
                 st.invalidate();
             } else if let Some(batch) = st.busy.upgrade() {
                 for &id in ids.iter().filter(|id| batch.ids.contains(id)) {
-                    batch.revoke(id);
+                    batch.revoke(id, Change::Gone);
                     st.fixes.insert(id, None);
                 }
             }

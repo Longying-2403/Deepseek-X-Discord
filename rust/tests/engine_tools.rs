@@ -176,6 +176,29 @@ async fn drive_charges_a_submitted_request_once_with_estimated_or_actual_usage()
     Ok(())
 }
 
+/// 点歌的那句改了错字：照改过的重新问，不能说不知道是谁要点歌。
+#[tokio::test(flavor = "current_thread")]
+async fn fixing_a_typo_in_a_song_request_asks_again() -> Test {
+    let (db, cfg, parser) = (Store::in_memory()?, AppConfig::default(), Parser::default());
+    let http = Mock::default();
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    let song = |name: &str| {
+        Ok(completion(
+            json!([{"type":"music","op":"play","query":name}]),
+        ))
+    };
+    e.handle_message(msg(1, "放一首情天"), T)?;
+    let r = request(e.start(100, &info(), T)?);
+    e.handle_edit(msg(1, "放一首晴天"), true, T + 1.)?;
+    assert!(matches!(e.finish(r, song("情天"), T + 2.)?, Step::Idle));
+    let r = request(e.start(100, &info(), T + 2.)?);
+    let body = json!(r.payload()).to_string();
+    assert!(body.contains("放一首晴天") && !body.contains("情天"));
+    task(e.finish(r, song("晴天"), T + 3.)?);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn second_chat_request_keeps_only_authorized_context_and_tool_actions() -> Test {
     let (db, cards, mem) = (

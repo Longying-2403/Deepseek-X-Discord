@@ -56,8 +56,10 @@ pub async fn sync_commands(
     failed.map_or(Ok(()), Err)
 }
 
-/// 问不到他在不在服务器里的私信，隔这么久各再试一次，都不行才放弃。
+/// 问不到他在不在服务器里的私信，隔这么久各再试一次，都不行才放弃，并跟他说一声。
 const DM_RETRIES: [f64; 4] = [2., 5., 15., 60.];
+const DM_UNSURE: &str =
+    "Discord 暂时查不到你在哪个服务器里，刚才的私信没能处理。请过一会儿再发一次。";
 const ASK_WAIT: Duration = Duration::from_millis(1500);
 const MAX_FAILURES: u32 = 20;
 
@@ -593,7 +595,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             .map(|(_, w)| w.due)
             .reduce(f64::max)
         {
-            self.wait_for_home((user, cid), mid, data, at, due, retry)?;
+            self.wait_for_home((user, cid), mid, data, due, retry)?;
             return Ok(None);
         }
         let home = {
@@ -616,9 +618,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             Home::Unsure => {
                 if let Some(wait) = DM_RETRIES.get(retry.tries) {
                     retry.tries += 1;
-                    self.wait_for_home((user, cid), mid, data, at, at + wait, retry)?;
+                    self.wait_for_home((user, cid), mid, data, at + wait, retry)?;
+                    return Ok(None);
                 }
-                return Ok(None);
+                // 跟在后面等的几条也一起算没处理，免得一条条轮流说同一句。
+                self.state.waiting_dms.retain(|_, w| w.channel != cid);
+                (None, Some(DM_UNSURE.into()))
             }
         };
         if let Some(text) = note.filter(|_| self.state.online) {
@@ -652,18 +657,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         (user, channel): (u64, u64),
         message: u64,
         data: &Value,
-        at: f64,
         due: f64,
         mut retry: Retry,
     ) -> Result<()> {
         if retry.guild.is_none() {
             retry.guild = self.db.dm_home(user as i64)?.map(|(g, _)| g as u64);
-        }
-        // 已确认退服、但还没查到替代服务器时，也不能把原话重新排回旧服。
-        if let Some(gid) = retry.guild
-            && self.state.cached_member(gid, user, at) == Some(false)
-        {
-            return Ok(());
         }
         self.state.waiting_dms.insert(
             message,
@@ -679,7 +677,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     }
 
     async fn retry_dms(&mut self, at: f64) -> Result<()> {
-        // 按消息编号依次取。前一条确认退服时，同批后续消息也应立即失效。
+        // 按消息编号依次取。前一条换了服务器，后面几条跟着换。
         let due = self
             .state
             .waiting_dms

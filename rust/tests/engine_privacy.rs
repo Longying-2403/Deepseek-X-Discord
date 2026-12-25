@@ -252,7 +252,14 @@ fn unrelated_history_edit_or_delete_keeps_another_guilds_reply() -> Test {
 }
 
 fn withdraw_cross_guild_source(recall: bool) -> Test {
-    for typing in [false, true] {
+    for (edit, quoting, typing) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let f = Fixture::new()?;
         let mut e = f.engine()?;
         e.set_place(100, place(1, "记录", true), "甲服")?;
@@ -270,6 +277,7 @@ fn withdraw_cross_guild_source(recall: bool) -> Test {
         }
         speak(&mut e, 100, 1, 11, T + 1.)?;
         let mut question = msg(200, 2, 22);
+        question.text = "那边在聊什么".into();
         if recall {
             // 换人提问，确保甲服的文本只通过 recall 进入第二次请求。
             question.author_id = 12;
@@ -283,31 +291,57 @@ fn withdraw_cross_guild_source(recall: bool) -> Test {
             r = req(e.finish(r, Ok(lookup), T + 4.)?);
         }
         assert!(json!(r.payload()).to_string().contains("公开发言11"));
-        if typing {
-            let Step::Send(mut out) = e.finish(r, Ok(reply("引用甲服内容")), T + 5.)? else {
-                panic!("预期生成待发送回复")
-            };
-            e.handle_delete(100, &[11])?;
-            assert!(e.next_send(&mut out)?.is_none());
+        let change = |e: &mut Engine<'_>| {
+            if edit {
+                let mut update = msg(100, 1, 11);
+                update.text = "改过的话".into();
+                e.handle_edit(update, true, T + 5.)
+            } else {
+                e.handle_delete(100, &[11])
+            }
+        };
+        let answer = if quoting {
+            "他说了公开发言11"
         } else {
-            e.handle_delete(100, &[11])?;
-            assert!(matches!(
-                e.finish(r, Ok(reply("引用甲服内容")), T + 5.)?,
-                Step::Idle
-            ));
+            "随便聊聊"
+        };
+        if !typing {
+            change(&mut e)?;
+        }
+        let step = e.finish(r, Ok(reply(answer)), T + 5.)?;
+        if quoting && !edit && !typing {
+            // 要说的话刚被删掉：重新问，新的请求里没有它。
+            assert!(matches!(step, Step::Idle));
             assert!(f.stored(200)?.is_empty());
+            let again = req(e.start(200, &info(), T + 6.)?);
+            assert!(!json!(again.payload()).to_string().contains("公开发言11"));
+            continue;
+        }
+        let Step::Send(mut out) = step else {
+            panic!("回复不见了")
+        };
+        if typing {
+            change(&mut e)?;
+        }
+        let first = e.next_send(&mut out)?;
+        if quoting && !edit {
+            assert!(
+                matches!(first, Some(Outgoing::React { message_id: 22, emoji }) if emoji == "⚠️")
+            );
+        } else {
+            assert!(matches!(first, Some(Outgoing::Text { text, .. }) if text == answer));
         }
     }
     Ok(())
 }
 
 #[test]
-fn deleting_a_recalled_message_cancels_the_other_guilds_reply() -> Test {
+fn a_recalled_message_deleted_meanwhile_is_not_repeated() -> Test {
     withdraw_cross_guild_source(true)
 }
 
 #[test]
-fn deleting_a_recent_interaction_cancels_the_other_guilds_reply() -> Test {
+fn a_recent_interaction_deleted_meanwhile_is_not_repeated() -> Test {
     withdraw_cross_guild_source(false)
 }
 
@@ -382,6 +416,12 @@ fn revoke_during_model_request_and_typing() -> Test {
                 panic!()
             };
             e.edit_dm_memory(11, 1, None, Some(true), T + 2.)?;
+            // 只有这一段，不能发了，也要让叫它的人知道。
+            let mark = e.next_send(&mut out)?;
+            assert!(
+                matches!(mark, Some(Outgoing::React { message_id: 1, emoji }) if emoji == "⚠️")
+            );
+            e.acknowledge(&mut out, true)?;
             assert!(e.next_send(&mut out)?.is_none());
         } else {
             e.edit_dm_memory(11, 1, None, Some(true), T + 1.)?;
@@ -661,31 +701,35 @@ fn withdrawn_history_uses_the_actual_old_text_not_the_latest_selection() -> Test
 
 #[test]
 fn edited_request_cannot_write_its_old_card_or_memory() -> Test {
-    let f = Fixture::new()?;
-    let mut e = f.engine()?;
-    e.handle_message(msg(100, 1, 1), T)?;
-    let r = req(e.start(100, &info(), T)?);
-    e.handle_edit(
-        IncomingMessage {
-            text: "别记了".into(),
-            ..msg(100, 1, 1)
-        },
-        true,
-        T + 1.,
-    )?;
-    let answer = Completion {
-        content: json!({"actions":[{"type":"card","to":1,"text":"旧人设"},
-            {"type":"memory","op":"add","text":"旧偏好"},
-            {"type":"reply","messages":["好的"]}]})
-        .to_string(),
-        ..Default::default()
-    };
-    let Step::Send(mut out) = e.finish(r, Ok(answer), T + 2.)? else {
-        panic!()
-    };
-    assert!(matches!(e.next_send(&mut out)?, Some(Outgoing::Text{text,..}) if text == "好的"));
-    assert!(f.cards.get(1, 11)?.is_none() && f.mem.entries(1)?.is_empty());
-    let history = f.stored(100)?;
-    assert!(!history.contains("旧人设") && !history.contains("旧偏好"));
+    for old in [
+        json!({"type":"card","to":1,"text":"旧人设"}),
+        json!({"type":"memory","op":"add","text":"旧偏好"}),
+    ] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.handle_message(msg(100, 1, 1), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let mut update = msg(100, 1, 1);
+        update.text = "别记了".into();
+        e.handle_edit(update, true, T + 1.)?;
+        let answer = Completion {
+            content: json!({"actions":[old, {"type":"reply","messages":["记好了"]}]}).to_string(),
+            ..Default::default()
+        };
+        // 没记，也不能说记好了：照改过的重新问。
+        assert!(matches!(e.finish(r, Ok(answer), T + 2.)?, Step::Idle));
+        let again = req(e.start(100, &info(), T + 2.)?);
+        assert!(json!(again.payload()).to_string().contains("别记了"));
+        let Step::Send(mut out) = e.finish(again, Ok(reply("好，不记")), T + 3.)? else {
+            panic!()
+        };
+        assert!(
+            matches!(e.next_send(&mut out)?, Some(Outgoing::Text{text,..}) if text == "好，不记")
+        );
+        assert!(f.cards.get(1, 11)?.is_none() && f.mem.entries(1)?.is_empty());
+        let history = f.stored(100)?;
+        assert!(!history.contains("旧人设") && !history.contains("旧偏好"));
+        assert!(!history.contains("记好了"));
+    }
     Ok(())
 }

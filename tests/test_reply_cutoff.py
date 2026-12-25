@@ -74,6 +74,17 @@ class CutOffReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(llm.calls), 2)
         self.assertEqual(transport.sent, [])  # 写了一半的话不发
 
+    async def test_plain_text_cut_off_twice_is_still_sent(self):
+        story = "从前有座山[笑]，山里有座庙。" * 150
+        for raw, sent in ((story, story), ('说明 {"type":"persona","text":"新的"}', ""), ('["半句', "")):
+            with self.subTest(raw=raw[:12]):
+                engine, llm, transport, _ = make_engine(lambda call: cut_off(raw, len(raw)))
+                self.addCleanup(engine.store.close)
+                await engine.handle_message(msg(501, "@小D 讲个很长的故事", mentions_bot=True))
+                await engine.drain()
+                self.assertEqual(len(llm.calls), 2)
+                self.assertEqual("".join(text for _, text, *_ in transport.sent), sent)
+
     async def test_cut_persona_change_never_writes_or_widens_scope(self):
         change = '{"type":"persona","to":1,"text":"新设定","scope":"channel"}'
         for raw in ('{"actions":[' + change[:-5], "[" + change, "```json\n" + change):

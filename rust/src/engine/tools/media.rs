@@ -90,6 +90,9 @@ impl Recent {
     pub fn remove(&mut self, ids: &[u64]) {
         self.0.retain(|e| !ids.contains(&e.mid));
     }
+    pub fn keep(&mut self, wanted: impl Fn(u64) -> bool) {
+        self.0.retain(|e| wanted(e.mid));
+    }
     pub(super) fn snapshot(&self, conv: &Conversation) -> Self {
         let mut copy = self.clone();
         for e in &mut copy.0 {

@@ -2,6 +2,7 @@
 use super::{
     Engine,
     channel::{Room, sql_id},
+    memory::Speech,
 };
 use crate::{
     prompts::{DM_MEMORY_HEAD, format_prompt},
@@ -14,7 +15,7 @@ use crate::{
     textutil::one_line,
 };
 use rusqlite::{Error, Result};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 
 // 两库提交之间若进程退出，重启时按当前授权逐行复核附加块，不依赖退出时的内存缓存。
@@ -69,13 +70,55 @@ impl Revision {
     }
 }
 
+/// 这一轮让模型看过的、别的频道里的一条消息。和本频道的旧消息一样，改了字照常回答，记录随后更正。
+/// 被删掉以后，只有提到它的那一段不再发。
+#[derive(Clone)]
+pub(super) struct Quote {
+    kept: Revision,
+    text: String,
+}
+
+impl Quote {
+    /// line 是记录里的一行，“名字：内容”。
+    pub fn new(kept: Revision, line: &str) -> Self {
+        let text = line.split_once('：').map_or(line, |(_, text)| text);
+        Self {
+            kept,
+            text: text.to_owned(),
+        }
+    }
+
+    /// 这段话提到的几条里还没删的。叫它的人自己也说过的不算，比如发错频道，删了重发到这里。
+    pub fn mentioned<'a>(
+        quotes: &'a [Self],
+        text: &str,
+        asked: &str,
+    ) -> impl Iterator<Item = &'a Revision> {
+        let said = (!quotes.is_empty()).then(|| Speech::new(text, asked));
+        quotes
+            .iter()
+            .filter(move |q| q.kept.live() && said.as_ref().is_some_and(|s| s.mentions(&q.text)))
+            .map(|q| &q.kept)
+    }
+
+    /// 这段话提到了已经删掉的内容。
+    pub fn leaked(quotes: &[Self], text: &str, asked: &str) -> bool {
+        let gone: Vec<_> = quotes.iter().filter(|q| !q.kept.live()).collect();
+        if gone.is_empty() {
+            return false;
+        }
+        let said = Speech::new(text, asked);
+        gone.iter().any(|q| said.mentions(&q.text))
+    }
+}
+
 #[derive(Default)]
 struct Watch {
     all: Rc<()>,
     context: Context,
     granted: Rights,
     shares: bool,
-    messages: Vec<(HashSet<u64>, Rc<()>)>,
+    messages: HashMap<u64, Rc<()>>,
 }
 
 /// 只登记这一轮实际读到的内容：别的频道的哪几条消息、谁的私信记忆。别处的改动不影响正在进行的回复。
@@ -96,13 +139,11 @@ impl Sources {
         Revision(Rc::downgrade(&entry.all))
     }
 
-    /// 读到的这几条被删掉、改掉时失效。同一频道里别的消息不算。
-    pub fn watch_messages(&self, channel: u64, ids: HashSet<u64>) -> Revision {
+    /// 让模型看了别的频道的这条消息。它被删掉时失效，只是改了字不算。
+    pub fn watch_message(&self, channel: u64, mid: u64) -> Revision {
         let mut all = self.channels.borrow_mut();
-        let token = Rc::new(());
-        let revision = Revision(Rc::downgrade(&token));
-        all.entry(channel).or_default().messages.push((ids, token));
-        revision
+        let watch = all.entry(channel).or_default();
+        Revision::of(watch.messages.entry(mid).or_default())
     }
 
     /// 附上了某人的私信记忆。本人撤回时失效。
@@ -118,9 +159,9 @@ impl Sources {
 
     pub fn withdraw(&mut self, channel: u64, ids: &[u64]) {
         if let Some(watch) = self.channels.get_mut().get_mut(&channel) {
-            watch
-                .messages
-                .retain(|(seen, _)| !ids.iter().any(|id| seen.contains(id)));
+            for id in ids {
+                watch.messages.remove(id);
+            }
         }
     }
 
@@ -130,7 +171,7 @@ impl Sources {
 
     pub fn prune(&mut self) {
         self.channels.get_mut().retain(|_, watch| {
-            watch.messages.retain(|(_, t)| Rc::weak_count(t) != 0);
+            watch.messages.retain(|_, t| Rc::weak_count(t) != 0);
             Rc::weak_count(&watch.all) != 0 || !watch.messages.is_empty()
         });
         self.people

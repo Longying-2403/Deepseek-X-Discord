@@ -377,9 +377,10 @@ async fn audit_pending_clear() -> Test {
     Ok(())
 }
 
+/// 等确认的时候查出他已经不在原来的服务器：这几条照样要回，换到他还在的服务器，或者他又回来了就照旧。
 #[tokio::test(flavor = "current_thread")]
-async fn departure_revokes_the_entire_waiting_batch_even_after_rejoin() -> Test {
-    for cause in ["retry", "command", "member", "guild"] {
+async fn a_waiting_batch_is_still_answered_after_leaving_the_server() -> Test {
+    for (cause, home) in [("retry", 2), ("command", 1), ("member", 1), ("guild", 1)] {
         let app = App::new()?;
         app.db.switch_dm(900, 11, 1)?;
         let svc = app.services();
@@ -411,16 +412,90 @@ async fn departure_revokes_the_entire_waiting_batch_even_after_rejoin() -> Test 
             }
         }
         *app.mock.primary.borrow_mut() = None;
+        bot.tick(app.at + 5.).await?;
+        assert_eq!(app.db.dm_home(11)?, Some((home, Some(900))), "{cause}");
+        let kept: Vec<_> = bot
+            .engine
+            .pending(900)
+            .iter()
+            .map(|m| (m.message_id, m.guild_id))
+            .collect();
+        let gid = home as u64;
+        assert_eq!(kept, [(512, gid), (513, gid)], "{cause}");
         bot.tick(app.at + 10.).await?;
+        bot.drain().await?;
+        assert_eq!(app.mock.prompts.borrow().len(), 1, "{cause}");
+        let replies = app.mock.sent("/channels/900/messages");
+        assert_eq!(replies.last().unwrap()["content"], "收到啦", "{cause}");
+    }
+    Ok(())
+}
+
+/// 原来的服务器他已经不在了，换哪个又一时查不到：过几秒再查，不能不吭声。
+#[tokio::test(flavor = "current_thread")]
+async fn a_dm_waits_until_the_next_server_is_confirmed() -> Test {
+    for failures in [1, 2] {
+        let app = App::new()?;
+        app.db.switch_dm(900, 11, 1)?;
+        app.db.set_dm_prompt(11, 2, "新归属提示")?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        *app.mock.primary.borrow_mut() = Some(departed());
+        app.mock.failing.set(failures);
+        bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
+        assert!(bot.engine.pending(900).is_empty());
+        assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+        for wait in [3., 9.] {
+            bot.tick(app.at + wait).await?;
+        }
         bot.tick(app.at + 15.).await?;
         bot.drain().await?;
-        assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))), "{cause}");
-        assert!(app.mock.prompts.borrow().is_empty(), "{cause}");
-        assert!(bot.engine.pending(900).is_empty() && outcomes(&app.db)?.is_empty());
-        bot.event(event("MESSAGE_CREATE", dm(514)), app.at + 16.)
-            .await?;
-        assert_eq!(bot.engine.pending(900).len(), 1);
+        assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
+        let prompts = app.mock.prompts.borrow();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].to_string().contains("新归属提示"));
+        let said = app.mock.sent("/channels/900/messages");
+        assert_eq!(said.len(), 2);
+        assert!(said[0].to_string().contains("原服务器不再可用"));
+        assert_eq!(said[1]["content"], "收到啦");
     }
+    Ok(())
+}
+
+/// 一直查不到：放弃的时候说一声，几条一起只说一次。
+#[tokio::test(flavor = "current_thread")]
+async fn giving_up_on_a_waiting_dm_tells_the_user_once() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
+    bot.event(event("MESSAGE_CREATE", dm(513)), app.at + 1.)
+        .await?;
+    for wait in [3., 9., 25.] {
+        bot.tick(app.at + wait).await?;
+        assert!(app.mock.sent("/channels/900/messages").is_empty());
+    }
+    for wait in [90., 95., 200.] {
+        bot.tick(app.at + wait).await?;
+        let said = app.mock.sent("/channels/900/messages");
+        assert_eq!(said.len(), 1, "{wait}");
+        assert_eq!(
+            said[0]["content"],
+            "Discord 暂时查不到你在哪个服务器里，刚才的私信没能处理。请过一会儿再发一次。"
+        );
+    }
+    assert!(app.mock.prompts.borrow().is_empty());
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    // 恢复以后重新发的照常处理。
+    *app.mock.primary.borrow_mut() = None;
+    bot.event(event("MESSAGE_CREATE", dm(514)), app.at + 201.)
+        .await?;
+    assert_eq!(bot.engine.pending(900).len(), 1);
     Ok(())
 }
 

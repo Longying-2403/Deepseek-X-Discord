@@ -68,7 +68,7 @@ pub(super) enum Home {
 
 #[derive(Default)]
 pub(super) struct Retry {
-    /// 排队时已有归属的私信只能交给原服。尚未绑定的首批私信可以一起完成首次绑定。
+    /// 排队时挂在哪个服务器。本人后来用命令换了，这条就不再处理。那边用不了、自动换的，跟着一起换。
     pub guild: Option<u64>,
     pub tries: usize,
 }
@@ -504,10 +504,6 @@ impl State {
                 }
             }
         }
-        // 只有新发来的私信可以触发自动换服，不能用等待期间的旧话替用户切换。
-        if chosen.is_none() && retry_in.is_some() {
-            return Ok(Home::Nowhere(None));
-        }
         if chosen.is_none() {
             let mut unsure = !self.unavailable.is_empty();
             let mut ranked = self.alternatives(e, user, old);
@@ -550,15 +546,13 @@ impl State {
         }
         if self.homes.insert(cid, (user, gid)) != Some((user, gid)) {
             self.notice_windows.remove(&cid);
-            // 首次绑定后，同一批尚未处理的消息也只能交给这一个服务器。
+            // 同一批还没处理的消息跟着交给这个服务器。
             self.waiting_dms.retain(|_, w| {
                 if w.user != user {
                     return true;
                 }
-                if old.is_none() {
-                    w.retry.guild = Some(gid);
-                }
-                w.channel == cid && w.retry.guild == Some(gid)
+                w.retry.guild = Some(gid);
+                w.channel == cid
             });
         }
         let mut note = String::new();
@@ -592,8 +586,6 @@ impl State {
 
     fn revoke_member(&mut self, gid: u64, user: u64) {
         self.forget_speaker(gid, user);
-        self.waiting_dms
-            .retain(|_, w| w.user != user || w.retry.guild != Some(gid));
         self.notice_windows
             .retain(|cid, _| self.homes.get(cid) != Some(&(user, gid)));
     }
@@ -691,8 +683,6 @@ impl State {
             self.members.retain(|&(gid, _), _| joined.contains(&gid));
             self.recent.retain(|&(gid, _), _| joined.contains(&gid));
             self.unavailable = joined;
-            self.waiting_dms
-                .retain(|_, w| w.retry.guild.is_none_or(|g| self.unavailable.contains(&g)));
             self.guilds.clear();
             self.probes.clear();
             self.cache.clear();
@@ -741,7 +731,6 @@ impl State {
             "GUILD_DELETE" | "GUILD_CREATE" => {
                 self.unavailable.remove(&gid);
                 self.guilds.remove(&gid);
-                self.waiting_dms.retain(|_, w| w.retry.guild != Some(gid));
                 self.members.retain(|&(g, _), _| g != gid);
                 self.probes.retain(|&(g, _), _| g != gid);
                 for (&cid, &(_, g)) in &self.homes {

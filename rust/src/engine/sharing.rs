@@ -3,6 +3,7 @@ use super::{
     Engine,
     channel::{Channel, sql_id},
     memory,
+    privacy::{Quote, Revision},
     round::Round,
     sync::SyncContext,
 };
@@ -19,14 +20,19 @@ use crate::{
 };
 use rusqlite::{Error, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
 
 #[derive(Default)]
 pub(super) struct Shared {
-    pub sources: Vec<super::privacy::Revision>,
+    pub sources: Vec<Revision>,
+    pub quotes: Vec<Quote>,
+    pub people: Vec<(Revision, Vec<String>)>,
     pub lines: Vec<String>,
     pub dm_context: String,
-    dm_window: Option<super::privacy::Revision>,
+    dm_window: Option<Revision>,
     pub marks: BTreeMap<u64, u64>,
     pub listed: Option<Vec<String>>,
 }
@@ -61,7 +67,21 @@ struct Interaction {
     at: f64,
     source: Source,
     // 回复在真正发出前已经进入近期摘录。异地原话撤回后，摘录也不能再被带到其他频道。
-    sources: Vec<super::privacy::Revision>,
+    sources: Vec<Revision>,
+    quotes: Rc<Vec<Quote>>,
+}
+
+impl Interaction {
+    fn withdrawn(&self) -> bool {
+        let leaks = |lines: &[String]| {
+            lines.split_first().is_some_and(|(asked, said)| {
+                said.iter()
+                    .any(|text| Quote::leaked(&self.quotes, text, asked))
+            })
+        };
+        !self.sources.iter().all(Revision::live)
+            || matches!(&self.source, Source::Channel(lines) if leaks(lines))
+    }
 }
 
 enum Source {
@@ -156,6 +176,7 @@ impl Recent {
                 at,
                 source,
                 sources: r.lease.sources.clone(),
+                quotes: Rc::clone(&r.lease.quotes),
             });
         }
     }
@@ -433,9 +454,9 @@ impl Engine<'_> {
                 for item in entries {
                     if item.seq <= since
                         || item.channel == r.id
-                        || item.sources.iter().any(|source| !source.live())
                         || sync.members.contains(&(item.channel as i64))
                         || now - item.at > self.cfg.engine.share_recent_hours * 3600.
+                        || item.withdrawn()
                     {
                         continue;
                     }
@@ -521,12 +542,13 @@ impl Engine<'_> {
                     },
                 };
                 s.sources.push(self.watch_source(i.channel, from));
-                s.sources
-                    .push(self.sources.watch_messages(i.channel, [i.mid].into()));
+                let kept = self.sources.watch_message(i.channel, i.mid);
                 let name = neutralize(&one_line(&m.author_name, 32));
                 let age = ago(now - i.at);
                 let lines = match &i.source {
                     Source::Dm(text) => {
+                        // 私信里的话要带到群里，本人删了就和撤回私信记忆一样处理。
+                        s.people.push((kept, vec![one_line(text, 150)]));
                         let said = neutralize_record(&one_line(text, 150));
                         s.dm_context.push_str(&format!(
                             "（{name} {age}在私信里跟你聊过：\n  {name}：{said}）\n"
@@ -535,6 +557,7 @@ impl Engine<'_> {
                     }
                     Source::Channel(lines) => lines,
                 };
+                s.quotes.push(Quote::new(kept, &lines[0]));
                 let (p, server) = &self.places[&i.channel];
                 let place = if p.guild_id != r.guild {
                     format!(
@@ -740,12 +763,13 @@ impl Engine<'_> {
             about,
             self.cfg.engine.recall_max_chars,
         );
-        // 只盯读到的那几条。那个频道里别的消息被删、被改，不影响这次回答。
-        let seen = picked
-            .iter()
-            .filter_map(|(sid, _)| u64::try_from(*numbers.get(&(*sid)?)?).ok())
-            .collect();
-        lease.sources.push(self.sources.watch_messages(id, seen));
+        // 只登记读到的那几条。那个频道里别的消息被删，不影响这次回答。
+        let quotes = Rc::make_mut(&mut lease.quotes);
+        for (sid, line) in &picked {
+            if let Some(mid) = sid.and_then(|n| u64::try_from(*numbers.get(&n)?).ok()) {
+                quotes.push(Quote::new(self.sources.watch_message(id, mid), line));
+            }
+        }
         let lines = picked.into_iter().map(|(_, line)| line).collect::<Vec<_>>();
         Ok(render_recall(
             &self.source_name(id, room.guild),

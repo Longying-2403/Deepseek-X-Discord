@@ -3007,10 +3007,13 @@ class Engine:
         if completion.finish_reason == "length" and not complete_response(completion.content):
             # 残缺的数组也可能包含完整的内层对象，不能把它单独当成指令。
             actions, stored = salvage_response(completion.content)
-            kept = sum(len(a.messages) for a in actions if a.kind == "reply")
-            log.warning("频道 %s：输出太长被截断，只发已经写完的 %d 条", st.channel_id, kept)
-            return actions, stored or dump_actions([])
-        actions, stored = parse_response(completion.content)
+            if actions or "{" in completion.content:
+                kept = sum(len(a.messages) for a in actions if a.kind == "reply")
+                log.warning("频道 %s：输出太长被截断，只发已经写完的 %d 条", st.channel_id, kept)
+                return actions, stored or dump_actions([])
+            stored = None  # 一个大括号都没有，就是没按格式写的一大段话，照旧发出去
+        else:
+            actions, stored = parse_response(completion.content)
         if stored is None:
             # 对话里有人设卡时不把输出写进日志（里面可能照抄了别人的卡）
             shown = "（附着人设卡或私信记忆，内容略）" if st.cards_shown or st.dm_memory_shown or st.private or cards_here else one_line(completion.content, 200)

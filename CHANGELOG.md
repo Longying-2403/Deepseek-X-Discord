@@ -7,9 +7,10 @@
 - **Rust 版提醒编号**。`/dsadmin` 和 `/ds-dm` 的提醒按到期时间排列。查看、自动补全和取消时都用同一个固定编号，顺序变化也不会取消错条目。
 - **Rust 版频道连通**。连通前会说明只读频道的发言仍会进入共用记录。连通或断开时，主人能看到哪些频道跳过了通知、哪些发送失败、哪些还不能确认送达。
 - **Rust 版私信和总览**。成员查询没完成时，`/ds-dm 状态` 会提示稍后重试。重连后能区分 Bot 被移除和用户退服。`/dsowner 总览` 按服务器分页，每页顶部保留合计和模型暂停警告。
-- **Rust 版的撤回和重试**。原指令被编辑或删除后，不再按旧话操作桌面、改人设或设置提醒。清空私信、换服或确认退服后，等待成员验证的旧私信会失效。
-- **Rust 版的隐私和历史**。发送前复查私信记忆和连通频道的消息来源，后台整理也会跳过已撤回的内容。Discord 重试前再次核对授权，回执不明的消息不会作为新消息重新排队。
-- **长回复**。Rust 和 Python 在修补被截断的输出时只保留完整的回复文字，避免因缺少范围等字段而误执行操作。
+- **Rust 版：改了要它办的事**。回答之前改了原话，就按改过的内容重新问一次，再设提醒、记记忆、改人设、点歌或操作电脑。最多重来 2 次，还在改就在消息上加 ⚠️。删掉的就不办。
+- **Rust 版：等待确认的私信**。清空私信或自己换了服务器，还在等成员验证的旧私信会失效。已经退出原来的服务器时，会一直查到下一个能用的再回答，实在查不到会请你过一会儿再发。
+- **Rust 版的隐私和历史**。发送前复查私信记忆和别的频道的消息。只有提到了刚删掉的内容的那一段不发，其余照常。整份都不能发时在消息上加 ⚠️。后台整理也会跳过已撤回的内容。Discord 重试前再次核对授权，回执不明的消息不会作为新消息重新排队。
+- **长回复**。Rust 和 Python 在修补被截断的输出时只保留完整的回复文字，避免因缺少范围等字段而误执行操作。没按格式写的长回答照样发出去。
 - 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的 1～5 条回复和 3.0.7 的长回复修复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
 - **Rust 版：B 站点歌**。和 Python 版用同一份点歌代码，`/ds-music` 和聊天里点歌都能用。去掉了只能放本地文件、只能在一个频道用的旧做法，`DSBOT_MUSIC_DIR` 等四个环境变量不再使用。
 - **Rust 版：不再漏回**。以前有人改错字、删旧消息、别的频道记了记忆，或任何服务器改了设置，正在进行的回复都会作废，之后也不补。现在只有和这一轮有关的变化才作废，作废了会重新回答。
@@ -20,9 +21,10 @@
 - **Rust reminders.** Both `/dsadmin` and `/ds-dm` show the same reminder ID in lists, autocomplete and cancellation receipts, even when the order by due time changes.
 - **Rust channel links.** The preview explains that messages from read-only channels still enter shared history. Link and unlink receipts distinguish skipped notices, rejected messages and unconfirmed delivery.
 - **Rust DMs and spending.** Incomplete membership checks prompt a retry. After reconnecting, DM status distinguishes the bot's removal from the user's departure. Every spending overview page shows the total and any model pause warning at the top.
-- **Rust command and DM handling.** Editing or deleting a request revokes pending desktop commands, persona changes and reminders. Clearing a DM, changing its server or leaving that server discards messages still waiting for membership checks.
-- **Rust privacy and retries.** The bot rechecks DM memories and linked messages before delivery. Background reviews skip withdrawn content. Discord retries recheck authorization and avoid requeuing a message as new when delivery is uncertain.
-- **Long replies.** Both editions recover only complete reply text from truncated JSON so missing fields cannot change the scope of an operation.
+- **Rust: edited requests.** If you edit a request before the bot answers, it asks the model again with the new wording before setting a reminder, saving a memory, changing the persona, playing a song or touching the desktop. After two more tries it marks the message with ⚠️. Deleting the request cancels it.
+- **Rust: DMs waiting for a check.** Clearing a DM or choosing another server discards messages still waiting for membership checks. If you have left the old server, the bot keeps checking until it finds another one you share, and asks you to try again later if it can't.
+- **Rust privacy and retries.** Before delivery the bot rechecks DM memories and messages from other channels. It leaves out only the parts that repeat something just deleted, and marks the message with ⚠️ if nothing is left to send. Background reviews skip withdrawn content. Discord retries recheck authorization and avoid requeuing a message as new when delivery is uncertain.
+- **Long replies.** Both editions recover only complete reply text from truncated JSON so missing fields cannot change the scope of an operation. A long answer in plain text is still sent.
 - This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5, flexible replies from 3.0.6 and the fix for cut-off long replies from 3.0.7. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
 - **Rust: music from Bilibili**, using the same code as the Python edition, through `/ds-music` or in chat. The local-library player and its four `DSBOT_MUSIC_*` variables are gone.
 - **Rust: replies are no longer dropped.** An edit, a deletion, a memory saved in another channel or a setting changed in any server used to cancel every reply in progress for good. Now only a change that affects the round cancels it, and the round is then answered again.
