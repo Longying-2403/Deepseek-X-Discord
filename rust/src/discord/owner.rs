@@ -155,9 +155,7 @@ fn overview(
             cost(&gid),
             limit("daily_budget_usd", Some(gid)),
             stats.calls,
-            super::commands::estimate_note(
-                stats.outcomes.get("uncertain").copied().unwrap_or_default()
-            )
+            super::commands::estimate_note(stats.estimates)
         );
         let size = row.encode_utf16().count();
         if size > left {

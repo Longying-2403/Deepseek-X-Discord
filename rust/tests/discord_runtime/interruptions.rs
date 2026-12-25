@@ -51,6 +51,179 @@ async fn a_new_session_keeps_the_reply_in_flight_and_the_question_behind_it() ->
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn check_b404_outage_deadlines_are_independent() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    let t = now();
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"2","unavailable":true})),
+        t - 118.,
+    )
+    .await?;
+    bot.event(event("MESSAGE_CREATE", message(710, "<@999> 在吗")), t)
+        .await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+        t,
+    )
+    .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    bot.event(event("GUILD_CREATE", guild(1)), t + 3.).await?;
+    bot.drain().await?;
+    assert_eq!(app.mock.sent(POSTS).len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gateway_resume_does_not_release_a_paused_guild_or_extend_its_deadline() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    let t = now();
+    bot.event(event("MESSAGE_CREATE", message(740, "<@999> 先问")), t)
+        .await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+        t,
+    )
+    .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+
+    let mut other = message(741, "<@999> 后问");
+    other["guild_id"] = "2".into();
+    other["channel_id"] = "200".into();
+    bot.event(event("MESSAGE_CREATE", other), t + 90.).await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    bot.event(event("DISCONNECTED", Value::Null), t + 91.)
+        .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    bot.event(event("RESUMED", json!({})), t + 95.).await?;
+    bot.drain().await?;
+    assert_eq!(app.mock.sent("/channels/200/messages").len(), 1);
+    assert!(app.mock.sent(POSTS).is_empty());
+    // 同一服务器重复报告故障不能重置计时。
+    bot.event(
+        event("GUILD_CREATE", json!({"id":"1","unavailable":true})),
+        t + 110.,
+    )
+    .await?;
+    bot.event(event("GUILD_CREATE", guild(1)), t + 121.).await?;
+    bot.drain().await?;
+    assert!(app.mock.sent(POSTS).is_empty());
+    assert_eq!(app.mock.prompts.borrow().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_session_waiting_for_snapshots_keeps_the_gateway_deadline() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    let t = now();
+    bot.event(event("MESSAGE_CREATE", message(745, "<@999> 旧问题")), t)
+        .await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    bot.event(event("DISCONNECTED", Value::Null), t).await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    let ready = json!({"user":{"id":"999","bot":true},"guilds":[{"id":"1"},{"id":"2"}]});
+    bot.event(event("READY", ready), t + 118.).await?;
+    bot.event(event("GUILD_CREATE", guild(2)), t + 119.).await?;
+    bot.drain().await?;
+    assert!(app.mock.sent(POSTS).is_empty());
+    bot.event(event("GUILD_CREATE", guild(1)), t + 120.).await?;
+    bot.drain().await?;
+    assert!(app.mock.sent(POSTS).is_empty());
+    assert_eq!(app.mock.prompts.borrow().len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn guild_timeout_settles_only_its_own_private_receipt() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.mark_dm_noticed(11, "dm_memory", app.at)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("MESSAGE_CREATE", dm(742)), app.at).await?;
+    bot.tick(app.at + 12.).await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    let t = app.at + 13.;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+        t,
+    )
+    .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    let mut other = message(743, "<@999> 另一服");
+    other["guild_id"] = "2".into();
+    other["channel_id"] = "200".into();
+    bot.event(event("MESSAGE_CREATE", other), t + 118.).await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"2","unavailable":true})),
+        t + 118.,
+    )
+    .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    bot.tick(t + 120.).await?;
+    for gid in [1, 2] {
+        bot.event(event("GUILD_CREATE", guild(gid)), t + 121.)
+            .await?;
+    }
+    bot.drain().await?;
+    assert!(app.mock.sent("/channels/900/messages").is_empty());
+    assert!(app.db.record_turns(900)?.is_empty());
+    assert_eq!(app.mock.sent("/channels/200/messages").len(), 1);
+    assert_eq!(app.mock.prompts.borrow().len(), 2);
+    let calls: i64 = app.db.connection().query_row(
+        "SELECT COUNT(*) FROM usage WHERE channel_id = 900 AND outcome = 'discarded'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(calls, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn guild_paused_before_rest_submission_waits_only_until_its_deadline() -> Test {
+    for elapsed in [2., 120.] {
+        let app = App::new()?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        bot.event(event("MESSAGE_CREATE", message(744, "<@999> 在吗")), app.at)
+            .await?;
+        app.mock
+            .paused
+            .interrupt("before-guild-post", bot.drain())
+            .await?;
+        let t = now();
+        bot.event(
+            event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+            t,
+        )
+        .await?;
+        app.mock.paused.release.notify_one();
+        bot.drain().await?;
+        assert!(app.mock.sent(POSTS).is_empty());
+        bot.event(event("GUILD_CREATE", guild(1)), t + elapsed)
+            .await?;
+        bot.drain().await?;
+        assert_eq!(app.mock.sent(POSTS).len(), usize::from(elapsed < 120.));
+        assert_eq!(app.mock.prompts.borrow().len(), 1);
+    }
+    Ok(())
+}
+
 /// 回复在发送队列里等的时候，连通的另一个频道有人删了消息：没提到它的照常发，提到了的不发，但要加个记号。
 #[tokio::test(flavor = "current_thread")]
 async fn a_linked_message_deleted_at_the_send_queue_only_holds_back_its_quote() -> Test {
@@ -309,5 +482,105 @@ async fn one_failing_channel_does_not_stop_the_others() -> Test {
         done = timeout(Duration::from_secs(5), settled) => done?,
     }
     assert!(app.mock.sent(POSTS).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn check_b404_local_delete_while_waiting_for_rest_cancels_post() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("MESSAGE_CREATE", message(731, "<@999> 问题")), now())
+        .await?;
+    app.mock
+        .paused
+        .interrupt("before-guild-post", bot.drain())
+        .await?;
+    bot.event(
+        event(
+            "MESSAGE_DELETE",
+            json!({"id":"731","channel_id":"100","guild_id":"1"}),
+        ),
+        now(),
+    )
+    .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    assert!(
+        app.mock.sent(POSTS).is_empty(),
+        "已提交 {:?}",
+        app.mock.sent(POSTS)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reminder_withdrawal_only_cancels_a_card_before_the_post() -> Test {
+    for (pause, submitted) in [("before-guild-post", false), (POSTS, true)] {
+        let app = App::new()?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        app.mock.answer.replace(Some(json!({"actions":[
+            {"type":"remind","text":"面试","minutes":10}
+        ]})));
+        bot.event(
+            event("MESSAGE_CREATE", message(732, "<@999> 十分钟后提醒我面试")),
+            now(),
+        )
+        .await?;
+        app.mock.paused.interrupt(pause, bot.drain()).await?;
+        bot.event(
+            event(
+                "MESSAGE_DELETE",
+                json!({"id":"732","channel_id":"100","guild_id":"1"}),
+            ),
+            now(),
+        )
+        .await?;
+        app.mock.paused.release.notify_one();
+        bot.drain().await?;
+        assert_eq!(app.mock.sent(POSTS).len(), usize::from(submitted));
+        let reminder = app.db.reminder(1)?.expect("应已生成提醒");
+        assert_eq!(
+            reminder.status,
+            if submitted { "pending" } else { "cancelled" }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deleting_a_queued_post_releases_the_next_question_without_a_tick() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(
+        event("MESSAGE_CREATE", message(733, "<@999> 第一问")),
+        now(),
+    )
+    .await?;
+    app.mock
+        .paused
+        .interrupt("before-guild-post", bot.drain())
+        .await?;
+    bot.event(
+        event("MESSAGE_CREATE", message(734, "<@999> 第二问")),
+        now(),
+    )
+    .await?;
+    bot.event(
+        event(
+            "MESSAGE_DELETE",
+            json!({"id":"733","channel_id":"100","guild_id":"1"}),
+        ),
+        now(),
+    )
+    .await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    let sent = app.mock.sent(POSTS);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["message_reference"]["message_id"], "734");
+    assert_eq!(app.mock.prompts.borrow().len(), 2);
     Ok(())
 }

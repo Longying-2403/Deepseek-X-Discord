@@ -46,7 +46,8 @@ pub enum Outgoing {
 }
 
 enum Sent {
-    Text,
+    // 保留模型原本的短编号，供撤回时匹配助手记录。未指定编号也要原样保留。
+    Text(Option<i32>),
     Sticker,
     File,
     React,
@@ -61,6 +62,15 @@ struct Item {
     depends_on: Option<u64>,
     auto_dm: bool,
     delay: f64,
+}
+
+impl Item {
+    fn text(&self) -> Option<&str> {
+        match &self.message {
+            Outgoing::Text { text, .. } | Outgoing::Card { text, .. } => Some(text),
+            _ => None,
+        }
+    }
 }
 
 struct Attempt {
@@ -225,7 +235,7 @@ impl Outbox {
                         reply_to,
                         ping,
                     },
-                    Sent::Text,
+                    Sent::Text(target.to),
                 ),
                 Body::Sticker(name) => (
                     Outgoing::Sticker {
@@ -287,7 +297,7 @@ impl Outbox {
                     confirm: card.confirm,
                 },
                 sent: Sent::Card(card.confirm),
-                depends_on: None,
+                depends_on: Some(card.request_id),
                 auto_dm: false,
                 delay: 0.,
             });
@@ -298,56 +308,55 @@ impl Outbox {
 
 impl Engine<'_> {
     pub(crate) fn submission_guard(&self, out: &Outbox) -> super::DispatchGuard {
-        let text = match out.queue.front().map(|item| &item.message) {
-            Some(Outgoing::Text { text, .. } | Outgoing::Card { text, .. }) => text,
-            _ => "",
-        };
+        let item = out.queue.front();
+        let target = item
+            .and_then(|item| item.depends_on)
+            .map(|mid| self.sources.watch_message(out.channel(), mid));
         out.lease.submission_guard(
             &self.channels[&out.channel()],
             &self.settings.privacy_revision,
-            text,
+            item.and_then(Item::text).unwrap_or_default(),
+            target,
         )
     }
 
     fn remove_withdrawn(&self, out: &mut Outbox) -> Result<()> {
         let sources_gone = out.lease.sources.iter().any(|source| !source.live());
-        let room = self
-            .channels
-            .get(&out.channel())
-            .map_or(out.lease.room, |st| st.room);
+        let st = self.channels.get(&out.channel());
+        let room = st.map_or(out.lease.room, |st| st.room);
         let revoked = !out.lease.people.is_empty() && self.dm_revoked(room, &out.lease.batch);
-        if !sources_gone
-            && !revoked
-            && out.lease.people.iter().all(|(token, _)| token.live())
-            && out.lease.quotes.is_empty()
-        {
-            return Ok(());
-        }
         let mut index = 0;
         while let Some(item) = out.queue.get(index) {
-            let text = match &item.message {
-                Outgoing::Text { text, .. } | Outgoing::Card { text, .. } => text,
-                _ => {
-                    index += 1;
-                    continue;
-                }
-            };
-            if sources_gone
-                || out.lease.leaks(text)
-                || out.lease.people.iter().any(|(token, private)| {
-                    (revoked || !token.live()) && super::memory::quotes_dm(text, private)
-                })
-            {
-                out.withheld = true;
-                if let Sent::Card(Some(id)) = item.sent {
-                    self.reminders.card_failed(id)?;
-                } else if let Some(turn) = out.lease.reply_turn {
-                    super::memory::unsay(self.store, turn, text)?;
-                }
-                out.queue.remove(index);
-            } else {
+            let deleted = item
+                .depends_on
+                .is_some_and(|mid| st.is_some_and(|st| st.target_deleted(mid)));
+            let withdrawn = item.text().is_some_and(|text| {
+                sources_gone
+                    || out.lease.leaks(text)
+                    || out.lease.people.iter().any(|(token, private)| {
+                        (revoked || !token.live()) && super::memory::quotes_dm(text, private)
+                    })
+            });
+            if !deleted && !withdrawn {
                 index += 1;
+                continue;
             }
+            // 本人撤回不需要警告。只改还在队列中的分段，已经提交的回执照常处理。
+            out.withheld |= !deleted;
+            match item.sent {
+                Sent::Card(Some(id)) if deleted => self.reminders.withdraw_card(id)?,
+                Sent::Card(Some(id)) => self.reminders.card_failed(id)?,
+                Sent::Text(to) => {
+                    if let (Some(turn), Some(text)) = (out.lease.reply_turn, item.text()) {
+                        super::memory::unsay(self.store, turn, to, text)?;
+                    }
+                }
+                _ => {}
+            }
+            if index == 0 {
+                out.skip_links = false;
+            }
+            out.queue.remove(index);
         }
         Ok(())
     }
@@ -374,22 +383,19 @@ impl Engine<'_> {
             return Ok(None);
         }
         self.remove_withdrawn(out)?;
+        let st = &self.channels[&out.channel()];
         if out.withheld
             && out.queue.is_empty()
             && !out.attempted
             && !out.spoke
             && !out.reacted
             && let Some(mid) = out.fallback.take()
+            && !st.target_deleted(mid)
         {
             // 要说的话全都不能发了，也要让叫它的人知道。
             out.react(mid, "⚠️");
         }
-        let st = &self.channels[&out.channel()];
-        while let Some(item) = out.queue.front() {
-            if item.depends_on.is_some_and(|mid| st.deleted.contains(&mid)) {
-                out.queue.pop_front();
-                continue;
-            }
+        if let Some(item) = out.queue.front() {
             let mut message = item.message.clone();
             let mut attempt = Attempt { ping: None };
             if let Outgoing::Text { reply_to, ping, .. }
@@ -417,7 +423,7 @@ impl Engine<'_> {
             out.pinged.insert(mid);
         }
         match out.queue.pop_front().ok_or(Error::InvalidQuery)?.sent {
-            Sent::Text => {
+            Sent::Text(_) => {
                 out.attempted = true;
                 out.spoke |= success;
             }

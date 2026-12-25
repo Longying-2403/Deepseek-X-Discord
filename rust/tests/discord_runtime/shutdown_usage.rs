@@ -8,6 +8,58 @@ fn count(db: &Store) -> rusqlite::Result<i64> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn check_b404_missing_usage_is_not_a_free_request() -> Test {
+    for (usage, estimated) in [
+        (None, true),
+        (Some(Value::Null), true),
+        (Some(json!({})), true),
+        (
+            Some(json!({"prompt_tokens": 0, "completion_tokens": 0})),
+            false,
+        ),
+        (
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 4})),
+            false,
+        ),
+    ] {
+        let app = App::new()?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        let mut response = json!({"choices":[{"message":{"content":r#"{"actions":[{"type":"reply","messages":["收到"]}]}"#}}]});
+        if let Some(usage) = usage {
+            response["usage"] = usage;
+        }
+        app.mock.response.replace(Some((200, response)));
+        bot.event(event("MESSAGE_CREATE", message(733, "<@999> 你好")), now())
+            .await?;
+        bot.drain().await?;
+        assert_eq!(app.mock.sent("/channels/100/messages").len(), 1);
+        assert_eq!(app.mock.prompts.borrow().len(), 1);
+        assert_eq!(count(&app.db)?, 1);
+        let (day, flag): (String, bool) =
+            app.db
+                .connection()
+                .query_row("SELECT day, estimated FROM usage", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+        let stats = app.db.day_stats(&day, Some(1), Some(100))?;
+        assert_eq!(flag, estimated);
+        assert_eq!(stats.estimates, u64::from(estimated));
+        assert_eq!(stats.outcomes["reply"], 1);
+        if estimated {
+            assert!(stats.cost > 0. && stats.output > 0);
+            assert_eq!(stats.hit_rate, None);
+        } else if stats.output == 0 {
+            assert_eq!(stats.cost, 0.);
+        } else {
+            assert_eq!((stats.miss, stats.output), (10, 4));
+            assert!(stats.cost > 0.);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn shutdown_before_dispatch_or_while_backing_off_never_estimates_usage() -> Test {
     for retry in [false, true] {
         let mut app = App::new()?;

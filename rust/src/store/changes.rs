@@ -1,16 +1,17 @@
 //! 已提交历史的删改和私信换服。消息内容、映射和撤回索引使用同一个 SQLite 事务。
-use super::{Store, chat::Turn, now};
+use super::{Store, chat::Turn, documents::Key, now};
 use crate::{
-    models::IncomingMessage,
+    models::{DocSource, IncomingMessage},
     prompts::{EDIT_NOTE, EDITED_MARK, format_prompt},
     render::{
         content_text, deleted_line, drop_dm_memory, is_deleted_line, message_block, message_line,
-        neutralize, render_line, rewrite_message,
+        neutralize, render_line, rewrite_message, rewrite_selected,
     },
     textutil::one_line,
+    web::{MAX_LINKS_PER_MESSAGE, find_urls},
 };
 use rusqlite::{Error, Result, params};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const RECENT_EDIT_TURNS: usize = 8;
 
@@ -32,54 +33,105 @@ fn edit_note(sid: i32, message: &IncomingMessage) -> String {
 
 /// 只在正式消息行匹配。压进摘要的原话、已删除的行和文件里的伪编号不能被重建。
 fn revise(
+    store: &Store,
     turns: &mut [Turn],
     sid: i32,
     message: &IncomingMessage,
-    replies: &HashMap<u64, i32>,
-    max_chars: usize,
+    rendered: &str,
     dirty: &mut BTreeSet<i64>,
     immediate: bool,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let marker = format!("#{sid} ");
-    let (index, old) = turns.iter().enumerate().find_map(|(i, t)| {
+    let original = turns.iter().enumerate().find_map(|(i, t)| {
         if t.role != "user" || !content_text(&t.content).contains(&marker) {
             return None;
         }
-        message_block(&t.content, sid).map(|lines| (i, lines))
-    })?;
-    if is_deleted_line(old.first()?) {
-        return None;
+        message_block(&t.content, sid).map(|lines| (i, lines.join("\n")))
+    });
+    if original
+        .as_ref()
+        .is_some_and(|(_, text)| is_deleted_line(text))
+    {
+        return Ok(None);
     }
-    let rendered = render_line(message, sid, replies, max_chars);
-    let original = old.join("\n");
-    if original.strip_suffix(EDITED_MARK).unwrap_or(&original) == rendered {
-        return None;
-    }
-    if !immediate && index < turns.len().saturating_sub(RECENT_EDIT_TURNS) {
-        return Some(edit_note(sid, message));
-    }
-    let lines: Vec<_> = format!("{rendered}{EDITED_MARK}")
-        .split('\n')
-        .map(str::to_owned)
-        .collect();
+    let old = original.as_ref().map_or("", |(_, s)| s.as_str());
+    let changed = old.strip_suffix(EDITED_MARK).unwrap_or(old) != rendered;
+    let recent = immediate
+        || original
+            .as_ref()
+            .is_some_and(|(i, _)| *i >= turns.len().saturating_sub(RECENT_EDIT_TURNS));
+    let note = (changed && !recent && original.is_some()).then(|| edit_note(sid, message));
+    let lines: Option<Vec<_>> = (changed && recent && original.is_some()).then(|| {
+        format!("{rendered}{EDITED_MARK}")
+            .split('\n')
+            .map(str::to_owned)
+            .collect()
+    });
+    // 文本不变也可能是同名附件替换。较旧的正文继续走编辑提示，但失效资料仍要清除。
+    let links = if message.links.is_empty() && !message.links_parsed {
+        find_urls(&message.text, MAX_LINKS_PER_MESSAGE)
+    } else {
+        message.links.iter().map(|l| l.url.clone()).collect()
+    };
+    let current = Key::files(message)
+        .map(|(key, _)| key)
+        .chain(links.iter().map(|url| Key::link(url)))
+        .collect::<HashSet<_>>();
+    let previous = find_urls(old, MAX_LINKS_PER_MESSAGE);
+    let keep_legacy_links = !previous.is_empty() && previous.iter().all(|url| links.contains(url));
+    let doc = format!("【#{sid} 的");
     for t in turns.iter_mut().filter(|t| t.role == "user") {
-        if !content_text(&t.content).contains(&marker) {
+        let text = content_text(&t.content);
+        if !text.contains(&marker) || (lines.is_none() && !text.contains(&doc)) {
             continue;
         }
-        let (new, changed) = rewrite_message(
+        let sources = store.document_sources(t.id, sid)?;
+        // 旧库的原消息已压缩且工具轮没有来源索引时，不能从迟到的编辑反推原附件。
+        // 删除仍会通过消息编号清理该工具轮。
+        if original.is_none() && sources.is_none() {
+            continue;
+        }
+        let mut kept = Vec::new();
+        let mut index = 0;
+        let (new, changed) = rewrite_selected(
             &t.content,
             sid,
-            Some(&lines),
-            message.images.is_empty(),
-            message.files.is_empty() && message.links.is_empty(),
+            lines.as_deref(),
+            recent && message.images.is_empty(),
+            |kind, name| {
+                let Some(keys) = &sources else {
+                    // 老记录没有来源指纹，只在还能核对到原网址或文件名时保留对应种类。
+                    return match kind {
+                        DocSource::Link => !keep_legacy_links,
+                        DocSource::File => !message.files.iter().any(|f| {
+                            name.starts_with(&format!(
+                                "{}」",
+                                neutralize(&one_line(&f.filename, 60))
+                            ))
+                        }),
+                    };
+                };
+                let key = keys.get(index);
+                index += 1;
+                if let Some(key) = key.filter(|key| current.contains(*key)) {
+                    kept.push(*key);
+                    false
+                } else {
+                    true
+                }
+            },
             false,
         );
         if changed {
+            if sources.as_ref().is_some_and(|keys| *keys != kept) {
+                store.save_document_sources(t.id, sid, &kept)?;
+            }
+            store.relocate_recall(t.id, &t.content, &new)?;
             t.content = new;
             dirty.insert(t.id);
         }
     }
-    None
+    Ok(note)
 }
 
 impl Store {
@@ -202,14 +254,14 @@ impl Store {
                 }
                 let sid = i32::try_from(sid).map_err(|_| Error::InvalidQuery)?;
                 if let Some(text) = revise(
+                    self,
                     &mut turns,
                     sid,
                     updated,
-                    &replies,
-                    max_chars,
+                    &render_line(updated, sid, &replies, max_chars),
                     &mut dirty,
                     key != current,
-                ) {
+                )? {
                     note = Some(text);
                 }
             }
@@ -234,6 +286,7 @@ impl Store {
             return Ok(());
         }
         let tx = self.db.unchecked_transaction()?;
+        self.withdraw_sources(channel, ids)?;
         for key in self.message_keys(ids)? {
             if key == channel || key < 0 {
                 self.redact(key, channel, ids)?;
@@ -286,6 +339,8 @@ impl Store {
                     true,
                 );
                 if did {
+                    self.save_document_sources(turn.id, *sid, &[])?;
+                    self.relocate_recall(turn.id, &turn.content, &new)?;
                     turn.content = new;
                     changed = true;
                 }

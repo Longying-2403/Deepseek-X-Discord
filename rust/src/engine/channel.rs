@@ -269,6 +269,11 @@ impl Channel {
         self.window = Rc::new(());
     }
 
+    pub fn target_deleted(&self, mid: u64) -> bool {
+        // 同一轮的撤回要一直有效，即使大量新删除已将它从最近记录挤出。
+        matches!(self.fixes.get(&mid), Some(None)) || self.deleted.contains(&mid)
+    }
+
     /// 换了位置：还没发给模型的请求照新位置重做，已经在答的照常。
     pub fn relocate(&mut self, room: Room) {
         self.room = room;
@@ -370,6 +375,10 @@ impl DispatchGuard {
         self.room.id
     }
 
+    pub(crate) fn guild(&self) -> u64 {
+        self.room.guild
+    }
+
     pub(crate) fn home(&self) -> Option<(u64, u64)> {
         self.room.dm.map(|user| (user, self.room.guild))
     }
@@ -403,8 +412,16 @@ impl Lease {
     }
 
     /// 已选好一段待发消息。等待 REST 时有人撤回或设置变化，回到引擎重新筛选。
-    pub fn submission_guard(&self, st: &Channel, settings: &Rc<()>, text: &str) -> DispatchGuard {
+    pub fn submission_guard(
+        &self,
+        st: &Channel,
+        settings: &Rc<()>,
+        text: &str,
+        target: Option<super::privacy::Revision>,
+    ) -> DispatchGuard {
         let mut guard = self.delivery_guard();
+        // 本地目标只约束这一段，撤回时让其余回复回到队列逐条复核。
+        guard.sources.extend(target);
         if !self.people.is_empty() {
             guard.settings = Some(super::privacy::Revision::of(settings));
             guard.sources.push(super::privacy::Revision::of(&st.place));
@@ -689,11 +706,13 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// 网关会话已失效。翻记录等后续步骤还没提交时，首次请求可能已计费，
+    /// 网关或部分服务器离线超时。翻记录等后续步骤还没提交时，首次请求可能已计费，
     /// 只消费该轮的触发，保留网关补发的新点名和用户后来编辑过的消息。
-    pub(crate) fn expire_session(&mut self) {
+    pub(crate) fn expire_session(&mut self, expired: impl Fn(u64) -> bool) {
         for st in self.channels.values_mut() {
-            if let Some(batch) = st.busy.upgrade() {
+            if expired(st.room.guild)
+                && let Some(batch) = st.busy.upgrade()
+            {
                 st.queue.take_triggers(&batch.ids);
                 st.invalidate();
             }

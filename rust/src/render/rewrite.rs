@@ -1,6 +1,7 @@
 //! 历史消息定位、删除与编辑。只解析资料围栏外由渲染器写入的消息编号。
 
 use super::{neutralize, tokens, untokens};
+use crate::models::DocSource;
 use crate::prompts::{EDIT_NOTE, MESSAGE_DELETED};
 use crate::textutil::one_line;
 use regex::Regex;
@@ -97,6 +98,24 @@ pub fn rewrite_message(
     drop_docs: bool,
     drop_notes: bool,
 ) -> (Value, bool) {
+    rewrite_selected(
+        content,
+        sid,
+        lines,
+        drop_images,
+        |_, _| drop_docs,
+        drop_notes,
+    )
+}
+
+pub(crate) fn rewrite_selected(
+    content: &Value,
+    sid: i32,
+    lines: Option<&[String]>,
+    drop_images: bool,
+    mut drop_doc: impl FnMut(DocSource, &str) -> bool,
+    drop_notes: bool,
+) -> (Value, bool) {
     let mut parts = tokens(content);
     let head = format!("#{sid} ");
     let doc_heads = [format!("【#{sid} 的文件「"), format!("【#{sid} 的链接「")];
@@ -150,7 +169,13 @@ pub fn rewrite_message(
         } else if drop_notes && tok.starts_with(&note_head) && tok.contains(note_mark) {
             changed = true;
             i += 1;
-        } else if drop_docs && doc_heads.iter().any(|s| tok.starts_with(s)) {
+        } else if tok
+            .strip_prefix(&doc_heads[0])
+            .is_some_and(|name| drop_doc(DocSource::File, name))
+            || tok
+                .strip_prefix(&doc_heads[1])
+                .is_some_and(|name| drop_doc(DocSource::Link, name))
+        {
             changed = true;
             i += 1;
             if parts.get(i).is_some_and(|v| v == "<<<") {

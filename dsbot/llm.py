@@ -67,25 +67,54 @@ def estimate_usage(messages: list[dict[str, Any]], max_tokens: int | None) -> Us
     （只有两条的，比如整理记忆、压缩摘要，就全按没命中）。输出不知道写到哪了，按上限的一半算。"""
     tokens = [content_tokens(m.get("content")) for m in messages]
     hit, miss = sum(tokens[:-2]), sum(tokens[-2:])
-    return Usage(prompt_tokens=hit + miss, hit=hit, miss=miss, output=(max_tokens or DEFAULT_MAX_TOKENS) // 2)
+    return Usage(prompt_tokens=hit + miss, hit=hit, miss=miss, output=(max_tokens or DEFAULT_MAX_TOKENS) // 2, estimated=True)
 
 
-def parse_usage(usage: dict[str, Any]) -> Usage:
-    prompt = int(usage.get("prompt_tokens") or 0)
-    hit = usage.get("prompt_cache_hit_tokens")
+def _token_count(value: Any) -> int | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    count = int(value)
+    if isinstance(value, bool) or count < 0:
+        raise ValueError("invalid token count")
+    return count
+
+
+def parse_usage(
+    usage: dict[str, Any], *, messages: list[dict[str, Any]] | None = None, max_tokens: int | None = None,
+) -> Usage:
+    """优先采用回执，缺少的计数先用总数和已知分项互补，再按请求估算。"""
+    prompt = _token_count(usage.get("prompt_tokens"))
+    hit = _token_count(usage.get("prompt_cache_hit_tokens"))
     if hit is None:
-        hit = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-    miss = usage.get("prompt_cache_miss_tokens")
+        hit = _token_count((usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+    miss = _token_count(usage.get("prompt_cache_miss_tokens"))
+    output = _token_count(usage.get("completion_tokens"))
+    reasoning = _token_count((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0
+    try:
+        total = _token_count(usage.get("total_tokens"))
+    except (ValueError, TypeError, OverflowError):
+        total = None
+    if prompt is None and hit is not None and miss is not None:
+        prompt = hit + miss
+    if total is not None:
+        if prompt is None and output is not None and total >= output:
+            prompt = total - output
+        if output is None and prompt is not None and total >= prompt:
+            output = total - prompt
+    estimated = (prompt is None or output is None) and total != 0
+    guess = estimate_usage(messages, max_tokens) if estimated and messages is not None else Usage()
+    if prompt is None:
+        prompt = guess.prompt_tokens if total is None else min(guess.prompt_tokens, total - reasoning)
+        prompt = max(prompt, hit or miss or 0)
+        if hit is None and miss is None:
+            hit = min(guess.hit, prompt)
+    if hit is None:
+        hit = max(0, prompt - miss) if miss is not None else 0
     if miss is None:
-        miss = max(0, prompt - int(hit))
-    reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
-    return Usage(
-        prompt_tokens=prompt,
-        hit=int(hit),
-        miss=int(miss),
-        output=int(usage.get("completion_tokens") or 0),
-        reasoning=int(reasoning),
-    )
+        miss = max(0, prompt - hit)
+    if output is None:
+        output = total - prompt if total is not None and total >= prompt else max(guess.output, reasoning)
+    return Usage(prompt, hit, miss, output, reasoning, estimated)
 
 
 def parse_completion(data: dict[str, Any]) -> Completion:
@@ -101,16 +130,16 @@ def parse_completion(data: dict[str, Any]) -> Completion:
             usage=parse_usage(data.get("usage") or {}),
             finish_reason=choice.get("finish_reason"),
         )
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError, AttributeError):
         raise LLMError(f"响应格式不对：{str(data)[:200]}", status=200) from None
 
 
 def _billed_usage(data: Any, messages: list[dict[str, Any]], max_tokens: int | None) -> Usage:
-    """HTTP 200 但结果用不了：对方已经跑完、算了钱。响应里带了用量就照记，没有就估一笔。"""
+    """HTTP 200 只补估缺失的用量。明确给出的零和缺字段分开处理。"""
     if isinstance(data, dict) and isinstance(data.get("usage"), dict):
         try:
-            return parse_usage(data["usage"])
-        except (TypeError, ValueError, AttributeError):
+            return parse_usage(data["usage"], messages=messages, max_tokens=max_tokens)
+        except (TypeError, ValueError, OverflowError, AttributeError):
             pass
     return estimate_usage(messages, max_tokens)
 
@@ -204,7 +233,10 @@ class DeepSeekClient:
                 continue
             if status == 200 and isinstance(data, dict):
                 try:
-                    return parse_completion(data)
+                    completion = parse_completion(data)
+                    if completion.usage.estimated:
+                        completion.usage = _billed_usage(data, messages, max_tokens)
+                    return completion
                 except LLMError as exc:
                     exc.usage = _billed_usage(data, messages, max_tokens)  # 200：对方跑完了，照样算了钱
                     raise

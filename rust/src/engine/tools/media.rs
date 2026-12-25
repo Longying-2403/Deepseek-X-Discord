@@ -13,7 +13,7 @@ use crate::{
     },
     net::Http,
     render::neutralize,
-    store::chat::Conversation,
+    store::{chat::Conversation, documents::Key},
     textutil::one_line,
     web,
 };
@@ -49,15 +49,10 @@ struct Entry {
     mid: u64,
     author: u64,
     time: f64,
-    files: Vec<FileAttachment>,
+    files: Vec<(Key, FileAttachment)>,
     links: Vec<LinkRef>,
     // Some(turn) 表示正文仍在历史里。None 表示确定读不了，只禁止自动重试。
     seen: HashMap<Key, Option<i64>>,
-}
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Key {
-    File(String, u64),
-    Link(String),
 }
 
 impl Recent {
@@ -79,7 +74,9 @@ impl Recent {
             mid: m.message_id,
             author: m.author_id,
             time: m.received_at,
-            files: m.files.clone(),
+            files: Key::files(m)
+                .map(|(key, file)| (key, file.clone()))
+                .collect(),
             links: m.links.clone(),
             seen: Default::default(),
         });
@@ -109,7 +106,7 @@ impl Recent {
             if let Some(read) = t.recent.0.iter().find(|old| old.mid == e.mid) {
                 for (key, id) in &read.seen {
                     let id = if *id == Some(0) { Some(turn.id) } else { *id };
-                    e.seen.insert(key.clone(), id);
+                    e.seen.insert(*key, id);
                 }
             }
         }
@@ -180,17 +177,16 @@ impl Plan {
             source,
         };
         if r.tools.files {
-            for file in &e.files {
-                let key = Key::File(file.filename.clone(), file.size);
-                if !e.seen.contains_key(&key) {
+            for (key, file) in &e.files {
+                if !e.seen.contains_key(key) {
                     self.files
-                        .push(item(key, Source::File(file.clone(), false)));
+                        .push(item(*key, Source::File(file.clone(), false)));
                 }
             }
         }
         if r.tools.links {
             for link in &e.links {
-                let key = Key::Link(link.url.clone());
+                let key = Key::link(&link.url);
                 if !e.seen.contains_key(&key) {
                     self.links.push(item(key, Source::Link(link.clone())));
                 }
@@ -232,7 +228,7 @@ impl Plan {
                 if selected.contains(&m.message_id) {
                     continue;
                 }
-                for file in &m.files {
+                for (key, file) in Key::files(m) {
                     if file.filename == PASTE_NAME
                         && file.size <= PASTE_MAX_BYTES
                         && previews < MAX_PASTE_PREVIEWS
@@ -241,7 +237,7 @@ impl Plan {
                             anchor: m.message_id,
                             mid: m.message_id,
                             label: format!("#{sid}"),
-                            key: Key::File(file.filename.clone(), file.size),
+                            key,
                             source: Source::File(file.clone(), true),
                         });
                         previews += 1;
@@ -297,16 +293,15 @@ impl Plan {
                         .push("（读文件的功能被关掉了，看不了文件）".into());
                 }
             } else if files {
-                for file in &e.files {
-                    let key = Key::File(file.filename.clone(), file.size);
-                    if seen(&key) {
+                for (key, file) in &e.files {
+                    if seen(key) {
                         let name = neutralize(&one_line(&file.filename, 60));
                         plan.notes.push(format!(
                             "（#{to} 的文件「{name}」前面已经给你看过了，往上翻就有）"
                         ));
                     } else {
                         plan.files
-                            .push(item(key, Source::File(file.clone(), false)));
+                            .push(item(*key, Source::File(file.clone(), false)));
                     }
                 }
             }
@@ -319,7 +314,7 @@ impl Plan {
             }
             for link in &e.links {
                 let name = neutralize(&one_line(&link_name(link), 40));
-                let key = Key::Link(link.url.clone());
+                let key = Key::link(&link.url);
                 if seen(&key) {
                     plan.notes.push(format!(
                         "（#{to} 的链接「{name}」前面已经给你看过了，往上翻就有）"
@@ -447,10 +442,16 @@ impl<H: Http> Reader<'_, '_, H> {
     }
 
     /// 文件一个一个读，解析很占内存。链接只是等网络，同时打开。
-    pub async fn read(&self, t: &mut RoundTools, plan: Plan) -> Result<Vec<(u64, DocBlock)>> {
+    pub async fn read(
+        &self,
+        t: &mut RoundTools,
+        plan: Plan,
+        step: usize,
+    ) -> Result<Vec<(u64, DocBlock)>> {
         let mut out = Vec::new();
         let b = &mut t.left;
         let mut note = |item: Item, name: String, result: FileText, partial: bool| {
+            t.documents.note(step, &item.label, item.key);
             if !partial
                 && !result.transient
                 && let Some(e) = t.recent.0.iter_mut().find(|e| e.mid == item.mid)

@@ -452,6 +452,12 @@ async fn successful_reads_follow_history_and_edited_sources_are_read_again() -> 
     let req = request(e.start(100, &info(), T + 8.)?);
     drop(e.finish(req, Ok(reply), T + 9.)?);
     e.handle_edit(msg(1, "https://example.org/edited"), true, T + 10.)?;
+    assert!(
+        !db.record_turns(100)?[0]
+            .content
+            .to_string()
+            .contains("模拟网页的内容")
+    );
     let mut follow = msg(3, "现在再读");
     follow.reply_to_id = Some(1);
     e.handle_message(follow, T + 180.)?;
@@ -462,6 +468,105 @@ async fn successful_reads_follow_history_and_edited_sources_are_read_again() -> 
     let calls = http.calls.borrow();
     assert_eq!(calls.len(), 2);
     assert!(calls[1].1.to_string().contains("/edited"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edits_match_documents_by_origin_across_restart() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let http = Mock::default();
+    let parser = Parser::default();
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    let mut upload = msg(1, "https://example.org/a https://example.org/b");
+    upload.files.push(FileAttachment {
+        filename: "同名.exe".into(),
+        size: 20,
+        ..Default::default()
+    });
+    upload.attachment_ids = Some(vec![301]);
+    e.handle_message(upload.clone(), T)?;
+    let ready = task(e.start(100, &info(), T)?).run(&svc, || T + 1.).await?;
+    let req = request(e.finish_tools(ready, T + 2.)?);
+    let reply = completion(json!([{"type":"reply","messages":["看到了"]}]));
+    drop(e.finish(req, Ok(reply), T + 3.)?);
+    drop(e);
+    let saved = || db.record_turns(100).unwrap()[0].content.to_string();
+    assert_eq!(saved().matches("模拟网页的内容").count(), 2);
+    assert!(saved().contains("读不了"));
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    upload.text = "改了字 https://example.org/b https://example.org/a".into();
+    e.handle_edit(upload.clone(), true, T + 4.)?;
+    assert_eq!(saved().matches("模拟网页的内容").count(), 2);
+    // 两个页面同标题，先换掉第一项，再只更换同名同大小的附件。
+    upload.text = "https://example.org/b https://example.org/c".into();
+    e.handle_edit(upload.clone(), true, T + 5.)?;
+    assert_eq!(saved().matches("模拟网页的内容").count(), 1);
+    assert!(saved().contains("读不了"));
+    upload.attachment_ids = Some(vec![302]);
+    e.handle_edit(upload.clone(), true, T + 6.)?;
+    assert!(!saved().contains("读不了"));
+    assert_eq!(saved().matches("模拟网页的内容").count(), 1);
+    upload.text = "https://example.org/c".into();
+    e.handle_edit(upload, true, T + 7.)?;
+    assert!(!saved().contains("模拟网页的内容"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn removing_a_document_does_not_hide_recalled_sources_from_later_withdrawal() -> Test {
+    use dsbot::models::ChannelPlace;
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let http = Mock::default();
+    let parser = Parser::default();
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    for (channel, name) in [(100, "大厅"), (200, "资料")] {
+        e.set_place(
+            channel,
+            ChannelPlace {
+                guild_id: 1,
+                name: name.into(),
+                public: true,
+                ..Default::default()
+            },
+            "甲服",
+        )?;
+    }
+    let reply = completion(json!([{"type":"reply","messages":["收到"]}]));
+    let earlier = IncomingMessage {
+        channel_id: 200,
+        author_id: 33,
+        ..msg(3, "通知甲乙丙")
+    };
+    e.handle_message(earlier, T)?;
+    let r = request(e.start(200, &info(), T)?);
+    drop(e.finish(r, Ok(reply.clone()), T + 1.)?);
+    let mut source = IncomingMessage {
+        author_id: 12,
+        mentions_bot: false,
+        ..msg(1, "https://example.org/start")
+    };
+    e.handle_message(source.clone(), T + 2.)?;
+    e.handle_message(msg(2, "看看链接和通知"), T + 3.)?;
+    let r = request(e.start(100, &info(), T + 3.)?);
+    let lookup = completion(json!([{"type":"read","to":1},{"type":"recall","channel":"资料"}]));
+    let ready = task(e.finish(r, Ok(lookup), T + 4.)?)
+        .run(&svc, || T + 5.)
+        .await?;
+    let r = request(e.finish_tools(ready, T + 5.)?);
+    drop(e.finish(r, Ok(reply), T + 6.)?);
+    let tool = || db.record_turns(100).unwrap()[2].content.to_string();
+    assert!(tool().contains("模拟网页的内容") && tool().contains("通知甲乙丙"));
+    source.text = "https://example.org/edited".into();
+    e.handle_edit(source, true, T + 7.)?;
+    assert!(!tool().contains("模拟网页的内容") && tool().contains("通知甲乙丙"));
+    e.handle_delete(200, &[3])?;
+    assert!(!tool().contains("通知甲乙丙"));
     Ok(())
 }
 

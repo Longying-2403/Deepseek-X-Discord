@@ -16,6 +16,7 @@ use crate::{
         render_who,
     },
     settings::{Context, Scope},
+    store::sources::{Fragments, Message},
     textutil::{one_line, quote_tokens},
 };
 use rusqlite::{Error, Result};
@@ -29,6 +30,8 @@ use std::{
 pub(super) struct Shared {
     pub sources: Vec<Revision>,
     pub quotes: Vec<Quote>,
+    // 第 0 条是提问，其余依次对应本轮工具结果。
+    pub attached: BTreeMap<usize, Fragments>,
     pub people: Vec<(Revision, Vec<String>)>,
     pub lines: Vec<String>,
     // 不计时间戳和临时私信摘录，公开摘录之前的本地备注占用的字节数。
@@ -42,6 +45,11 @@ pub(super) struct Shared {
 impl Shared {
     pub fn append_to(&mut self, context: &mut Vec<String>) {
         self.local_bytes = context.iter().map(|line| line.len() + 1).sum();
+        // 保存时首行是时间戳，临时私信摘录已移除。用户续行即使逐字相同也不属于共享块。
+        if let Some(parts) = self.attached.get_mut(&0) {
+            let start = 1 + context.iter().map(|s| s.split('\n').count()).sum::<usize>();
+            parts.locate(start, self.lines.iter().map(String::as_str));
+        }
         if let Some(dm) = self.dm_context.strip_suffix('\n') {
             context.insert(0, dm.to_owned());
         }
@@ -106,14 +114,19 @@ impl Interaction {
 
     /// C 看到 A 的回答时，也要跟踪回答里引用的 B 的消息，直到 C 真正发出为止。
     /// 只传递进入摘录的回答实际用过的引用，不把 B 的原文额外拼进 C 的请求。
-    fn inherit_quotes(&self, lines: &[String], shared: &mut Shared) {
+    fn inherit_quotes(&self, lines: &[String], shared: &mut Shared, start: usize) {
         let Some((asked, replies)) = lines.split_first() else {
             return;
         };
         let mut cited = false;
-        for reply in replies {
+        for (index, reply) in replies.iter().enumerate() {
             for quote in Quote::references(&self.quotes, reply, asked) {
                 cited = true;
+                shared
+                    .attached
+                    .entry(0)
+                    .or_default()
+                    .add(&shared.lines[start + index + 1], quote.source);
                 if !shared.quotes.contains(quote) {
                     shared.quotes.push(quote.clone());
                 }
@@ -605,11 +618,7 @@ impl Engine<'_> {
                     }
                     Source::Channel(lines) => lines,
                 };
-                i.inherit_quotes(lines, &mut s);
-                let direct = Quote::new(kept, &lines[0]);
-                if !s.quotes.contains(&direct) {
-                    s.quotes.push(direct);
-                }
+                let direct = Quote::new((i.channel, i.mid), kept, &lines[0]);
                 let (p, server) = &self.places[&i.channel];
                 let place = if p.guild_id != r.guild {
                     format!(
@@ -621,16 +630,33 @@ impl Engine<'_> {
                     format!(" {} ", self.display(p))
                 };
                 s.lines.push(format!("（{name} {age}在{place}跟你聊过："));
+                let start = s.lines.len();
                 s.lines
                     .extend(lines.iter().map(|line| format!("  {}", neutralize(line))));
                 s.lines.last_mut().unwrap().push('）');
+                // “好”之类的独立答复不继承提问的来源，否则以后每次说“好”都会关联它。
+                let parts = s.attached.entry(0).or_default();
+                parts.add(&s.lines[start], direct.source);
+                for (offset, reply) in lines.iter().enumerate().skip(1) {
+                    let said = reply.strip_prefix("你：").unwrap_or(reply);
+                    if Quote::references(std::slice::from_ref(&direct), said, "")
+                        .next()
+                        .is_some()
+                    {
+                        parts.add(&s.lines[start + offset], direct.source);
+                    }
+                }
+                if !s.quotes.contains(&direct) {
+                    s.quotes.push(direct);
+                }
+                i.inherit_quotes(lines, &mut s, start);
             }
         }
         Ok(s)
     }
 }
 
-type Line = (Option<i64>, String);
+type Line = (Vec<Message>, String);
 
 fn pick_lines(mut lines: Vec<Line>, about: Option<&str>, budget: usize) -> Vec<Line> {
     let mut miss = None;
@@ -677,23 +703,17 @@ fn pick_lines(mut lines: Vec<Line>, about: Option<&str>, budget: usize) -> Vec<L
             "（没找到提到「{}」的内容，下面是最近的记录）",
             one_line(topic, 40)
         );
-        out.insert(0, (None, note));
+        out.insert(0, (Vec::new(), note));
     }
     out
 }
 
 impl Engine<'_> {
-    fn recall(
-        &self,
-        lease: &mut super::channel::Lease,
-        foreign: bool,
-        wanted: &str,
-        about: Option<&str>,
-        bot: &str,
-    ) -> Result<String> {
-        if foreign {
+    fn recall(&self, round: &mut Round, wanted: &str, about: Option<&str>) -> Result<String> {
+        if round.sync.foreign {
             return Ok(RECALL_SYNC_OFF.into());
         }
+        let lease = &mut round.lease;
         let room = lease.room;
         let shown = neutralize(&one_line(wanted, 40));
         if self
@@ -787,8 +807,10 @@ impl Engine<'_> {
             .store
             .load_conversation(id as i64, self.places[&id].0.guild_id as i64)?;
         let mut numbers = self.store.load_msgmap(id as i64)?;
+        let mut references = self.store.turn_sources(id as i64)?;
         if let Some(key) = self.store.sync_of(id as i64)? {
             numbers.extend(self.store.load_msgmap(key)?);
+            references.extend(self.store.turn_sources(key)?);
             conv.turns.extend(
                 self.store
                     .record_turns(key)?
@@ -796,39 +818,65 @@ impl Engine<'_> {
                     .filter(|t| t.origin == Some(id as i64)),
             );
         }
-        let turns = conv
-            .turns
-            .into_iter()
-            .map(|t| {
-                ChatMessage::new(
-                    if t.role == "user" {
-                        Role::User
-                    } else {
-                        Role::Assistant
-                    },
-                    t.content,
-                )
-            })
-            .collect::<Vec<_>>();
-        let picked = pick_lines(
-            numbered_history(&turns, bot),
-            about,
-            self.cfg.engine.recall_max_chars,
-        );
-        // 只登记读到的那几条。那个频道里别的消息被删，不影响这次回答。
-        let quotes = Rc::make_mut(&mut lease.quotes);
-        for (sid, line) in &picked {
-            if let Some(mid) = sid.and_then(|n| u64::try_from(*numbers.get(&n)?).ok()) {
-                quotes.push(Quote::new(self.sources.watch_message(id, mid), line));
+        let mut lines = Vec::new();
+        for turn in conv.turns {
+            // 有引用的回答按分段展示，让无关的后半句独立保留。
+            if turn.role == "assistant"
+                && let Some(parts) = references.get(&turn.id)
+            {
+                for said in crate::render::assistant_messages(&turn.content) {
+                    let line = format!("{}：{}", round.bot_name, one_line(&said, 300));
+                    lines.push((parts.sources(&said, None).to_vec(), line));
+                }
+                continue;
+            }
+            let role = if turn.role == "user" {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            let message = ChatMessage::new(role, turn.content);
+            for (sid, line) in numbered_history(std::slice::from_ref(&message), &round.bot_name) {
+                let mid = sid.and_then(|n| u64::try_from(*numbers.get(&n)?).ok());
+                lines.push((mid.map(|mid| (id, mid)).into_iter().collect(), line));
             }
         }
-        let lines = picked.into_iter().map(|(_, line)| line).collect::<Vec<_>>();
-        Ok(render_recall(
+        let picked = pick_lines(lines, about, self.cfg.engine.recall_max_chars);
+        // 只登记读到的那几条。那个频道里别的消息被删，不影响这次回答。
+        let quotes = Rc::make_mut(&mut lease.quotes);
+        let fragments = round
+            .shared
+            .attached
+            .entry(round.steps.len() + 1)
+            .or_default();
+        let mut lines = Vec::with_capacity(picked.len());
+        for (dependencies, line) in picked {
+            for (channel, mid) in dependencies {
+                fragments.add(&neutralize(&line), (channel, mid));
+                quotes.push(Quote::new(
+                    (channel, mid),
+                    self.sources.watch_message(channel, mid),
+                    &line,
+                ));
+            }
+            lines.push(line);
+        }
+        let section = render_recall(
             &self.source_name(id, room.guild),
             conv.summary.as_deref(),
             &lines,
             about,
-        ))
+        );
+        // 检索词也会被写到标题和未命中提示里。
+        if let Some(topic) = about.filter(|v| !v.is_empty()) {
+            let needle = neutralize(&one_line(topic, 40));
+            for quote in Quote::references(quotes, topic, &lease.asked) {
+                for line in section.lines().filter(|s| s.contains(&needle)) {
+                    fragments.add(line, quote.source);
+                }
+            }
+        }
+        Ok(section)
     }
 
     pub(super) fn lookup(&self, r: &mut Round, actions: &[Action]) -> Result<Vec<String>> {
@@ -838,13 +886,7 @@ impl Engine<'_> {
         for a in actions {
             let name = match a {
                 Action::Recall { channel, about } => {
-                    sections.push(self.recall(
-                        &mut r.lease,
-                        r.sync.foreign,
-                        channel,
-                        about.as_deref(),
-                        &r.bot_name,
-                    )?);
+                    sections.push(self.recall(r, channel, about.as_deref())?);
                     continue;
                 }
                 Action::Who { name } => name,

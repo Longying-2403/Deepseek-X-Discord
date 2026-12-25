@@ -418,3 +418,79 @@ async fn unavailable_servers_need_a_snapshot_or_an_explicit_removal() -> Test {
     assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn check_b404_unavailable_same_name_avoids_resetting_dm_history() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let mut conv = app.db.load_conversation(900, 1)?;
+    app.db
+        .append_round(&mut conv, json!("私信第一句"), "收到", &[], app.at, None)?;
+    assert_eq!(app.db.record_turns(900)?.len(), 2);
+    app.db.add_channel_note(900, "保留原记录", app.at)?;
+    let svc = app.services();
+    let (mut bot, _) = online(&app, &svc, 2, |_| 0).await?;
+    let mut duplicate = guild(2);
+    duplicate["name"] = "测试服 01".into();
+    bot.event(event("GUILD_CREATE", duplicate), app.at).await?;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+        app.at,
+    )
+    .await?;
+    bot.event(invoke(711, 2, Some("测试服 01")), app.at).await?;
+    let state = (
+        app.db.dm_home(11)?,
+        app.db.channel_notes(900)?.len(),
+        app.db.record_turns(900)?.len(),
+    );
+    assert_eq!(state, (Some((1, Some(900))), 1, 2));
+    let out = response(&app, 711)["data"]["content"].to_string();
+    assert!(out.contains("未切换") && out.contains("服务器 ID"), "{out}");
+
+    // 自动补全提交的是明确的 ID，仍能有意选择在线的同名服。
+    bot.event(invoke(712, 4, Some("测试服 01")), app.at).await?;
+    assert_eq!(response(&app, 712)["data"]["choices"][0]["value"], "2");
+    bot.event(invoke(713, 2, Some("2")), app.at).await?;
+    assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_guild_after_ready_blocks_name_until_snapshot_arrives() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let (mut bot, probes) = online(&app, &svc, 2, |_| 0).await?;
+    // 模拟新会话里尚未见过 1 的名字，只有 2 先发来了快照。
+    bot.event(event("GUILD_DELETE", json!({"id":"1"})), app.at)
+        .await?;
+    bot.event(event("DISCONNECTED", Value::Null), app.at)
+        .await?;
+    bot.event(
+        event(
+            "READY",
+            json!({"user":{"id":"999","bot":true},"guilds":[{"id":"1"},{"id":"2"}]}),
+        ),
+        app.at,
+    )
+    .await?;
+    let mut target = guild(2);
+    target["name"] = "测试服 02".into();
+    bot.event(event("GUILD_CREATE", target), app.at).await?;
+    bot.event(invoke(790, 2, Some("测试服 02")), app.at).await?;
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    assert!(probes.seen.borrow().is_empty());
+
+    // 一旦能排除同名，即使 1 随后又暂时离线，也不妨碍按名选择 2。
+    bot.event(event("GUILD_CREATE", guild(1)), app.at).await?;
+    bot.event(
+        event("GUILD_DELETE", json!({"id":"1","unavailable":true})),
+        app.at,
+    )
+    .await?;
+    bot.event(invoke(791, 2, Some("测试服 02")), app.at).await?;
+    assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
+    assert_eq!(*probes.seen.borrow(), [2]);
+    Ok(())
+}

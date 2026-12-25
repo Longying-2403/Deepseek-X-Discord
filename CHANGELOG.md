@@ -4,6 +4,15 @@
 
 ## 未发布 · Unreleased
 
+- **提醒对象和确认时间**。发起人和收件人同名时，优先识别原消息里明确 @ 的人。仍有重名就请用户指定，明确说“我”仍提醒自己。设置提醒至少要提前 30 秒，确认卡有效期内只要还没到点就能确认。Rust 和 Python 均已更新。
+- **用量估算**。兼容接口缺少用量时，两版会先根据已返回的计数推算，只对缺失部分估算。费用计入预算，状态和总览会标出估算笔数，估算不参与缓存命中率。
+- **Rust 版消息编辑**。更换链接或同名附件时，会清除旧来源的解析内容，保留仍在原消息里的资料。
+- **Rust 版离线恢复**。网关断线和各服务器暂停分别计时。一个服务器离线超时不会清空其他服务器的待发回复。
+- **Rust 版撤回判断**。英文按完整单词和词组判断，避免两句话碰巧都有 “with” 就拦下回答。仍会检查完整短句、中文片段和数字编号。
+- **Rust 版私信选服**。同名服务器暂时离线或名称还没同步时，手输名称不会切换服务器或清空私信。可以从列表选择或直接输入服务器 ID。
+- **Rust 版撤回**。新保存的近期摘录、翻记录结果和引用原话的回复会追踪消息来源。撤回原消息时，即使回答已经生成、Bot 重启过或频道已断开连通，也会清理对应历史。翻记录读到的间接引用也会在发送前复查。
+- **Rust 版待发回复和提醒**。在提交给 Discord 前撤回提问，会拦下对应的回复并清理未发出的文字。尚未发出的提醒确认卡随原指令取消，其他人的回复和提醒不受影响。
+- **聊天摘要**。Rust 和 Python 都会保留旧摘要和原始消息，等下次压缩时再处理被模型截断的摘要。已使用的额度照常结算。
 - **Rust 版私信排队**。原服务器移除 Bot 后，删掉的排队私信也会取消。自动换服后仍会回复保留的私信，换服前的原文不会带到新服的群聊近况。
 - **Rust 版跨频道撤回**。检查短句、局部引用和经第三个频道转述的内容。原消息在模型回答前被删除时，剔除本轮附带的共享摘录和翻记录结果。无关的普通回答照发，记忆、提醒等操作会用更新后的内容重新判断。
 - **Rust 版编辑指令**。两个人显示名相同、取消点名后文字看起来没变，或只替换了附件时，Bot 也会重新核对指令。仅更新链接预览不影响原操作。
@@ -21,6 +30,15 @@
 - **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
 - **Rust 版：命令的回复补上提醒和数字**。比如长期记忆记了几条、满没满，这里关着发图时表情包不会发，主动私信多久找你一次、为什么现在发不了，余额不足时 `/dsowner 总览` 会说，连组和连通之前说清楚会怎样。
 - **Rust 版部署**：`docker-compose.rust.yml` 多了 KILL 权限，用来停掉超时的解析进程。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。
+- **Reminders.** Rust and Python use explicit mentions in the original request to distinguish people with the same name. A reminder still needs 30 seconds of lead time when created. The owner can confirm it until it is due or the card expires, whichever comes first.
+- **Usage estimates.** Both versions keep reported token counts, derive missing counts from totals when possible and estimate the remainder. Estimates count toward budgets and are marked in spending reports. Cache hit rates exclude estimated calls.
+- **Rust message edits.** Replacing a URL or attachment removes its old extracted content. Unchanged sources stay in history.
+- **Rust reconnects.** Each server has its own outage timer, separate from the gateway. A long outage on one server no longer discards another server’s queued replies.
+- **Rust quote detection.** Sharing a common English word such as “with” no longer blocks unrelated replies. Checks still cover short quotes, Chinese excerpts and numeric codes.
+- **Rust DM server selection.** When a server with the same or an unknown name is unavailable, typing a name preserves the current server and history. Select a server from the list or enter its ID to switch.
+- **Rust quote tracking.** Newly saved excerpts, history lookups and quoted replies track their sources across restarts and channel unlinking. Deleting the source cleans up those copies. Delivery checks also cover indirect quotes found through history lookups.
+- **Rust queued replies and reminders.** Deleting a request before submission to Discord drops the corresponding reply, removes unsent text from history and cancels pending confirmation cards for that request.
+- **Chat summaries.** Rust and Python keep the previous summary and original messages if the model hits its output limit. Usage is still counted. Summarization can resume on the next run.
 - **Rust DM queue.** Deleting a queued DM cancels it even after the bot leaves the original server. DMs carried over during automatic reassignment can still receive a private answer without appearing in the new server’s recent chat excerpts.
 - **Rust cross-channel deletions.** Delivery checks now cover short, partial and indirect quotes. If a source disappears while the model is answering, shared excerpts and lookup results from that round stay out of history. Unrelated replies can still be sent, while actions such as saving memories and setting reminders require fresh input.
 - **Rust edited requests.** The bot rechecks the original text, mention IDs, bot mention and attachment IDs even when the displayed text is unchanged. Link preview updates alone leave the request intact.

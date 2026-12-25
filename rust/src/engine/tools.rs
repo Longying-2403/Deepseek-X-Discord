@@ -151,6 +151,7 @@ impl<'a, H: Http> Services<'a, H> {
 #[derive(Default)]
 pub(super) struct RoundTools {
     controls: controls::Controls,
+    pub documents: crate::store::documents::Documents,
     pub discovery: Option<Box<Discovery>>,
     pub search: bool,
     auto_search: bool,

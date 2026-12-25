@@ -159,7 +159,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             self.jobs
                 .push(Box::pin(async move { Ok(Done::Sent(write.await?)) }));
         }
-        let mut result = self.discard_deferred(now());
+        let mut result = if self.disconnected_at.is_some() || !self.deferred.is_empty() {
+            self.discard_deferred(now(), |_| true)
+        } else {
+            Ok(())
+        };
         while let Some(outcome) = self.jobs.next().await {
             let finished = outcome.and_then(|done| self.completed(done, now()));
             // 任一回执记账失败，仍然要收完其余回执。
@@ -184,14 +188,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             }));
         }
     }
-    // 同一 Gateway 会话才可续发。长期断线时连仍在等待限流、打字或模型的旧授权也撤销。
-    pub(super) fn discard_deferred(&mut self, at: f64) -> Result<()> {
-        // 只是个别服务器出故障时，别的服务器的回复不受影响。
-        if self.disconnected_at.take().is_some() && !self.state.online {
-            self.engine.expire_session();
-        }
+    // 长期断线时，仍在等待限流、打字或模型的旧授权也要按原服务器撤销。
+    fn discard_deferred(&mut self, at: f64, expired: impl Fn(u64) -> bool) -> Result<()> {
+        self.engine.expire_session(&expired);
         let mut result = Ok(());
-        for pending in std::mem::take(&mut self.deferred) {
+        for (gid, pending) in std::mem::take(&mut self.deferred) {
+            if !expired(gid) {
+                self.deferred.push((gid, pending));
+                continue;
+            }
             result = result.and(match pending {
                 Deferred::Next(Step::Send(mut out)) => self.engine.cancel_outbox(&mut out),
                 Deferred::Next(_) => Ok(()),
@@ -208,28 +213,37 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             .engine
             .pending_max_age_seconds
             .min(MAX_RESUME_SECONDS);
-        if self
-            .disconnected_at
-            .is_some_and(|start| at - start >= limit)
-        {
-            self.discard_deferred(at)?;
+        let overdue = |start| at - start >= limit;
+        if self.disconnected_at.is_some_and(overdue) {
+            self.disconnected_at = None;
+            self.paused_at.clear();
+            return self.discard_deferred(at, |_| true);
+        }
+        let mut expired = HashSet::new();
+        self.paused_at.retain(|&gid, since| {
+            if overdue(*since) {
+                expired.insert(gid);
+                return false;
+            }
+            true
+        });
+        if !expired.is_empty() {
+            self.discard_deferred(at, |gid| expired.contains(&gid))?;
         }
         Ok(())
     }
 
     pub(super) fn resume_deferred(&mut self, at: f64) -> Result<()> {
-        self.expire_deferred(at)?;
-        let since = self.disconnected_at.take();
         let mut result = Ok(());
-        for pending in std::mem::take(&mut self.deferred) {
+        for (gid, pending) in std::mem::take(&mut self.deferred) {
+            if self.state.unavailable.contains(&gid) {
+                self.deferred.push((gid, pending));
+                continue;
+            }
             result = result.and(match pending {
                 Deferred::Next(step) => self.enqueue(step),
                 Deferred::Receipt(guard, done) => self.verify_receipt(guard, done, at),
             });
-        }
-        // 还有服务器的快照没到：剩下的接着等，期限仍从断线时算起。
-        if !self.deferred.is_empty() {
-            self.disconnected_at = since.or(Some(at));
         }
         result
     }
@@ -238,11 +252,13 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if !guard.current(self.db) {
             return self.completed(*done, at);
         }
-        if self.state.paused(guard.channel())
-            || !self.state.online && self.disconnected_at.is_some()
+        // 停机清空等待队列后才返回的私信回执也必须立即结算。
+        if !*self.stopping.borrow()
+            && (self.state.paused(guard.channel())
+                || !self.state.online && self.disconnected_at.is_some())
         {
-            self.disconnected_at.get_or_insert(at);
-            self.deferred.push(Deferred::Receipt(guard, done));
+            self.deferred
+                .push((guard.guild(), Deferred::Receipt(guard, done)));
             return Ok(());
         }
         if !self.state.online {
@@ -252,7 +268,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let known = self.confirmed(&guard);
         let api = self.api.clone();
         let mut stop = self.stopping.subscribe();
-        let link = std::rc::Rc::downgrade(&self.connection);
+        let link = std::rc::Rc::downgrade(self.connections.entry(gid).or_default());
         self.jobs.push(Box::pin(async move {
             // 停机时没等到结果就不算确认过，免得写进记录却发不出去。
             let ok = until_stop(&mut stop, State::lookup(&api, gid, user))
@@ -294,8 +310,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             return Ok(());
         }
         if paused || !self.state.online {
-            self.disconnected_at.get_or_insert_with(now);
-            self.deferred.push(Deferred::Next(step));
+            self.deferred.push((guard.guild(), Deferred::Next(step)));
             return Ok(());
         }
         let svc = self.services;
@@ -433,7 +448,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     let api = self.api.clone();
                     let known = self.confirmed(&guard);
                     let mut stop = self.stopping.subscribe();
-                    let link = std::rc::Rc::downgrade(&self.connection);
+                    let link = std::rc::Rc::downgrade(self.connections.entry(gid).or_default());
                     self.jobs.push(Box::pin(async move {
                         let ok = until_stop(&mut stop, State::lookup(&api, gid, user))
                             .await
@@ -529,7 +544,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             });
             let (api, db) = (self.api.clone(), self.db);
             let stop = self.stopping.subscribe();
-            let link = std::rc::Rc::downgrade(&self.connection);
+            let link = std::rc::Rc::downgrade(self.connections.entry(guard.guild()).or_default());
             self.jobs.push(Box::pin(async move {
                 // 仅提交前检查能证明请求未发出。超时、丢失回执等一律按已尝试处理。
                 let skipped = std::cell::Cell::new(false);
@@ -553,6 +568,10 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 out.name_pings_left -= users.len();
                 Ok(Done::Ack(out, result))
             }));
+        } else {
+            // 队列撤空后不会再有回执。先释放本轮，再处理等待期间新来的点名。
+            drop(out);
+            self.start(cid, now())?;
         }
         Ok(())
     }

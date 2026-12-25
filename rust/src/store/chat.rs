@@ -265,16 +265,16 @@ impl Store {
         answer: &str,
         at: f64,
         origin: Option<i64>,
-    ) -> Result<()> {
+    ) -> Result<(i64, i64)> {
         if self.db.is_autocommit() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        self.db.execute(
-            "INSERT INTO turns(channel_id,role,content,created_at,origin) VALUES
-             (?1,'user',?2,?4,?5), (?1,'assistant',?3,?4,?5)",
-            params![key, encode(content)?, encode(answer)?, at, origin],
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO turns(channel_id,role,content,created_at,origin) VALUES (?,?,?,?,?)",
         )?;
-        Ok(())
+        let user = insert.insert(params![key, "user", encode(content)?, at, origin])?;
+        let assistant = insert.insert(params![key, "assistant", encode(answer)?, at, origin])?;
+        Ok((user, assistant))
     }
 
     /// 只加载最近的编号。还原反向索引时按编号从大到小遍历，保留同一消息的最新编号。

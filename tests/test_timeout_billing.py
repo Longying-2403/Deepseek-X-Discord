@@ -65,6 +65,19 @@ class _BrokenSession:
 
 
 class EstimateUsage(unittest.TestCase):
+    def test_compatible_usage_fills_gaps_without_replacing_known_counts(self):
+        from dsbot.llm import _billed_usage
+
+        def usage(**fields):
+            return _billed_usage({"usage": fields}, [{"role": "user", "content": "hello"}], 4000)
+
+        self.assertEqual(usage(prompt_tokens=10000, total_tokens=10030), Usage(10000, 0, 10000, 30))
+        self.assertEqual(usage(prompt_tokens_details={"cached_tokens": 8000}, prompt_cache_miss_tokens=2000,
+                               completion_tokens=30), Usage(10000, 8000, 2000, 30))
+        self.assertEqual(usage(prompt_cache_miss_tokens=2000).miss, 2000)
+        self.assertEqual(usage(prompt_tokens="0", completion_tokens="0"), Usage())
+        self.assertTrue(usage(prompt_tokens="", completion_tokens="").estimated)
+
     def test_prefix_is_a_hit_and_the_last_two_are_a_miss(self):
         from dsbot.llm import estimate_usage
 
@@ -76,7 +89,7 @@ class EstimateUsage(unittest.TestCase):
         ]
         hit = sum(content_tokens(m["content"]) for m in messages[:2])
         miss = sum(content_tokens(m["content"]) for m in messages[2:])
-        self.assertEqual(estimate_usage(messages, 2000), Usage(prompt_tokens=hit + miss, hit=hit, miss=miss, output=1000))
+        self.assertEqual(estimate_usage(messages, 2000), Usage(prompt_tokens=hit + miss, hit=hit, miss=miss, output=1000, estimated=True))
         self.assertGreaterEqual(miss, 200)  # 图按 200 算（low）
 
     def test_edge_cases(self):
@@ -88,7 +101,7 @@ class EstimateUsage(unittest.TestCase):
         self.assertEqual((u.hit, u.miss, u.prompt_tokens, u.output, u.reasoning), (0, total, total, 3000, 0))  # 只有两条：全按没命中
         one = estimate_usage([{"role": "user", "content": None}], None)
         self.assertEqual((one.hit, one.miss, one.output), (0, 4, DEFAULT_MAX_TOKENS // 2))  # 没写 max_tokens：按默认的一半
-        self.assertEqual(estimate_usage([], 100), Usage(output=50))
+        self.assertEqual(estimate_usage([], 100), Usage(output=50, estimated=True))
         image = estimate_usage([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:x"}}]}], 10)
         self.assertEqual(image.miss, 4 + 800)  # 没写 detail 的图按 800 算
         self.assertEqual(estimate_usage([{"role": "user", "content": "hi", "name": "x"}], 0).output, DEFAULT_MAX_TOKENS // 2)
@@ -111,7 +124,7 @@ class Client(unittest.IsolatedAsyncioTestCase):
         """MESSAGES、max_tokens=2000 该估出来的：前两条命中，后两条没命中，输出 1000。"""
         hit = sum(content_tokens(m["content"]) for m in self.MESSAGES[:2])
         miss = sum(content_tokens(m["content"]) for m in self.MESSAGES[2:])
-        return Usage(prompt_tokens=hit + miss, hit=hit, miss=miss, output=1000)
+        return Usage(prompt_tokens=hit + miss, hit=hit, miss=miss, output=1000, estimated=True)
 
     async def test_timeout_and_cut_off_carry_an_estimate(self):
         from dsbot.llm import DeepSeekClient, _CutOff
@@ -169,6 +182,7 @@ class Client(unittest.IsolatedAsyncioTestCase):
         usage = {"prompt_tokens": 900, "prompt_cache_hit_tokens": 800, "prompt_cache_miss_tokens": 100, "completion_tokens": 50}
         cases = (
             ((200, {"oops": 1}), estimate_usage(messages, 100)),
+            ((200, {"choices": [{}], "usage": {"prompt_tokens": float("inf")}}), estimate_usage(messages, 100)),
             ((200, "不是 JSON"), estimate_usage(messages, 100)),
             ((200, {"choices": [], "usage": usage}), Usage(prompt_tokens=900, hit=800, miss=100, output=50)),
         )
@@ -534,6 +548,40 @@ class EngineBilling(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(next_call)
         with ledger.reserve(GUILD + 1, 1.0, clock(), **limits) as next_call:
             self.assertTrue(next_call)
+
+    async def test_success_without_usage_is_estimated_once_but_explicit_zero_is_respected(self):
+        from dsbot.llm import DeepSeekClient
+
+        for raw, estimated in [
+            ({}, True), ({"usage": None}, True), ({"usage": {}}, True),
+            ({"usage": {"prompt_tokens": 23}}, True),
+            ({"usage": {"completion_tokens": 7}}, True),
+            ({"usage": {"prompt_tokens": 0, "completion_tokens": 0}}, False),
+        ]:
+            with self.subTest(raw=raw):
+                engine, _, _, clock = make_engine()
+                self.addCleanup(engine.store.close)
+                client = DeepSeekClient(api_key="sk-test", base_url="https://api.example", model="m")
+                post = mock.AsyncMock(return_value=(200, {
+                    "choices": [{"message": {"content": ACTIONS(REPLY(1, "收到"))}}], **raw,
+                }))
+                client._post = post
+                engine.llm = client
+                await engine.handle_message(msg(501, "@小D 你好", mentions_bot=True))
+                await engine.drain()
+                post.assert_awaited_once()
+                row, = rows(engine)
+                self.assertEqual((row["outcome"], row["estimated"]), ("reply", estimated))
+                self.assertEqual(row["cost"] > 0, estimated)
+                stats = engine.store.day_stats(row["day"], guild_id=GUILD)
+                self.assertEqual((stats["estimates"], stats["hit_rate"]), (int(estimated), None))
+                self.assertEqual(engine.store.channel_spending(row["day"], CHANNEL), (row["cost"], int(estimated)))
+                self.assertAlmostEqual(engine.ledger.guild_spent(GUILD, clock()), row["cost"])
+                reported = raw.get("usage") or {}
+                if "prompt_tokens" in reported:
+                    self.assertEqual(row["miss"], reported["prompt_tokens"])
+                if "completion_tokens" in reported:
+                    self.assertEqual(row["output"], reported["completion_tokens"])
 
     async def test_real_client_estimate_reaches_the_row(self):
         from dsbot.llm import DeepSeekClient

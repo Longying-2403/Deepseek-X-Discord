@@ -712,10 +712,13 @@ impl<'a> Engine<'a> {
                     return Ok(None);
                 };
                 let text = completion.content.trim();
+                // 用量已经结算。摘要被截断时保留旧摘要和原话，等下次触发压缩。
+                if text.is_empty() || completion.finish_reason.as_deref() == Some("length") {
+                    return Ok(None);
+                }
                 // 只要求压掉的那一段没变。后面新说的、改过的照样留在记录里。
                 let current = self.store.load_conversation(key, batch.guild)?;
-                if text.is_empty()
-                    || current.summary != conv.summary
+                if current.summary != conv.summary
                     || current.turns.get(..remove) != conv.turns.get(..remove)
                 {
                     return Ok(None);

@@ -40,6 +40,26 @@ CREATE TABLE IF NOT EXISTS turns (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turns_channel ON turns (channel_id, id);
+CREATE TABLE IF NOT EXISTS turn_sources (
+    turn_id INTEGER NOT NULL,
+    fragment BLOB NOT NULL,       -- 共享行或回复分段的指纹，不另存原文
+    source_channel INTEGER NOT NULL,
+    source_message INTEGER NOT NULL,
+    PRIMARY KEY (turn_id, fragment, source_channel, source_message)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_turn_sources_message ON turn_sources (source_channel, source_message);
+CREATE TRIGGER IF NOT EXISTS drop_turn_sources AFTER DELETE ON turns BEGIN
+    DELETE FROM turn_sources WHERE turn_id=OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS document_sources (
+    turn_id INTEGER NOT NULL,
+    short_id INTEGER NOT NULL,
+    sources TEXT NOT NULL,        -- 同一条消息的文档按展示顺序记录来源指纹，不另存网址
+    PRIMARY KEY (turn_id, short_id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS drop_document_sources AFTER DELETE ON turns BEGIN
+    DELETE FROM document_sources WHERE turn_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS dm_memory_attached (
     turn_id INTEGER NOT NULL,     -- 频道里附上某人私信记忆的那条记录
     channel_id INTEGER NOT NULL,
@@ -75,7 +95,8 @@ CREATE TABLE IF NOT EXISTS usage (
     miss INTEGER NOT NULL DEFAULT 0,
     output INTEGER NOT NULL DEFAULT 0,
     reasoning INTEGER NOT NULL DEFAULT 0,
-    cost REAL NOT NULL DEFAULT 0
+    cost REAL NOT NULL DEFAULT 0,
+    estimated INTEGER NOT NULL DEFAULT 0  -- 用量含估算，和回复、失败等处理结果独立
 );
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage (day, guild_id, channel_id);
 CREATE INDEX IF NOT EXISTS idx_usage_day_channel ON usage (day, channel_id);
@@ -249,6 +270,7 @@ _MIGRATIONS = (
     # 连通组的记录几个频道分开整理，不是按先后连着整理完的：这一条整理过了（断开时拿回去的也照这个算，免得整理两遍）
     ("turns", "reviewed", "INTEGER NOT NULL DEFAULT 0"),
     ("reminders", "uncertain_at", "REAL"),  # 何时发现投递结果不明，长时间停机后从恢复时开始展示
+    ("usage", "estimated", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -869,12 +891,13 @@ class Store:
         output: int = 0,
         reasoning: int = 0,
         cost: float = 0.0,
+        estimated: bool = False,
     ) -> int:
         with self.db:
             cur = self.db.execute(
-                "INSERT INTO usage (ts, day, guild_id, channel_id, kind, outcome, hit, miss, output, reasoning, cost) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (ts, day, guild_id, channel_id, kind, outcome, hit, miss, output, reasoning, cost),
+                "INSERT INTO usage (ts, day, guild_id, channel_id, kind, outcome, hit, miss, output, reasoning, cost, estimated) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ts, day, guild_id, channel_id, kind, outcome, hit, miss, output, reasoning, cost, estimated),
             )
         return int(cur.lastrowid)
 
@@ -910,10 +933,14 @@ class Store:
 
     def channel_spent(self, day: str, channel_id: int) -> float:
         """这个频道今天花了多少（私信：这个人今天私信它花了多少）。"""
+        return self.channel_spending(day, channel_id)[0]
+
+    def channel_spending(self, day: str, channel_id: int) -> tuple[float, int]:
         row = self.db.execute(
-            "SELECT COALESCE(SUM(cost), 0) AS c FROM usage WHERE day = ? AND channel_id = ?", (day, channel_id)
+            "SELECT COALESCE(SUM(cost), 0) AS c, COUNT(*) FILTER(WHERE estimated OR outcome='uncertain') AS estimates "
+            "FROM usage WHERE day = ? AND channel_id = ?", (day, channel_id)
         ).fetchone()
-        return float(row["c"])
+        return float(row["c"]), row["estimates"]
 
     # ---------------------------------------------------------------- 私信挂在哪个服务器
 
@@ -1484,14 +1511,15 @@ class Store:
         where.append("NOT (kind = 'search' AND outcome = 'music')")
         clause = " AND ".join(where)
         totals = self.db.execute(
-            f"SELECT COUNT(*) AS n, COALESCE(SUM(output),0) AS output, COALESCE(SUM(cost),0) AS cost FROM usage WHERE {clause}",
+            "SELECT COUNT(*) AS n, COALESCE(SUM(output),0) AS output, COALESCE(SUM(cost),0) AS cost, "
+            f"COUNT(*) FILTER(WHERE estimated OR outcome='uncertain') AS estimates FROM usage WHERE {clause}",
             args,
         ).fetchone()
         # 缓存命中率只看聊天请求：搜索、压缩摘要是单独的请求，前缀本来就不一样；
-        # 出错的那几笔（超时、断线）记的是估出来的用量，也不算
+        # 估计的缓存命中数不参与实测命中率。
         chat = self.db.execute(
             f"SELECT COALESCE(SUM(hit),0) AS hit, COALESCE(SUM(miss),0) AS miss FROM usage "
-            f"WHERE {clause} AND kind IN ('mention', 'proactive') AND outcome != 'error'",
+            f"WHERE {clause} AND kind IN ('mention', 'proactive') AND NOT estimated AND outcome NOT IN ('error', 'uncertain')",
             args,
         ).fetchone()
         outcomes = {
@@ -1507,6 +1535,7 @@ class Store:
             "miss": miss,
             "output": totals["output"],
             "cost": totals["cost"],
+            "estimates": totals["estimates"],
             "hit_rate": (hit / (hit + miss)) if (hit + miss) else None,
             "outcomes": outcomes,
         }

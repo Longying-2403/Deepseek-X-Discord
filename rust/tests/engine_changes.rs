@@ -313,3 +313,53 @@ fn failed_withdrawal_rolls_back_home_history_references_and_public_turns() -> Te
     assert!(db.dm_memory_turns(None, None)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn check_b404_updated_link_drops_old_contents() -> Test {
+    let db = Store::in_memory()?;
+    append(
+        &db,
+        5,
+        json!("#1 甲：https://example.com/a\n【#1 的链接「A」】\n<<<\n旧网页摘要\n>>>"),
+        None,
+    )?;
+    let mut m = update("https://example.com/b");
+    m.links.push(dsbot::models::LinkRef {
+        url: "https://example.com/b".into(),
+        ..Default::default()
+    });
+    db.revise_message(5, &m, 1800)?;
+    let text = db.record_turns(5)?[0].content.to_string();
+    assert!(text.contains("example.com/b"));
+    assert!(!text.contains("旧网页摘要"), "编辑后 {text}");
+    Ok(())
+}
+
+#[test]
+fn legacy_edit_keeps_unmodified_sources_and_removes_replaced_document_images() -> Test {
+    let db = Store::in_memory()?;
+    append(
+        &db,
+        5,
+        json!([
+            {"type":"text", "text":"#1 甲：[文件: 要点.txt] https://example.com/a\n【#1 的文件「要点.txt」】\n<<<\n文件正文\n>>>\n【#1 的链接「A」】\n<<<\n链接正文\n>>>"},
+            {"type":"image_url", "image_url":{"url":"data:image/png;base64,AA=="}},
+            {"type":"text", "text":"（以上是 #1 的链接「A」里的图）\n#2 乙：其他消息"}
+        ]),
+        None,
+    )?;
+    let mut m = update("改了字 https://example.com/a");
+    m.files.push(dsbot::models::FileAttachment {
+        filename: "要点.txt".into(),
+        ..Default::default()
+    });
+    db.revise_message(5, &m, 1800)?;
+    let before = db.record_turns(5)?[0].content.to_string();
+    assert!(before.contains("链接正文") && before.contains("文件正文"));
+    m.text = "https://example.com/b".into();
+    db.revise_message(5, &m, 1800)?;
+    let after = db.record_turns(5)?[0].content.to_string();
+    assert!(after.contains("文件正文") && after.contains("其他消息"));
+    assert!(!after.contains("链接正文") && !after.contains("image_url"));
+    Ok(())
+}

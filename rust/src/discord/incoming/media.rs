@@ -68,6 +68,7 @@ fn attachment(m: &mut IncomingMessage, att: &Value, http: &HttpClient) {
         .or_else(|| media_url(&att["proxy_url"]))
         .and_then(|url| fetcher(http, url, size));
     let file = FileAttachment {
+        id: id(&att["id"]),
         filename: filename.to_owned(),
         content_type,
         size,

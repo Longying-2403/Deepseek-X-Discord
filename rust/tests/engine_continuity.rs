@@ -720,3 +720,38 @@ fn a_reminder_can_name_someone_who_spoke_earlier_or_has_a_card() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn deleting_after_a_part_was_sent_keeps_it_and_the_other_callers_reply() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 41, "一问"), T)?;
+    let other = IncomingMessage {
+        author_id: 22,
+        author_name: "乙".into(),
+        ..msg(100, 42, "二问")
+    };
+    e.handle_message(other, T + 1.)?;
+    let r = req(e.start(100, &info(), T + 1.)?);
+    let both = output(json!([
+        {"type":"reply","to":1,"messages":["同一句答复","同一句答复","不该发出的尾句"]},
+        {"type":"reply","to":2,"messages":["同一句答复","给乙的尾句"]}
+    ]));
+    let Step::Send(mut out) = e.finish(r, Ok(both), T + 2.)? else {
+        panic!("没有生成回复")
+    };
+    assert!(matches!(
+        e.next_send(&mut out)?,
+        Some(Outgoing::Text {
+            reply_to: Some(41),
+            ..
+        })
+    ));
+    e.acknowledge(&mut out, true)?;
+    e.handle_delete(100, &[41])?;
+    assert_eq!(sent(&mut e, Step::Send(out))?, ["同一句答复", "给乙的尾句"]);
+    let stored = f.stored(100)?;
+    assert_eq!(stored.matches("同一句答复").count(), 2);
+    assert!(stored.contains("给乙的尾句") && !stored.contains("不该发出的尾句"));
+    Ok(())
+}

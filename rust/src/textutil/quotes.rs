@@ -43,6 +43,15 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"[{CJK}]|[[\pL\pN]--[{CJK}]]+")).unwrap()
 });
 
+/// 消息撤回保留原来的人称，避免把提问中的“我”当成引文里的“你”。
+pub(crate) fn message_tokens(text: &str) -> Vec<String> {
+    let normalized: String = text.nfkc().default_case_fold().collect();
+    TOKEN
+        .find_iter(&normalized)
+        .map(|m| m.as_str().to_owned())
+        .collect()
+}
+
 pub fn quote_tokens(text: &str) -> Vec<String> {
     let normalized: String = text
         .nfkc()

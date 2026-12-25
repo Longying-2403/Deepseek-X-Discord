@@ -52,6 +52,33 @@ async def overflow(engine, llm):
     await engine.drain()
 
 
+class SummaryCompletion(unittest.IsolatedAsyncioTestCase):
+    async def test_truncated_summary_preserves_history_and_is_charged_once(self):
+        answers = iter([Completion("聊到一半，接下来", None, Usage(output=2000), finish_reason="length"), "新的完整摘要"])
+        engine, llm, transport, clock = make_engine(
+            lambda call: ACTIONS(REPLY(None, "嗯")) if call["json_mode"] else next(answers)
+        )
+        llm.prompt_tokens = 10
+        await long_chat(engine, clock, rounds=5)
+        st = engine.states[CHANNEL]
+        conv = st.conversation
+        info = transport.channel_info(CHANNEL)
+        engine.store.compact(conv, "先前完整摘要", 2)
+        before = list(conv.turns)
+        await engine._compact(st, conv, info, force=True)
+        for current in (conv, engine.store.load_conversation(CHANNEL, GUILD)):
+            self.assertEqual(current.turns, before)
+            self.assertEqual(current.summary, "先前完整摘要")
+        self.assertEqual(len(summaries(llm)), 1)
+        day = engine.ledger.day(clock())
+        self.assertEqual(engine.store.count_usage(day, guild_id=GUILD, kind="summary"), 1)
+
+        await engine._compact(st, conv, info, force=True)
+        self.assertLess(len(conv.turns), len(before))
+        self.assertEqual(conv.summary, "新的完整摘要")
+        self.assertEqual(engine.store.count_usage(day, guild_id=GUILD, kind="summary"), 2)
+
+
 class OverDailyBudget(unittest.IsolatedAsyncioTestCase):
     async def test_mentions_keep_the_history_short(self):
         engine, llm, transport, clock = make_engine(

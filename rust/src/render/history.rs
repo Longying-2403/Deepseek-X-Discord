@@ -121,21 +121,26 @@ pub fn history_lines(turns: &[ChatMessage], bot_name: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn assistant_messages(content: &Value) -> Vec<String> {
+    let mut said = Vec::new();
+    for action in parse_actions(&raw_assistant(content)).0 {
+        match action {
+            Action::Reply { messages, .. } => said.extend(messages),
+            Action::Sticker { name, .. } => said.push(format!("[贴图: {name}]")),
+            Action::Meme { name, .. } => said.push(format!("[表情包: {name}]")),
+            Action::Pick { .. } => said.push("[图片]".into()),
+            _ => {}
+        }
+    }
+    said
+}
+
 /// 同时给出群友那几行的短编号，翻记录后只盯着读到的几条有没有被删改。
 pub fn numbered_history(turns: &[ChatMessage], bot_name: &str) -> Vec<(Option<i64>, String)> {
     let mut out: Vec<(Option<i64>, String)> = Vec::new();
     for turn in turns {
         if turn.role == Role::Assistant {
-            let mut said = Vec::new();
-            for action in parse_actions(&raw_assistant(&turn.content)).0 {
-                match action {
-                    Action::Reply { messages, .. } => said.extend(messages),
-                    Action::Sticker { name, .. } => said.push(format!("[贴图: {name}]")),
-                    Action::Meme { name, .. } => said.push(format!("[表情包: {name}]")),
-                    Action::Pick { .. } => said.push("[图片]".into()),
-                    _ => {}
-                }
-            }
+            let said = assistant_messages(&turn.content);
             if !said.is_empty() {
                 let text = said
                     .iter()

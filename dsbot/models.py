@@ -259,6 +259,7 @@ class Usage:
     miss: int = 0
     output: int = 0
     reasoning: int = 0
+    estimated: bool = False
 
 
 @dataclass

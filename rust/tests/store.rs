@@ -68,6 +68,39 @@ fn readonly_does_not_create_or_recover_and_wal_is_visible() -> Test {
 }
 
 #[test]
+fn old_usage_is_readable_before_and_after_upgrading() -> Test {
+    let dir = tempdir()?;
+    let path = dir.path().join("previous.sqlite3");
+    let db = Store::open(&path)?;
+    db.connection().execute_batch(
+        "ALTER TABLE usage DROP COLUMN estimated;
+        INSERT INTO usage(ts,day,guild_id,channel_id,kind,outcome,hit,miss,cost) VALUES
+        (1,'d',1,2,'mention','reply',75,25,0.25), (2,'d',1,2,'mention','uncertain',0,100,0.5)",
+    )?;
+    drop(db);
+    for readonly in [true, false] {
+        let db = if readonly {
+            Store::open_read_only(&path)?
+        } else {
+            Store::open(&path)?
+        };
+        let stats = db.day_stats("d", None, None)?;
+        assert_eq!(
+            (stats.calls, stats.estimates, stats.hit_rate),
+            (2, 1, Some(0.75))
+        );
+        assert_eq!(db.channel_spent("d", 2)?, 0.75);
+        assert_eq!(
+            db.connection()
+                .prepare("SELECT estimated FROM usage")
+                .is_ok(),
+            !readonly
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_recovery_rolls_back_migrations_and_billing() -> Test {
     let dir = tempdir()?;
     let path = dir.path().join("db");
@@ -177,6 +210,7 @@ fn stats_count_only_chat_cache_and_settle_at_completion() -> Test {
         miss: 3,
         output: 9,
         reasoning: 1,
+        estimated: false,
     };
     let record = UsageRecord {
         ts: 5.,

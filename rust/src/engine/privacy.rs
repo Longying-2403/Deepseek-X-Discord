@@ -5,12 +5,14 @@ use super::{
     memory::quotes_message,
 };
 use crate::{
+    actions::{Action, parse_actions},
     prompts::{DM_MEMORY_HEAD, format_prompt},
     render::{content_text, drop_dm_memory, neutralize},
     settings::Context,
     store::{
         CardStore, MemoryStore,
         groups::{self, GroupError},
+        sources::{Fragments, Message, text_lines},
     },
     textutil::one_line,
 };
@@ -74,15 +76,17 @@ impl Revision {
 /// 被删掉以后，只有提到它的那一段不再发。
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Quote {
+    pub source: Message,
     kept: Revision,
     text: String,
 }
 
 impl Quote {
     /// line 是记录里的一行，“名字：内容”。
-    pub fn new(kept: Revision, line: &str) -> Self {
+    pub fn new(source: Message, kept: Revision, line: &str) -> Self {
         let text = line.split_once('：').map_or(line, |(_, text)| text);
         Self {
+            source,
             kept,
             text: text.to_owned(),
         }
@@ -90,6 +94,32 @@ impl Quote {
 
     pub fn withdrawn(&self) -> bool {
         !self.kept.live()
+    }
+
+    /// 和发送时一样按分段判断，保留没有引用原话的其他回复。
+    pub fn record(quotes: &[Self], asked: &str, raw: &str) -> Fragments {
+        let mut parts = Fragments::default();
+        if !quotes.is_empty() {
+            let mut save = |text: &str| {
+                for quote in Self::references(quotes, text, asked) {
+                    parts.add(text, quote.source);
+                }
+            };
+            for action in parse_actions(raw).0 {
+                match action {
+                    Action::Reply { messages, .. } => {
+                        for m in messages {
+                            save(&m);
+                        }
+                    }
+                    Action::Recall {
+                        about: Some(topic), ..
+                    } => save(&topic),
+                    _ => {}
+                }
+            }
+        }
+        parts
     }
 
     /// 近期摘录和真正投递使用同一套引用判断。
@@ -141,6 +171,49 @@ pub(super) struct Sources {
 }
 
 impl Sources {
+    /// 只从当前实际读到的片段恢复依赖。历史已修改或被删的部分不参与。
+    pub fn restore(
+        &self,
+        parts: &Fragments,
+        content: &serde_json::Value,
+        assistant: bool,
+    ) -> Vec<Quote> {
+        let mut out = Vec::new();
+        let mut add = |part: &str, text: &str, line| {
+            for &source in parts.sources(part, line) {
+                out.push(Quote {
+                    source,
+                    kept: self.watch_message(source.0, source.1),
+                    text: text.to_owned(),
+                });
+            }
+        };
+        if assistant {
+            for action in parse_actions(content.as_str().unwrap_or_default()).0 {
+                match action {
+                    Action::Reply { messages, .. } => {
+                        for m in messages {
+                            add(&m, &m, None);
+                        }
+                    }
+                    Action::Recall {
+                        about: Some(topic), ..
+                    } => add(&topic, &topic, None),
+                    _ => {}
+                }
+            }
+        } else {
+            for (n, line) in text_lines(content).enumerate() {
+                add(
+                    line,
+                    line.split_once('：').map_or(line, |(_, text)| text),
+                    Some(n),
+                );
+            }
+        }
+        out
+    }
+
     fn watch(&self, channel: u64, context: Context, granted: Rights, shares: bool) -> Revision {
         let mut all = self.channels.borrow_mut();
         let entry = all.entry(channel).or_default();

@@ -6,7 +6,7 @@ use crate::{
         MemoryStore,
         memories::{DmMemory, clean_memory},
     },
-    textutil::is_space,
+    textutil::{is_space, message_tokens},
 };
 use caseless::Caseless;
 use rusqlite::Result;
@@ -27,42 +27,60 @@ fn similar(needed: &HashSet<(char, char)>, actual: &HashSet<(char, char)>) -> bo
     needed.len() >= 3 && needed.intersection(actual).count() * 5 >= needed.len() * 3
 }
 
-/// 一次准备一段回复，再逐条核对来源。短消息也认整句，长消息可能只摘了其中一小段。
-/// 只有当前频道确实出现过的原文才豁免，不能因为问句与答案相似就放过答案。
+// 汉字逐字、英文逐词比对。词内的四个字母或相邻字母不能单独作为引用证据。
+fn excerpts(tokens: &[String]) -> impl Iterator<Item = &[String]> {
+    tokens
+        .windows(4)
+        .chain(tokens.windows(2).filter(|pair| {
+            let a = pair[0].chars().count();
+            let b = pair[1].chars().count();
+            a >= 3 && b >= 3 && a + b >= 8
+        }))
+        // 取件码等数字或混合编号本身就有辨识度，不能因英文改用单词匹配而漏掉。
+        .chain(tokens.windows(1).filter(|word| {
+            word[0].chars().count() >= 4 && word[0].chars().any(|c| c.is_ascii_digit())
+        }))
+}
+
+/// 只豁免当前提问已经给出的内容。短句保留整句匹配，局部引用按词组和相邻词对判断。
 pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str) -> bool + use<> {
-    let text = squash(text);
-    let asked = squash(asked);
-    let grams = pairs(&text);
-    let local = pairs(&asked);
-    let mut fragments: HashSet<[char; 4]> = text
-        .chars()
-        .collect::<Vec<_>>()
-        .array_windows::<4>()
-        .copied()
-        .collect();
-    // 只复述提问中的词语（如“嘉宾签到暗号”）并不等于说出了答案。
-    for phrase in asked.chars().collect::<Vec<_>>().array_windows::<4>() {
+    let raw = (squash(text), squash(asked));
+    let text = message_tokens(text);
+    let asked = message_tokens(asked);
+    let mut fragments = excerpts(&text)
+        .map(<[String]>::to_vec)
+        .collect::<HashSet<_>>();
+    for phrase in excerpts(&asked) {
         fragments.remove(phrase);
     }
+    let grams = text
+        .windows(2)
+        .map(<[String]>::to_vec)
+        .collect::<HashSet<_>>();
+    let local = asked
+        .windows(2)
+        .map(<[String]>::to_vec)
+        .collect::<HashSet<_>>();
     move |original| {
-        let original = squash(original);
-        if original.is_empty() || asked.contains(&original) {
+        let words = message_tokens(original);
+        if words.is_empty() {
+            let literal = squash(original);
+            return !literal.is_empty() && raw.0.contains(&literal) && !raw.1.contains(&literal);
+        }
+        if asked.windows(words.len()).any(|s| s == words) {
             return false;
         }
-        if text.contains(&original)
-            || original
-                .chars()
-                .collect::<Vec<_>>()
-                .array_windows::<4>()
-                .any(|w| fragments.contains(w))
+        if text.windows(words.len()).any(|s| s == words)
+            || excerpts(&words).any(|part| fragments.contains(part))
         {
             return true;
         }
-        let needed = pairs(&original);
-        similar(&needed, &grams)
+        let needed = words.windows(2).collect::<HashSet<_>>();
+        needed.len() >= 3
+            && needed.iter().filter(|&&p| grams.contains(p)).count() * 5 >= needed.len() * 3
             && needed
-                .intersection(&grams)
-                .any(|pair| !local.contains(pair))
+                .into_iter()
+                .any(|p| grams.contains(p) && !local.contains(p))
     }
 }
 

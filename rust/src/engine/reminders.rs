@@ -51,13 +51,16 @@ pub struct ReminderRound<'a> {
 pub struct Card {
     pub text: String,
     pub confirm: Option<i64>,
+    // 按原始点名绑定。卡片本身不引用消息，也不能借用同轮另一人的点名。
+    pub(super) request_id: u64,
 }
 
 impl Card {
-    fn plain(text: String) -> Self {
+    fn plain(asker: &IncomingMessage, text: String) -> Self {
         Self {
             text,
             confirm: None,
+            request_id: asker.message_id,
         }
     }
 }
@@ -123,7 +126,6 @@ impl ReminderRound<'_> {
         name: &str,
     ) -> std::result::Result<Vec<(i64, String)>, String> {
         let owner = asker.author_id;
-        let self_names = name_forms(&asker.author_name);
         let mut directory: HashMap<String, HashSet<u64>> = HashMap::new();
         let mut labels = HashMap::new();
         let mut register = |uid: u64, label: &str| {
@@ -146,17 +148,26 @@ impl ReminderRound<'_> {
         }
         let mut out = Vec::new();
         for raw in who {
-            let (uid, label) = if self_names.contains(raw)
-                || matches!(raw.as_str(), "我" | "自己" | "本人" | "me")
-            {
+            let (uid, label) = if matches!(raw.as_str(), "我" | "自己" | "本人" | "me") {
                 (owner, name.to_owned())
             } else {
-                let ids: HashSet<u64> = name_forms(raw)
+                // 只让发起这条提醒的原消息里的 @ 消歧。同名时不能优先认作发起人。
+                let forms = name_forms(raw);
+                let mut ids: HashSet<u64> = asker
+                    .mentioned
                     .iter()
-                    .filter_map(|s| directory.get(s))
-                    .flatten()
-                    .copied()
+                    .filter(|(_, label)| name_forms(label).iter().any(|s| forms.contains(s)))
+                    .map(|(uid, _)| *uid)
                     .collect();
+                if ids.is_empty() {
+                    ids.extend(
+                        forms
+                            .iter()
+                            .filter_map(|s| directory.get(s))
+                            .flatten()
+                            .copied(),
+                    );
+                }
                 let who = one_line(raw, 32);
                 let Some(&uid) = ids.iter().next() else {
                     return Err(fmt(p::REMIND_NO_ONE, &[("who", &who)]));
@@ -254,6 +265,12 @@ impl<'a> Reminders<'a> {
         Ok(())
     }
 
+    /// 撤回指令只取消尚未提交的确认卡，无需向下一轮报告投递失败。
+    pub(super) fn withdraw_card(&self, rid: i64) -> Result<()> {
+        self.store.move_reminder(rid, "pending", "cancelled")?;
+        Ok(())
+    }
+
     fn full(&self, owner: i64, guild: i64, in_channel: bool) -> Result<Option<String>> {
         let limits = &self.cfg.engine;
         let n = self.store.reminders_of(owner, None)?.len();
@@ -298,19 +315,20 @@ impl<'a> Reminders<'a> {
                 one_line(&asker.author_name, 32)
             };
             if !ctx.enabled {
-                cards.push(Card::plain(fmt(
-                    p::REMIND_FAILED,
-                    &[("name", &name), ("reason", p::REMIND_OFF)],
-                )));
+                cards.push(Card::plain(
+                    asker,
+                    fmt(
+                        p::REMIND_FAILED,
+                        &[("name", &name), ("reason", p::REMIND_OFF)],
+                    ),
+                ));
             } else if matches!(op, ReminderOp::Add { .. }) {
                 cards.push(self.add(ctx, asker, &name, op)?);
             } else {
-                cards.push(Card::plain(self.list_or_cancel(
-                    ctx,
-                    id(asker.author_id)?,
-                    &name,
-                    op,
-                )?));
+                cards.push(Card::plain(
+                    asker,
+                    self.list_or_cancel(ctx, id(asker.author_id)?, &name, op)?,
+                ));
             }
         }
         Ok(cards)
@@ -340,7 +358,7 @@ impl<'a> Reminders<'a> {
             guild: ctx.guild_id,
             dm_user: ctx.private.then_some(owner_id),
         };
-        let failed = |reason: &str| Ok(Card::plain(self.failed(scope, name, reason)));
+        let failed = |reason: &str| Ok(Card::plain(asker, self.failed(scope, name, reason)));
         let text = clean(text, MAX_TEXT_CHARS);
         if text.is_empty() {
             return failed("没写要提醒什么");
@@ -400,6 +418,7 @@ impl<'a> Reminders<'a> {
                 &[("what", &what), ("name", name), ("minutes", &minutes)],
             ),
             confirm: Some(rid),
+            request_id: asker.message_id,
         })
     }
 
@@ -486,7 +505,8 @@ impl<'a> Reminders<'a> {
         }
         let problem = if now - r.created_at > PENDING_SECONDS {
             Some("确认得太晚了，再跟我说一次".into())
-        } else if check_when(Some(r.due_at), now).is_err() {
+        } else if !(now < r.due_at && r.due_at <= now + MAX_AHEAD) {
+            // 最少提前 30 秒只在创建时要求，确认时只要还没到点即可。
             Some("这个时间已经过了".into())
         } else {
             self.full(user, r.guild_id, !r.dm)?

@@ -119,6 +119,7 @@ pub fn estimate_usage(messages: &[ChatMessage], max_tokens: Option<usize>) -> Us
         miss,
         output: (max / 2) as u64,
         reasoning: 0,
+        estimated: true,
     }
 }
 
@@ -142,24 +143,21 @@ impl std::fmt::Display for ResponseError {
 
 impl std::error::Error for ResponseError {}
 
-fn token_count(v: &Value) -> Result<u64, ResponseError> {
-    if !truthy(v) {
-        return Ok(0);
-    }
-    match v {
-        Value::String(s) => crate::textutil::normalize_number(s)
-            .and_then(|n| n.parse().ok())
-            .ok_or(ResponseError::Usage),
+fn token_count(v: &Value) -> Result<Option<u64>, ResponseError> {
+    let n = match v {
+        Value::Null => return Ok(None),
+        Value::String(s) if s.trim().is_empty() => return Ok(None),
+        Value::String(s) => crate::textutil::normalize_number(s).and_then(|n| n.parse().ok()),
         Value::Number(n) if n.is_f64() => n
             .as_f64()
             .filter(|n| *n >= 0.0 && *n < u64::MAX as f64)
-            .map(|n| n as u64)
-            .ok_or(ResponseError::Usage),
-        _ => v.as_u64().ok_or(ResponseError::Usage),
-    }
+            .map(|n| n as u64),
+        _ => v.as_u64(),
+    };
+    n.map(Some).ok_or(ResponseError::Usage)
 }
 
-fn detail(group: &Value, name: &str) -> Result<u64, ResponseError> {
+fn detail(group: &Value, name: &str) -> Result<Option<u64>, ResponseError> {
     if truthy(group) && !group.is_object() {
         return Err(ResponseError::Usage);
     }
@@ -167,24 +165,54 @@ fn detail(group: &Value, name: &str) -> Result<u64, ResponseError> {
 }
 
 pub fn parse_usage(usage: &Value) -> Result<Usage, ResponseError> {
-    if !usage.is_object() {
+    resolve_usage(usage, Usage::default)
+}
+
+// 先用回执内的总数和分项互补，实在缺值才估算，明确给出的零不能被覆盖。
+fn resolve_usage(raw: &Value, estimate: impl FnOnce() -> Usage) -> Result<Usage, ResponseError> {
+    if !raw.is_object() {
         return Err(ResponseError::Usage);
     }
-    let prompt_tokens = token_count(&usage["prompt_tokens"])?;
-    let hit = match &usage["prompt_cache_hit_tokens"] {
-        Value::Null => detail(&usage["prompt_tokens_details"], "cached_tokens")?,
-        n => token_count(n)?,
+    let hit = match token_count(&raw["prompt_cache_hit_tokens"])? {
+        Some(n) => Some(n),
+        None => detail(&raw["prompt_tokens_details"], "cached_tokens")?,
     };
-    let miss = match &usage["prompt_cache_miss_tokens"] {
-        Value::Null => prompt_tokens.saturating_sub(hit),
-        n => token_count(n)?,
+    let miss = token_count(&raw["prompt_cache_miss_tokens"])?;
+    let reasoning =
+        detail(&raw["completion_tokens_details"], "reasoning_tokens")?.unwrap_or_default();
+    let total = token_count(&raw["total_tokens"]).ok().flatten();
+    let output = token_count(&raw["completion_tokens"])?;
+    let input = token_count(&raw["prompt_tokens"])?
+        .or_else(|| hit.zip(miss).map(|(h, m)| h.saturating_add(m)))
+        .or_else(|| total.zip(output).and_then(|(t, o)| t.checked_sub(o)));
+    let output = output.or_else(|| total.zip(input).and_then(|(t, i)| t.checked_sub(i)));
+    let estimated = (input.is_none() || output.is_none()) && total != Some(0);
+    let guess = if estimated {
+        estimate()
+    } else {
+        Usage::default()
     };
+    let prompt_tokens = input.unwrap_or_else(|| {
+        let known = hit.or(miss).unwrap_or_default();
+        guess
+            .prompt_tokens
+            .min(total.unwrap_or(u64::MAX).saturating_sub(reasoning))
+            .max(known)
+    });
+    let hit = hit.unwrap_or_else(|| match miss {
+        Some(miss) => prompt_tokens.saturating_sub(miss),
+        None if input.is_none() => guess.hit.min(prompt_tokens),
+        None => 0,
+    });
     Ok(Usage {
         prompt_tokens,
         hit,
-        miss,
-        output: token_count(&usage["completion_tokens"])?,
-        reasoning: detail(&usage["completion_tokens_details"], "reasoning_tokens")?,
+        miss: miss.unwrap_or_else(|| prompt_tokens.saturating_sub(hit)),
+        output: output
+            .or_else(|| total.and_then(|t| t.checked_sub(prompt_tokens)))
+            .unwrap_or_else(|| guess.output.max(reasoning)),
+        reasoning,
+        estimated,
     })
 }
 
@@ -206,7 +234,10 @@ pub fn parse_completion(data: &Value) -> Result<Completion, ResponseError> {
     let usage = if truthy(&data["usage"]) {
         parse_usage(&data["usage"])?
     } else {
-        Usage::default()
+        Usage {
+            estimated: true,
+            ..Default::default()
+        }
     };
     Ok(Completion {
         content,
@@ -216,7 +247,8 @@ pub fn parse_completion(data: &Value) -> Result<Completion, ResponseError> {
     })
 }
 
-/// HTTP 成功但响应正文不可用时，优先采用返回的用量，确实没有才估算。
+/// 兼容接口可能只报告输入或输出。只补缺失的部分，接口明确给出的 0 仍是实测值。
 pub fn billed_usage(data: &Value, messages: &[ChatMessage], max_tokens: Option<usize>) -> Usage {
-    parse_usage(&data["usage"]).unwrap_or_else(|_| estimate_usage(messages, max_tokens))
+    let estimate = || estimate_usage(messages, max_tokens);
+    resolve_usage(&data["usage"], estimate).unwrap_or_else(|_| estimate())
 }

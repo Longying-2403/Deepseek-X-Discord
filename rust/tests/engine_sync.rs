@@ -815,3 +815,140 @@ fn moving_a_question_to_the_other_linked_channel_still_gets_an_answer() -> Test 
     assert_eq!(delivered(&mut e, out)?, ["今晚八点开黑，算我一个"]);
     Ok(())
 }
+
+#[test]
+fn check_b404_indirect_recall_after_withdrawal() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, CITED, T)?;
+    e.handle_message(msg(2, A, "他说什么", true), T + 2.)?;
+    let r = request(e.start(A, &info(), T + 2.)?);
+    assert!(json!(r.payload()).to_string().contains(CITED));
+    let out = sending(e.finish(r, Ok(reply(CITED)), T + 3.)?);
+    assert_eq!(delivered(&mut e, out)?, [CITED]);
+    e.handle_message(msg(3, C, "刚才闲聊里说什么", true), T + 5.)?;
+    let r = request(e.start(C, &info(), T + 5.)?);
+    assert!(!json!(r.payload()).to_string().contains(CITED));
+    let lookup = Completion {
+        content: json!({"actions":[{"type":"recall","channel":"闲聊"}]}).to_string(),
+        ..Default::default()
+    };
+    let r = request(e.finish(r, Ok(lookup), T + 6.)?);
+    assert!(
+        json!(r.payload()).to_string().contains(CITED),
+        "没有读到 A 的回复"
+    );
+    e.handle_delete(B, &[1])?;
+    if let Step::Send(out) = e.finish(r, Ok(reply(CITED)), T + 7.)? {
+        let posted = delivered(&mut e, out)?;
+        assert!(
+            !posted.iter().any(|s| s.contains(CITED)),
+            "C 取出了 {posted:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn recall_after_unlink_and_restart_keeps_only_independent_replies() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, CITED, T)?;
+    e.handle_message(msg(2, A, "刚才说什么", true), T + 2.)?;
+    let r = request(e.start(A, &info(), T + 2.)?);
+    let both = Completion {
+        content: json!({"actions":[{"type":"reply","messages":[CITED,OTHER]}]}).to_string(),
+        ..Default::default()
+    };
+    let out = sending(e.finish(r, Ok(both.clone()), T + 3.)?);
+    assert_eq!(delivered(&mut e, out)?, [CITED, OTHER]);
+    e.unlink_channel(B, T + 4.)?;
+    drop(e);
+    let mut e = world(&db, &cfg)?;
+    e.handle_message(msg(3, C, "帮忙翻记录", true), T + 5.)?;
+    let r = request(e.start(C, &info(), T + 5.)?);
+    let lookup = Completion {
+        content: json!({"actions":[{"type":"recall","channel":"闲聊"}]}).to_string(),
+        ..Default::default()
+    };
+    let r = request(e.finish(r, Ok(lookup), T + 6.)?);
+    assert!(json!(r.payload()).to_string().contains(CITED));
+    let out = sending(e.finish(r, Ok(both), T + 7.)?);
+    e.handle_delete(B, &[1, 999])?;
+    assert_eq!(delivered(&mut e, out)?, [OTHER]);
+    for id in [A, C] {
+        let saved = history(&db, id as i64)?;
+        assert!(saved.contains(OTHER) && !saved.contains(CITED), "{saved}");
+    }
+    assert_eq!(history(&db, C as i64)?.matches(OTHER).count(), 2);
+    Ok(())
+}
+
+#[test]
+fn check_b404_unrelated_common_word_survives_deletion() -> Test {
+    for (source, answer) in [
+        (
+            "Please bring milk with your groceries.",
+            "A rainbow appears with sunlight and rain.",
+        ),
+        ("Morning market", "The marketing team is busy this morning."),
+        ("art", "Rainbows start with sunlight."),
+    ] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, source, T)?;
+        e.handle_message(msg(2, A, "What is a rainbow?", true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        let out = sending(e.finish(r, Ok(reply(answer)), T + 3.)?);
+        e.handle_delete(B, &[1])?;
+        assert_eq!(delivered(&mut e, out)?, [answer]);
+    }
+    Ok(())
+}
+
+#[test]
+fn english_quotes_still_track_short_and_partial_phrases() -> Test {
+    check_quote_withdrawal("Your pickup code is 840195.", "What is my code?", "840195")?;
+    check_quote_withdrawal("Lavender", "What color?", "It was LAVENDER.")?;
+    check_quote_withdrawal(
+        "Meet me near the garden gate tonight.",
+        "Where?",
+        "By the garden gate.",
+    )?;
+    check_quote_withdrawal(
+        "今天开会的口令是蓝色星球",
+        "What?",
+        "他说 blue 也就是蓝色星球",
+    )
+}
+
+#[test]
+fn check_b404_unsent_local_reply_does_not_reappear_in_history() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.handle_message(msg(1, A, "我的行程改到周三", true), T)?;
+    let r = request(e.start(A, &info(), T)?);
+    let out = sending(e.finish(r, Ok(reply("我记得你行程改到周三")), T + 1.)?);
+    e.handle_delete(A, &[1])?;
+    assert!(delivered(&mut e, out)?.is_empty());
+    e.handle_message(msg(2, A, "在吗", true), T + 2.)?;
+    let next = request(e.start(A, &info(), T + 2.)?);
+    assert!(
+        !json!(next.payload())
+            .to_string()
+            .contains("我记得你行程改到周三"),
+        "模型看到未发送的回复"
+    );
+    Ok(())
+}

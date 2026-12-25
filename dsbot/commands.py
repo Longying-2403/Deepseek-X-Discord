@@ -774,6 +774,10 @@ def interest_choices(bot: "DSBot", channel_id: int | None, current: str) -> list
     return out[:25]
 
 
+def _estimate_note(count: int) -> str:
+    return f"（含 {count} 笔待核对估算）" if count else ""
+
+
 def status_text(bot: "DSBot", interaction: discord.Interaction) -> str:
     guild_id, channel_id, parent_id, category_id = _ids(interaction)
     view = bot.settings.view(guild_id, channel_id, parent_id, category_id)
@@ -887,6 +891,7 @@ def status_text(bot: "DSBot", interaction: discord.Interaction) -> str:
     lines.append(
         f"今天本服务器花费：${st['guild_spent']:.4f} / ${view.daily_budget_usd:g}"
         + (f" · 缓存命中率 {hit:.0%}" if hit is not None else "")
+        + _estimate_note(guild_stats["estimates"])
     )
     if st["guild_spent"] >= view.daily_budget_usd:
         lines.append("⚠️ 今天已超预算：只回应点名，不主动说话")
@@ -2181,7 +2186,7 @@ def register_dm_commands(bot: "DSBot") -> None:
             return
         channel_id = dm_channel_of(bot, interaction)
         now = time.time()
-        spent = bot.store.channel_spent(bot.ledger.day(now), channel_id) if channel_id is not None else 0.0
+        spent, estimates = bot.store.channel_spending(bot.ledger.day(now), channel_id) if channel_id is not None else (0.0, 0)
         cap = bot.settings.get("dm_daily_budget_usd", guild_id=guild.id)
         shared = cards_shared(bot)
         if shared:
@@ -2205,9 +2210,9 @@ def register_dm_commands(bot: "DSBot") -> None:
         lines.append(reach_text(bot, user_id))
         lines.append(news_text(bot, user_id))
         if user_id == bot.secrets.owner_id:
-            lines.append(f"今天私信花了 ${spent:.4f}（你是 bot 的主人，不受每人上限限制）")
+            lines.append(f"今天私信花了 ${spent:.4f}（你是 bot 的主人，不受每人上限限制）" + _estimate_note(estimates))
         else:
-            lines.append(f"今天私信花了 ${spent:.4f} / ${cap:g}")
+            lines.append(f"今天私信花了 ${spent:.4f} / ${cap:g}" + _estimate_note(estimates))
         if not bot.dm_open(guild):
             lines.append("⚠️ 那个服务器现在关掉了私信。" + await switch_note(user_id, home))
         elif interaction.guild_id != guild.id and await bot.is_member(guild, user_id) is False:
@@ -3026,6 +3031,7 @@ def register_commands(bot: "DSBot") -> None:
             lines.append(
                 f"{guild.name}（{guild.id}）：${spend.get(guild.id, 0.0):.4f} / ${budget:g}"
                 f" · 调用 {stats['calls']} 次" + (f" · 命中率 {hit:.0%}" if hit is not None else "")
+                + _estimate_note(stats["estimates"])
                 + (f" · {group_name(group)}" if group is not None else "")
             )
         lines.append(f"合计：${sum(spend.values()):.4f}")

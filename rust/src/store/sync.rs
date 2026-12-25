@@ -121,6 +121,30 @@ fn take_back(
          FROM turns WHERE channel_id=?3 AND origin=?1 AND id>?4 ORDER BY id",
         [channel, shared_reviewed, sync, joined_turn],
     )?;
+    // 带回的记录有新 id。按复制顺序对应，不能假定原始 id 连续。
+    let positions = "WITH old AS (
+             SELECT id, row_number() OVER (ORDER BY id) n FROM turns
+             WHERE channel_id=?1 AND origin=?2 AND id>?3
+         ), new AS (
+             SELECT id, row_number() OVER (ORDER BY id) n FROM turns
+             WHERE channel_id=?2 AND id>?4
+         )";
+    db.execute(
+        &format!(
+            "{positions} INSERT INTO turn_sources(turn_id,fragment,source_channel,source_message)
+         SELECT new.id,s.fragment,s.source_channel,s.source_message
+         FROM old JOIN new USING(n) JOIN turn_sources s ON s.turn_id=old.id"
+        ),
+        [sync, channel, joined_turn, last],
+    )?;
+    db.execute(
+        &format!(
+            "{positions} INSERT INTO document_sources(turn_id,short_id,sources)
+         SELECT new.id,s.short_id,s.sources
+         FROM old JOIN new USING(n) JOIN document_sources s ON s.turn_id=old.id"
+        ),
+        [sync, channel, joined_turn, last],
+    )?;
     // 单条标记跟随记录，整份进度只可跨过连续整理完的部分，不能跳过原频道积压的记录。
     let mut reviewed = 0_i64;
     if !pending {

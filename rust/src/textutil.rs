@@ -4,6 +4,7 @@ mod emoji;
 mod quotes;
 
 pub use emoji::{clean_custom_emoji, render_custom_emoji};
+pub(crate) use quotes::message_tokens;
 pub use quotes::{
     QUOTE_GRAM, QUOTE_MIN, QUOTE_RUN, QUOTE_TOTAL, Said, quote_tokens, quoted_cards, quotes_card,
     touches_card,

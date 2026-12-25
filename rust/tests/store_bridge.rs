@@ -101,6 +101,7 @@ fn python_sqlite_round_trip() -> Result<(), Box<dyn std::error::Error>> {
                 miss: 4,
                 output: 8,
                 reasoning: 2,
+                estimated: false,
             },
             cost: 0.25,
         })?;

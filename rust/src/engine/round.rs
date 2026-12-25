@@ -446,6 +446,7 @@ impl<'a> Engine<'a> {
             None
         };
         let system = build_system_prompt(&system);
+        let references = self.store.turn_sources(sync.key)?;
         let history = std::mem::take(&mut conv.turns)
             .into_iter()
             .map(|t| {
@@ -454,6 +455,13 @@ impl<'a> Engine<'a> {
                     "assistant" => Role::Assistant,
                     _ => return Err(Error::InvalidQuery),
                 };
+                if let Some(parts) = references.get(&t.id) {
+                    shared.quotes.extend(self.sources.restore(
+                        parts,
+                        &t.content,
+                        role == Role::Assistant,
+                    ));
+                }
                 Ok(ChatMessage::new(role, t.content))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -462,7 +470,7 @@ impl<'a> Engine<'a> {
             for (sid, line) in crate::render::numbered_history(&history, &info.bot_name) {
                 if let Some(&(source, mid)) = sid.and_then(|n| remote.get(&n)) {
                     let kept = self.sources.watch_message(source, mid);
-                    shared.quotes.push(Quote::new(kept, &line));
+                    shared.quotes.push(Quote::new((source, mid), kept, &line));
                 }
             }
         }

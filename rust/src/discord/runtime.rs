@@ -79,9 +79,11 @@ pub struct Bot<'a, A: Api, H: Http> {
     immediate: Option<LocalBoxFuture<'a, Result<Option<u64>>>>,
     stopping: watch::Sender<bool>,
     // 弱引用在断线时立即失效，即使限流结束前已经重连，也必须重新检查。
-    connection: std::rc::Rc<()>,
+    connections: HashMap<u64, std::rc::Rc<()>>,
+    // 网关断线影响所有频道。单服故障只影响该服和归属该服的私信。
     disconnected_at: Option<f64>,
-    deferred: Vec<jobs::Deferred<'a>>,
+    paused_at: HashMap<u64, f64>,
+    deferred: Vec<(u64, jobs::Deferred<'a>)>,
     logged_ready: bool,
     active: HashSet<u64>,
     /// 等对方把话说完的频道，到点就看一次，不等下一次定时检查。
@@ -123,8 +125,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             jobs: FuturesUnordered::new(),
             immediate: None,
             stopping: watch::Sender::new(false),
-            connection: Default::default(),
+            connections: HashMap::new(),
             disconnected_at: None,
+            paused_at: HashMap::new(),
             deferred: Vec::new(),
             logged_ready: false,
             active: HashSet::new(),
@@ -351,34 +354,39 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             "INTERACTION_CREATE" => self.interaction(data, at).await?,
             _ => {
                 if kind == "DISCONNECTED" && self.state.online {
-                    self.connection = Default::default();
+                    self.connections.clear();
                     self.disconnected_at = Some(at);
                 }
                 let back = match kind.as_str() {
                     "READY" => {
-                        self.connection = Default::default();
+                        self.connections.clear();
                         if !self.joined_guilds
                             && let Some(guilds) = data["guilds"].as_array_mut()
                         {
                             guilds.retain(|g| id(&g["id"]).is_some_and(|g| self.policy.guild(g)));
                         }
-                        // 断线太久的回复不再发。刚断一会儿的，等服务器的快照到了接着发。
-                        self.expire_deferred(at)?;
-                        false
-                    }
-                    "RESUMED" => {
-                        self.expire_deferred(at)?;
                         true
                     }
-                    "GUILD_CREATE" => id(&data["id"]).is_some_and(|g| {
-                        data["unavailable"] != true && self.state.unavailable.contains(&g)
-                    }),
-                    "GUILD_DELETE" if data["unavailable"] == true => {
-                        self.disconnected_at.get_or_insert(at);
-                        false
+                    "RESUMED" => true,
+                    "GUILD_CREATE" | "GUILD_DELETE" => {
+                        let guild = id(&data["id"]).ok_or(Error::InvalidQuery)?;
+                        if kind == "GUILD_DELETE" || data["unavailable"] == true {
+                            self.connections.remove(&guild);
+                        }
+                        if data["unavailable"] == true {
+                            self.paused_at
+                                .entry(guild)
+                                .or_insert(self.disconnected_at.unwrap_or(at));
+                            false
+                        } else {
+                            self.state.unavailable.contains(&guild)
+                        }
                     }
                     _ => false,
                 };
+                if back {
+                    self.expire_deferred(at)?;
+                }
                 self.uploads.observe(&kind, &data);
                 let changed = gid.or_else(|| id(&data["id"]));
                 self.state.structure(&kind, data, &mut self.engine)?;
@@ -425,6 +433,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     );
                 }
                 if back && self.state.online {
+                    if matches!(kind.as_str(), "READY" | "RESUMED") {
+                        // 新会话要等各服快照。连续不可用的时间从首次中断算，不能因重新登录而延长。
+                        let since = self.disconnected_at.take().unwrap_or(at);
+                        self.paused_at
+                            .retain(|gid, _| self.state.unavailable.contains(gid));
+                        for &gid in &self.state.unavailable {
+                            self.paused_at.entry(gid).or_insert(since);
+                        }
+                    } else if let Some(gid) = changed {
+                        self.paused_at.remove(&gid);
+                    }
                     self.resume_deferred(at)?;
                     for cid in self.active.iter().copied().collect::<Vec<_>>() {
                         self.start(cid, at)?;

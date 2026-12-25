@@ -126,6 +126,7 @@ fn python_reference() -> Test {
                                     miss: 100,
                                     output: 30,
                                     reasoning: 0,
+                                    estimated: false,
                                 },
                             }),
                             at,

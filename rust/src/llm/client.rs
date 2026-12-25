@@ -99,11 +99,18 @@ impl<'a, H: Http> DeepSeekClient<'a, H> {
             }
             let status = match response {
                 Ok((200, data)) => {
-                    let result = parse_completion(&data);
-                    let usage = result.as_ref().map_or_else(
-                        |_| billed_usage(&data, payload.messages, payload.max_tokens),
-                        |completion| completion.usage,
-                    );
+                    let mut result = parse_completion(&data);
+                    // 回执和后续结算必须使用同一份用量，缺字段不影响正常回答。
+                    let usage = match &mut result {
+                        Ok(completion) if !completion.usage.estimated => completion.usage,
+                        result => {
+                            let usage = billed_usage(&data, payload.messages, payload.max_tokens);
+                            if let Ok(completion) = result {
+                                completion.usage = usage;
+                            }
+                            usage
+                        }
+                    };
                     if let Some((hold, now)) = billing {
                         hold.received(usage, now()).map_err(Failure::Ledger)?;
                     }

@@ -518,9 +518,7 @@ pub(super) fn panel(
         .unwrap_or_default();
     lines.push(format!(
         "今天本服务器花费：${spent:.4} / ${budget}{hit}{}",
-        super::super::commands::estimate_note(
-            total.outcomes.get("uncertain").copied().unwrap_or_default()
-        )
+        super::super::commands::estimate_note(total.estimates)
     ));
     if spent >= budget {
         lines.push("⚠️ 今天已超预算：只回应点名，不主动说话".into());

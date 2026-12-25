@@ -405,7 +405,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         let Some(candidates) = self.personal_guilds(i, at).await? else {
             return Ok(Some(reply(if i.path == "服务器" {
-                "暂时无法确认服务器成员资格，未切换私信服务器。请稍后重试或从列表中选择。"
+                "暂时无法确认目标服务器，未切换私信服务器。请从列表中选择、输入服务器 ID 或稍后重试。"
             } else if i.path == "状态" {
                 "暂时无法确认可用的私信服务器，私信归属和聊天记录没有改变。请稍后重试，或用 `/ds-dm 服务器` 指定服务器。"
             } else {

@@ -68,6 +68,55 @@ fn set(e: &Reminders<'_>, ctx: &ReminderRound<'_>, fields: Value) -> rusqlite::R
 }
 
 #[test]
+fn check_b404_same_name_does_not_retarget_self() -> Test {
+    let db = Store::in_memory()?;
+    let cfg = AppConfig::default();
+    let engine = Reminders::new(&db, &cfg);
+    let mut msgs = messages();
+    msgs[0].1.author_name = "小红".into();
+    msgs[0].1.text = "提醒 @小红 开会".into();
+    let ctx = round(&msgs);
+    let card = request(&engine, &ctx, json!({"who":["小红"]}))?;
+    let reminder = db.reminder(card.confirm.unwrap())?.unwrap();
+    assert_eq!(reminder.owner_id, 11);
+    assert_eq!(reminder.targets, [(22, "小红".into())]);
+    let rid = set(
+        &engine,
+        &ctx,
+        json!({"who":["我","自己","本人","me","小红"]}),
+    )?;
+    assert_eq!(
+        db.reminder(rid)?.unwrap().targets,
+        [(11, "小红".into()), (22, "小红".into())]
+    );
+    Ok(())
+}
+
+#[test]
+fn only_the_requesting_message_can_disambiguate_names() -> Test {
+    let db = Store::in_memory()?;
+    let cfg = AppConfig::default();
+    let engine = Reminders::new(&db, &cfg);
+    let mut msgs = messages();
+    let mut other = msgs[0].1.clone();
+    other.message_id = 102;
+    other.author_id = 44;
+    other.mentioned = vec![(33, "小红".into())];
+    msgs.push((2, other));
+    let fields = json!({"who":["小红"]});
+    let id = set(&engine, &round(&msgs), fields.clone())?;
+    assert_eq!(db.reminder(id)?.unwrap().targets, [(22, "小红".into())]);
+    msgs[0].1.mentioned.push((33, "小红".into()));
+    let ambiguous = request(&engine, &round(&msgs), fields.clone())?;
+    assert!(ambiguous.confirm.is_none() && ambiguous.text.contains("不止一个"));
+    msgs[0].1.mentioned.clear();
+    msgs[0].1.author_name = "小红".into();
+    let ambiguous = request(&engine, &round(&msgs), fields)?;
+    assert!(ambiguous.confirm.is_none() && ambiguous.text.contains("不止一个"));
+    Ok(())
+}
+
+#[test]
 fn verify_same_name_different_mention() -> Test {
     let db = Store::in_memory()?;
     let cfg = AppConfig::default();
@@ -262,6 +311,31 @@ fn only_valid_targets_may_create_and_confirm() -> Test {
 }
 
 #[test]
+fn check_b404_confirmation_before_deadline() -> Test {
+    let db = Store::in_memory()?;
+    let cfg = AppConfig::default();
+    let engine = Reminders::new(&db, &cfg);
+    let msgs = messages();
+    let ctx = round(&msgs);
+    for delay in [1., 29., 30.] {
+        let rid = request(&engine, &ctx, json!({"at":null,"in_minutes":0.5}))?
+            .confirm
+            .unwrap();
+        let actual = engine.decide(rid, 11, true, NOW + delay)?.0;
+        let reminder = db.reminder(rid)?.unwrap();
+        assert_eq!(reminder.due_at, NOW + 30.);
+        if delay < 30. {
+            assert!(actual.contains("设好了"), "{actual}");
+            assert_eq!(reminder.status, "set");
+        } else {
+            assert!(actual.contains("已经过了"), "{actual}");
+            assert_eq!(reminder.status, "cancelled");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn limits_validation_and_expiry_are_checked_twice() -> Test {
     let db = Store::in_memory()?;
     let mut cfg = AppConfig::default();
@@ -331,11 +405,12 @@ fn resolve_exact_targets_and_never_leak_private_reminders() -> Test {
     let mut ctx = round(&msgs);
     let people = vec![(23, "小红".into())];
     ctx.people = &people;
-    assert!(
-        request(&engine, &ctx, json!({"who":["小红"]}))?
-            .text
-            .contains("不止一个")
-    );
+    // 只有原消息明确 @ 的 22 能消歧，频道中还有另一个叫小红的人。
+    let rid = request(&engine, &ctx, json!({"who":["小红"]}))?
+        .confirm
+        .unwrap();
+    assert_eq!(db.reminder(rid)?.unwrap().targets, [(22, "小红".into())]);
+    engine.decide(rid, 11, false, NOW)?;
     let people = vec![(33, "老王".into())];
     ctx.people = &people;
     assert!(
@@ -785,5 +860,85 @@ fn python_reference() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(replay(&flow)?, flow.expected, "{} 提醒流程", flow.result);
     }
     println!("{count} 组提醒时间、清理、确认、取消和到点投递一致");
+    Ok(())
+}
+
+#[test]
+fn check_b404_deleting_request_before_card_submission() -> Test {
+    let db = Store::in_memory()?;
+    let cfg = AppConfig::default();
+    let mut e = Engine::new(&db, &cfg, None)?;
+    let (_, mut msg) = messages().pop().unwrap();
+    msg.text = "十分钟后提醒我面试".into();
+    e.handle_message(msg, NOW)?;
+    let Step::Request(r) = e.start(100, &ChannelInfo::default(), NOW)? else {
+        panic!("没有触发")
+    };
+    let c = Completion {
+        content: json!({"actions":[{"type":"remind","to":1,"text":"面试","minutes":10}]})
+            .to_string(),
+        ..Default::default()
+    };
+    let Step::Send(mut out) = e.finish(r, Ok(c), NOW + 1.)? else {
+        panic!("没有生成确认卡")
+    };
+    e.handle_delete(100, &[101])?;
+    let queued = matches!(
+        e.next_send(&mut out)?,
+        Some(dsbot::engine::Outgoing::Card {
+            confirm: Some(_),
+            ..
+        })
+    );
+    let pending = db.reminder(1)?.is_some_and(|r| r.status == "pending");
+    assert!(
+        !queued && !pending,
+        "可取出确认卡={queued}，仍待确认={pending}"
+    );
+    Ok(())
+}
+
+#[test]
+fn withdrawing_one_caller_keeps_the_other_confirmation_card() -> Test {
+    let db = Store::in_memory()?;
+    let cfg = AppConfig::default();
+    let mut e = Engine::new(&db, &cfg, None)?;
+    let (_, mut first) = messages().pop().unwrap();
+    first.text = "提醒我面试".into();
+    let second = IncomingMessage {
+        message_id: 102,
+        author_id: 22,
+        author_name: "小红".into(),
+        text: "提醒我开会".into(),
+        ..first.clone()
+    };
+    e.handle_message(first, NOW)?;
+    e.handle_message(second, NOW)?;
+    let Step::Request(req) = e.start(100, &ChannelInfo::default(), NOW)? else {
+        panic!("没有收到两人的点名")
+    };
+    let c = Completion {
+        content: json!({"actions":[
+            {"type":"remind","to":1,"text":"面试","minutes":10},
+            {"type":"remind","text":"开会","minutes":15}
+        ]})
+        .to_string(),
+        ..Default::default()
+    };
+    let Step::Send(mut out) = e.finish(req, Ok(c), NOW + 1.)? else {
+        panic!("没有生成确认卡")
+    };
+    e.handle_delete(100, &[101])?;
+    let Some(dsbot::engine::Outgoing::Card {
+        confirm: Some(id), ..
+    }) = e.next_send(&mut out)?
+    else {
+        panic!("没有给小红保留确认卡")
+    };
+    assert_eq!(db.reminder(id)?.unwrap().owner_id, 22);
+    assert_eq!(db.reminder(1)?.unwrap().status, "cancelled");
+    assert!(e.reminders.notes(100).is_empty());
+    e.acknowledge(&mut out, true)?;
+    assert!(e.next_send(&mut out)?.is_none());
     Ok(())
 }

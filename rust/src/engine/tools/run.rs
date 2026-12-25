@@ -228,7 +228,7 @@ impl<'a> Task<'a> {
                     }
                 };
                 let (blocks, pictures) =
-                    futures_util::join!(reader.read(tools, std::mem::take(plan)), pictures);
+                    futures_util::join!(reader.read(tools, std::mem::take(plan), 0), pictures);
                 let blocks = blocks?;
                 let r = &mut self.round;
                 if !blocks.is_empty() {
@@ -283,8 +283,11 @@ impl<'a> Task<'a> {
                         None => Ok(None),
                     }
                 };
-                let (blocks, searches, pictures) =
-                    futures_util::join!(reader.read(&mut tools, plan), searches, pictures);
+                let (blocks, searches, pictures) = futures_util::join!(
+                    reader.read(&mut tools, plan, r.steps.len()),
+                    searches,
+                    pictures
+                );
                 let blocks: Vec<_> = blocks?.into_iter().map(|(_, b)| b).collect();
                 let mut all = Vec::new();
                 for found in searches {

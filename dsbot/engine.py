@@ -2097,16 +2097,21 @@ class Engine:
         self, st: ChannelState, names: list[str], asker: IncomingMessage
     ) -> tuple[list[tuple[int, str]], str | None]:
         """模型写的名字 → 人。对不上、分不清是谁的返回原因（一个都不设）。"""
-        me = name_forms(asker.author_name or "") | {"我", "自己", "本人", "me"}
+        self_names = name_forms(asker.author_name or "")
         people, _ = await self._directory(st, " ".join("@" + n for n in names), "mention", {"pings_left": 0})
         out: dict[int, str] = {}
         for raw in names:
-            if raw in me:
+            if raw in {"我", "自己", "本人", "me"}:
                 out[asker.author_id] = one_line(asker.author_name or "某人", 32)
                 continue
-            ids: set[int] = set()
-            for form in name_forms(raw):
-                ids |= people.get(form, frozenset())
+            # 只让发起这条提醒的原消息里的 @ 消歧。同名时不能优先认作发起人。
+            forms = name_forms(raw)
+            ids = {uid for uid, label in asker.mentioned if forms & name_forms(label)}
+            if not ids:
+                if forms & self_names:
+                    ids.add(asker.author_id)
+                for form in forms:
+                    ids |= people.get(form, frozenset())
             if not ids:
                 return [], REMIND_NO_ONE.format(who=one_line(raw, 32))
             if len(ids) > 1:
@@ -2211,7 +2216,8 @@ class Engine:
             return REMIND_DECLINED.format(text=r.text), True
         if now - r.created_at > rm.PENDING_SECONDS:
             problem: str | None = "确认得太晚了，再跟我说一次"
-        elif rm.check_when(r.due_at, now) is not None:
+        elif not now < r.due_at <= now + rm.MAX_AHEAD:
+            # 最少提前 30 秒只在创建时要求，确认时只要还没到点即可。
             problem = "这个时间已经过了"
         else:
             problem = self._remind_room(r.owner_id, r.guild_id, in_channel=not r.dm)
@@ -6313,6 +6319,7 @@ class Engine:
             miss=u.miss,
             output=u.output,
             reasoning=u.reasoning,
+            estimated=u.estimated,
             cost=cost,
         )
         return completion, cost, row
@@ -6460,6 +6467,7 @@ class Engine:
             miss=u.miss,
             output=u.output,
             reasoning=u.reasoning,
+            estimated=u.estimated,
             cost=cost,
         )
 
@@ -6825,7 +6833,9 @@ class Engine:
             log.warning("频道 %s：压缩摘要失败：%s", st.channel_id, exc)
             return
         summary = completion.content.strip()
-        if not summary or st.generation != generation or self.closing:
+        if not summary or completion.finish_reason == "length":
+            return  # 用量已经结算。摘要被截断时保留旧摘要和原话，等下次触发压缩
+        if st.generation != generation or self.closing:
             return  # 关机了：压掉的那部分来不及整理记忆，留到下次启动再压
         last_removed = conv.turns[remove - 1].id
         # 和下面的压缩之间不能有 await：挑出来的正好是压掉的那些

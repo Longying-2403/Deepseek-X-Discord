@@ -46,6 +46,8 @@ fn invalid_responses_do_not_expose_content_or_discard_billing() {
             prompt_tokens: 10,
             hit: 3,
             miss: 7,
+            output: dsbot::llm::DEFAULT_MAX_TOKENS as u64 / 2,
+            estimated: true,
             ..Default::default()
         }
     );

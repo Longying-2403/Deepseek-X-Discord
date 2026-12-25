@@ -103,6 +103,8 @@ class Times(unittest.TestCase):
 
     def test_range(self):
         self.assertIsNone(rm.check_when(T0 + 60, T0))
+        self.assertIsNone(rm.check_when(T0 + 30, T0))
+        self.assertIsNotNone(rm.check_when(T0 + 29, T0))
         self.assertEqual(rm.check_when(None, T0), "时间没看懂")
         self.assertEqual(rm.check_when(T0 - 60, T0), "这个时间已经过了")
         self.assertEqual(rm.check_when(T0 + 10, T0), "这个时间已经过了")
@@ -239,6 +241,24 @@ class InAChannel(Case):
         self.assertEqual((said, replace), ("⏰ 阿明，提醒没设成：确认得太晚了，再跟我说一次。", True))
         self.assertEqual(engine.store.reminder(rid).status, "cancelled")
 
+    async def test_minimum_lead_time_applies_to_creation_only(self):
+        for delay in (1, 29, 30):
+            with self.subTest(delay=delay):
+                engine, _, transport, clock = setup([acts(remind(at=None, in_minutes=0.5))])
+                await self.ask(engine, call_me(1, "30 秒后提醒我开会"))
+                rid = transport.cards[-1][2]
+                clock.t = T0 + delay
+                said, replace = engine.remind_decide(rid, 11, True)
+                self.assertTrue(replace)
+                reminder = engine.store.reminder(rid)
+                self.assertEqual(reminder.due_at, T0 + 30)
+                if delay < 30:
+                    self.assertIn("设好了", said)
+                    self.assertEqual(reminder.status, "set")
+                else:
+                    self.assertIn("已经过了", said)
+                    self.assertEqual(reminder.status, "cancelled")
+
     async def test_confirm_after_the_time_has_passed(self):
         engine, llm, transport, clock = setup([acts(say(1, "好"), remind(at=None, in_minutes=2))])
         await self.ask(engine, call_me(1, "两分钟后提醒我"))
@@ -306,6 +326,27 @@ class OtherPeople(Case):
     async def people(self, engine):
         await self.ask(engine, msg(1, "我也在", author=22, name="小红"))
         await self.ask(engine, msg(2, "来了", author=33, name="老王"))
+
+    async def test_unique_mention_wins_over_an_identically_named_owner(self):
+        for who, targets in [
+            (["小红"], [(22, "小红")]),
+            (["我", "自己", "本人", "me", "小红"], [(11, "小红"), (22, "小红")]),
+        ]:
+            with self.subTest(who=who):
+                engine, _, transport, _ = setup([acts(remind(who=who))])
+                rid = await self.set_one(engine, transport, words="提醒 @小红 开会", name="小红", mentioned=[(22, "小红")])
+                reminder = engine.store.reminder(rid)
+                self.assertEqual(reminder.owner_id, 11)
+                self.assertEqual(reminder.targets, targets)
+
+    async def test_same_name_needs_a_unique_mention_on_the_request(self):
+        for mentioned in ([], [(22, "小红"), (33, "小红")]):
+            with self.subTest(mentioned=mentioned):
+                engine, _, transport, _ = setup([acts(remind(to=2, who=["小红"]))])
+                await self.ask(engine, msg(1, "刚刚 @小红", author=44, mentioned=[(22, "小红")]))
+                await self.ask(engine, call_me(2, "提醒小红开会", name="小红", mentioned=mentioned))
+                self.assertIsNone(transport.cards[-1][2])
+                self.assertIn("叫「小红」的不止一个", transport.cards[-1][1])
 
     async def test_several_people_in_the_channel(self):
         engine, llm, transport, clock = setup([acts(say(3, "好"), remind(to=3, who=["小红", "老王", "阿明"], text="集合", say="集合啦"))])

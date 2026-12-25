@@ -497,6 +497,10 @@ impl<'a> Engine<'a> {
             self.vet(cid, true)?;
         }
         let (mut actions, mut stored) = interpret(&round, &completion);
+        // 模型的额外字段也可能带出引用，但无法靠可见动作追踪撤回。
+        if !round.lease.quotes.is_empty() {
+            stored = actions::dump_actions(&actions);
+        }
         let unanswered = round.rewrite.is_some() && completion.content.trim().is_empty();
         let recited = unanswered || round.memory.recited(&actions);
         if let Some((mut original, _)) = round.rewrite.take() {
@@ -596,6 +600,19 @@ impl<'a> Engine<'a> {
         let rest = steps.split_off(1);
         let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
         round.shared.strip_context(&mut first, withdrawn)?;
+        for (index, (user, _)) in rest.iter().enumerate() {
+            if let Some(parts) = round.shared.attached.get_mut(&(index + 1)) {
+                parts.locate(0, crate::store::sources::text_lines(user));
+            }
+        }
+        let save_sources = |index, turn, assistant, answer: &str| -> Result<()> {
+            round.tools.documents.save(self.store, index, turn)?;
+            if !withdrawn && let Some(parts) = round.shared.attached.get(&index) {
+                parts.save(self.store, turn)?;
+            }
+            privacy::Quote::record(&round.lease.quotes, &round.lease.asked, answer)
+                .save(self.store, assistant)
+        };
         let mut reply_turn = None;
         self.store.append_round_with(
             &mut round.conv,
@@ -607,15 +624,17 @@ impl<'a> Engine<'a> {
             |turn, assistant| {
                 reply_turn = Some(assistant);
                 round.memory.mark(self.store, &mut shown, turn)?;
-                for (user, answer) in rest {
-                    self.store.append_lookup(
+                save_sources(0, turn, assistant, &raw)?;
+                for (index, (user, answer)) in rest.into_iter().enumerate() {
+                    let (lookup, reply) = self.store.append_lookup(
                         round.sync.key,
                         &user,
                         &answer,
                         at,
                         round.sync.origin,
                     )?;
-                    reply_turn = Some(self.store.connection().last_insert_rowid());
+                    save_sources(index + 1, lookup, reply, &answer)?;
+                    reply_turn = Some(reply);
                 }
                 Ok(())
             },

@@ -413,11 +413,21 @@ enum CardChange {
 }
 
 /// 因为撤回而没发出去的那一段，不能当成说过的话留在记录里。
-pub(in crate::engine) fn unsay(store: &Store, turn: i64, text: &str) -> Result<()> {
+pub(in crate::engine) fn unsay(
+    store: &Store,
+    turn: i64,
+    to: Option<i32>,
+    text: &str,
+) -> Result<()> {
     rewrite_turn(store, turn, |all| {
-        for a in all.iter_mut() {
-            if let Action::Reply { messages, .. } = a {
-                messages.retain(|m| m != text);
+        // 前面的同文分段可能已经发出，另一个人的答复也可能恰好一样。
+        for a in all.iter_mut().rev() {
+            if let Action::Reply { target, messages } = a
+                && target.to == to
+                && let Some(i) = messages.iter().rposition(|m| m == text)
+            {
+                messages.remove(i);
+                break;
             }
         }
         all.retain(|a| !matches!(a, Action::Reply { messages, .. } if messages.is_empty()));

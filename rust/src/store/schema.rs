@@ -27,6 +27,7 @@ const CHAT_COLUMNS: &[Column] = &[
     ("chat_syncs", "joined_next", "INTEGER NOT NULL DEFAULT 0"),
     ("turns", "reviewed", "INTEGER NOT NULL DEFAULT 0"),
     ("reminders", "uncertain_at", "REAL"),
+    ("usage", "estimated", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 impl Database {

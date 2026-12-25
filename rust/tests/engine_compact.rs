@@ -878,3 +878,32 @@ fn a_persisted_correction_supersedes_the_original_after_restart() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn check_b404_cut_off_summary_does_not_replace_history() -> Test {
+    let db = Store::in_memory()?;
+    let cards = CardStore::in_memory()?;
+    let mem = MemoryStore::in_memory()?;
+    let cfg = AppConfig::default();
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut before = seed(&db, 5)?;
+    db.compact(&mut before, "先前完整摘要", 2)?;
+    let task = e.maintain(100, &info(), Mode::Force, T + 400.)?.unwrap();
+    assert_eq!(task.kind(), "summary");
+    let mut c = completed("聊到一半，接下来");
+    c.finish_reason = Some("length".into());
+    assert!(e.finish_maintenance(task, Ok(c), T + 401.)?.is_none());
+    let after = db.load_conversation(100, 1)?;
+    assert!(after.turns == before.turns);
+    assert_eq!(after.summary.as_deref(), Some("先前完整摘要"));
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 1);
+
+    let next = e.maintain(100, &info(), Mode::Force, T + 402.)?.unwrap();
+    assert_eq!(next.kind(), "summary");
+    drop(e.finish_maintenance(next, Ok(completed("新的完整摘要")), T + 403.)?);
+    let compacted = db.load_conversation(100, 1)?;
+    assert!(compacted.turns.len() < before.turns.len());
+    assert_eq!(compacted.summary.as_deref(), Some("新的完整摘要"));
+    assert_eq!(db.count_usage(DAY, 1, "summary")?, 2);
+    Ok(())
+}

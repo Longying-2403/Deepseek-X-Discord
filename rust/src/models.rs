@@ -36,6 +36,8 @@ pub type AttachmentFetch =
 
 #[derive(Clone, Default)]
 pub struct FileAttachment {
+    /// 原始 Discord 附件编号。相同文件名和大小也可能是不同的上传。
+    pub id: Option<u64>,
     pub filename: String,
     pub content_type: Option<String>,
     /// 0 代表大小未知。
@@ -46,7 +48,8 @@ pub struct FileAttachment {
 // 同一个附件重新生成下载回调时不算内容变化。
 impl PartialEq for FileAttachment {
     fn eq(&self, other: &Self) -> bool {
-        self.filename == other.filename
+        self.id == other.id
+            && self.filename == other.filename
             && self.content_type == other.content_type
             && self.size == other.size
     }
@@ -228,6 +231,7 @@ pub struct Usage {
     pub miss: u64,
     pub output: u64,
     pub reasoning: u64,
+    pub estimated: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]

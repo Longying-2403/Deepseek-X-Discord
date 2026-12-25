@@ -13,6 +13,7 @@ mod activity;
 pub mod cards;
 mod changes;
 pub mod chat;
+pub(crate) mod documents;
 pub mod groups;
 mod membership;
 pub mod memories;
@@ -20,6 +21,7 @@ pub mod preferences;
 pub mod recovery;
 pub mod reminders;
 mod schema;
+pub(crate) mod sources;
 pub mod sync;
 pub mod usage;
 

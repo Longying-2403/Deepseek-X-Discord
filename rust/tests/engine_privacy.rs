@@ -853,3 +853,169 @@ fn edited_request_cannot_write_its_old_card_or_memory() -> Test {
     }
     Ok(())
 }
+
+fn check_late_withdrawal(recall: bool) -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.set_place(100, place(1, "记录", true), "甲服")?;
+    e.set_place(200, place(2, "大厅", true), "乙服")?;
+    if recall {
+        e.link_guilds(1, 2, T)?;
+    }
+    let setting = if recall {
+        "share_memory"
+    } else {
+        "cross_server"
+    };
+    for guild in [1, 2] {
+        e.settings.set(Scope::Guild(guild), setting, &json!(true))?;
+    }
+    speak(&mut e, 100, 1, 11, T + 1.)?;
+    f.db.add_channel_note(200, "本地备注要保留", T + 2.)?;
+    let mut question = msg(200, 2, 22);
+    question.text = "那边在聊什么".into();
+    if recall {
+        question.author_id = 12;
+        question.author_name = "乙".into();
+    }
+    assert!(e.handle_message(question, T + 3.)?);
+    let mut r = req(e.start(200, &info(), T + 3.)?);
+    if recall {
+        let lookup = output(json!({"type":"recall","channel":"「甲服」服务器的 #记录"}));
+        r = req(e.finish(r, Ok(lookup), T + 4.)?);
+    }
+    assert!(json!(r.payload()).to_string().contains("公开发言11"));
+    let Step::Send(mut out) = e.finish(r, Ok(reply("他说公开发言11")), T + 5.)? else {
+        panic!("未生成待发回复");
+    };
+    e.handle_delete(100, &[11])?;
+    let next = e.next_send(&mut out)?;
+    assert!(matches!(next, Some(Outgoing::React { .. })));
+    e.acknowledge(&mut out, true)?;
+    drop(out);
+    let history = f.stored(200)?;
+    assert!(history.contains("本地备注要保留") && history.contains("那边在聊什么"));
+    let persisted = history.contains("公开发言11");
+    drop(e);
+    let mut e = f.engine()?;
+    e.set_place(200, place(2, "大厅", true), "乙服")?;
+    e.handle_message(msg(200, 2, 23), T + 8.)?;
+    let next = req(e.start(200, &info(), T + 8.)?);
+    let reused = json!(next.payload()).to_string().contains("公开发言11");
+    assert!(
+        !persisted && !reused,
+        "原文入库={persisted}，重建引擎后仍提供给下一轮={reused}"
+    );
+    Ok(())
+}
+
+#[test]
+fn check_b404_recent_withdrawal_after_commit() -> Test {
+    check_late_withdrawal(false)
+}
+
+#[test]
+fn check_b404_recall_withdrawal_after_commit() -> Test {
+    check_late_withdrawal(true)
+}
+
+#[test]
+fn withdrawal_preserves_identical_local_continuation() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.set_place(100, place(1, "记录", true), "甲服")?;
+    e.set_place(200, place(1, "大厅", true), "甲服")?;
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    speak(&mut e, 100, 1, 11, T)?;
+    f.db.add_channel_note(200, "本地第一行\n本地第二行", T + 1.)?;
+    let mut question = msg(200, 1, 22);
+    question.text = "在这边也说一次\n甲：公开发言11\n结束".into();
+    e.handle_message(question, T + 2.)?;
+    let r = req(e.start(200, &info(), T + 2.)?);
+    drop(e.finish(r, Ok(reply("收到")), T + 3.)?);
+    assert_eq!(f.stored(200)?.matches("甲：公开发言11").count(), 2);
+    e.handle_delete(100, &[11])?;
+    let history = f.stored(200)?;
+    assert_eq!(history.matches("甲：公开发言11").count(), 1);
+    assert!(history.contains("你：好"));
+    assert!(history.contains("在这边也说一次\\n  甲：公开发言11\\n  结束"));
+    Ok(())
+}
+
+#[test]
+fn later_requests_watch_saved_excerpts_and_reset_drops_their_sources() -> Test {
+    for reset in [false, true] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.set_place(100, place(1, "记录", true), "甲服")?;
+        e.set_place(200, place(2, "大厅", true), "乙服")?;
+        for guild in [1, 2] {
+            e.settings
+                .set(Scope::Guild(guild), "cross_server", &json!(true))?;
+        }
+        speak(&mut e, 100, 1, 11, T)?;
+        speak(&mut e, 200, 2, 22, T + 2.)?;
+        drop(e);
+        let tracked = || {
+            f.db.connection().query_row(
+                "SELECT count(*) FROM turn_sources WHERE source_channel=100 AND source_message=11",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert!(tracked()? > 0);
+        if reset {
+            f.db.reset_conversation(200)?;
+        } else {
+            let mut e = f.engine()?;
+            e.set_place(200, place(2, "大厅", true), "乙服")?;
+            let mut q = msg(200, 2, 23);
+            q.text = "刚才他说什么".into();
+            e.handle_message(q, T + 5.)?;
+            let r = req(e.start(200, &info(), T + 5.)?);
+            assert!(json!(r.payload()).to_string().contains("公开发言11"));
+            e.handle_delete(100, &[11])?;
+            assert!(matches!(
+                e.finish(r, Ok(reply("公开发言11")), T + 6.)?,
+                Step::Idle
+            ));
+            assert!(!f.stored(200)?.contains("公开发言11"));
+        }
+        assert_eq!(tracked()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawal_after_restart_also_removes_repeated_recall_topic() -> Test {
+    for found in [true, false] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.set_place(100, place(1, "记录", true), "甲服")?;
+        e.set_place(200, place(1, "大厅", true), "甲服")?;
+        e.settings
+            .set(Scope::Guild(1), "share_memory", &json!(true))?;
+        speak(&mut e, 100, 1, 11, T)?;
+        e.handle_message(msg(200, 1, 22), T + 2.)?;
+        let r = req(e.start(200, &info(), T + 2.)?);
+        let topic = if found {
+            "公开发言11"
+        } else {
+            "公开发言11加一个词"
+        };
+        let lookup = output(json!({"type":"recall","channel":"记录","about":topic}));
+        let r = req(e.finish(r, Ok(lookup), T + 3.)?);
+        assert!(json!(r.payload()).to_string().contains("找的是"));
+        let safe = output(json!({"type":"reply","messages":["找过了"],"note":"公开发言11"}));
+        drop(e.finish(r, Ok(safe), T + 4.)?);
+        drop(e);
+        assert!(f.stored(200)?.contains(topic));
+        let mut e = f.engine()?;
+        e.handle_delete(100, &[11])?;
+        let history = f.stored(200)?;
+        assert!(!history.contains("公开发言11"), "{history}");
+        assert!(history.contains("找过了") && history.contains("公开发言22"));
+    }
+    Ok(())
+}

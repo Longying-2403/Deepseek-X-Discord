@@ -400,6 +400,16 @@ impl State {
                 vec![(gid, name(g).to_owned())]
             }
             GuildQuery::ByName(want) => {
+                // 暂时不可用或重连后还没收到快照的服务器不在 ranked 里。
+                // 只用旧名字排除明显不同的服务器，名字未知或同名时不能自动换服。
+                if self.unavailable.iter().any(|&gid| {
+                    dm_open(e, gid)
+                        && e.guild_names
+                            .get(&(gid as i64))
+                            .is_none_or(|known| known == want)
+                }) {
+                    return None;
+                }
                 let mut matching = self.ranked(e, user);
                 matching.retain(|(_, name)| name == want);
                 if matching.len() > MAX_CANDIDATES {

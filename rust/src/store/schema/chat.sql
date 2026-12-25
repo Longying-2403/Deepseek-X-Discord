@@ -21,6 +21,26 @@ CREATE TABLE IF NOT EXISTS turns (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turns_channel ON turns (channel_id, id);
+CREATE TABLE IF NOT EXISTS turn_sources (
+    turn_id INTEGER NOT NULL,
+    fragment BLOB NOT NULL,       -- 共享行或回复分段的指纹，不另存原文
+    source_channel INTEGER NOT NULL,
+    source_message INTEGER NOT NULL,
+    PRIMARY KEY (turn_id, fragment, source_channel, source_message)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_turn_sources_message ON turn_sources (source_channel, source_message);
+CREATE TRIGGER IF NOT EXISTS drop_turn_sources AFTER DELETE ON turns BEGIN
+    DELETE FROM turn_sources WHERE turn_id=OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS document_sources (
+    turn_id INTEGER NOT NULL,
+    short_id INTEGER NOT NULL,
+    sources TEXT NOT NULL,        -- 同一条消息的文档按展示顺序记录来源指纹，不另存网址
+    PRIMARY KEY (turn_id, short_id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS drop_document_sources AFTER DELETE ON turns BEGIN
+    DELETE FROM document_sources WHERE turn_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS dm_memory_attached (
     turn_id INTEGER NOT NULL,     -- 频道里附上某人私信记忆的那条记录
     channel_id INTEGER NOT NULL,
@@ -56,7 +76,8 @@ CREATE TABLE IF NOT EXISTS usage (
     miss INTEGER NOT NULL DEFAULT 0,
     output INTEGER NOT NULL DEFAULT 0,
     reasoning INTEGER NOT NULL DEFAULT 0,
-    cost REAL NOT NULL DEFAULT 0
+    cost REAL NOT NULL DEFAULT 0,
+    estimated INTEGER NOT NULL DEFAULT 0  -- 用量含估算，和回复、失败等处理结果独立
 );
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage (day, guild_id, channel_id);
 CREATE INDEX IF NOT EXISTS idx_usage_day_channel ON usage (day, channel_id);
