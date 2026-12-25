@@ -8,6 +8,8 @@ use dsbot::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+mod reference;
+
 fn snapshot(m: IncomingMessage) -> Value {
     fn file(f: &FileAttachment) -> Value {
         json!({"filename":f.filename,"content_type":f.content_type,"size":f.size,"fetch":f.fetch.is_some()})
@@ -32,17 +34,12 @@ fn snapshot(m: IncomingMessage) -> Value {
 }
 
 #[test]
-fn python_reference() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = std::env::var_os("DSBOT_INCOMING_CASES") else {
-        return Ok(());
-    };
-    let data: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+fn incoming_messages_match_the_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let data = reference::load("incoming");
     let aliases = aliases(data["aliases"].as_str().unwrap());
-    assert_eq!(json!(aliases), data["expected"]);
     let http = HttpClient::new()?;
     let own_ids = HashSet::from([400]);
-    let cases = data["cases"].as_array().unwrap();
-    for case in cases {
+    let cases = reference::recompute(&data["cases"], |case| {
         let ctx = Context {
             http: &http,
             bot_id: 999,
@@ -52,16 +49,11 @@ fn python_reference() -> Result<(), Box<dyn std::error::Error>> {
             aliases: &aliases,
             dm_guild: case[0]["guild_id"].is_null().then_some(1),
         };
-        assert_eq!(
-            snapshot(convert(&case[0], &ctx).unwrap()),
-            case[1],
-            "消息 {}",
-            case[0]
-        );
-    }
-    println!(
-        "{} 组 Discord 消息、点名、引用、预览和附件转换一致",
-        cases.len()
+        json!([case[0], snapshot(convert(&case[0], &ctx).unwrap())])
+    });
+    reference::settle(
+        "incoming",
+        json!({"aliases": data["aliases"], "expected": aliases, "cases": cases}),
     );
     Ok(())
 }

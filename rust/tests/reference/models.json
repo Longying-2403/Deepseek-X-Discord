@@ -1,0 +1,32 @@
+{
+"files": [
+[null,{"kind":"","text":"","detail":"","error":"解析失败","images":[],"transient":false,"truncated":false}],
+[["无效"],{"kind":"","text":"","detail":"","error":"解析失败","images":[],"transient":false,"truncated":false}],
+[{},{"kind":"","text":"","detail":"","error":"","images":[],"transient":false,"truncated":false}],
+[{"kind":"文本","text":"一行\n🐟","truncated":true},{"kind":"文本","text":"一行\n🐟","detail":"","error":"","images":[],"transient":false,"truncated":true}],
+[{"error":"下载失败","transient":true},{"kind":"","text":"","detail":"","error":"下载失败","images":[],"transient":true,"truncated":false}],
+[{"kind":"PDF","detail":"共 3 页","images":["data:image/png;base64,AA==",3,"data:text/plain,xx","https://example.org/","data:image/jpeg;base64,AQ=="]},{"kind":"PDF","text":"","detail":"共 3 页","error":"","images":["data:image/png;base64,AA==","data:image/jpeg;base64,AQ=="],"transient":false,"truncated":false}],
+[{"kind":0,"text":123,"detail":true,"error":null,"transient":[],"truncated":"0"},{"kind":"","text":"123","detail":"True","error":"","images":[],"transient":false,"truncated":true}],
+[{"kind":"","images":null,"transient":{"retry":1},"truncated":0.0},{"kind":"","text":"","detail":"","error":"","images":[],"transient":true,"truncated":false}]
+],
+"pictures": [
+["image/png","image.png"],
+["image/jpeg","image.jpg"],
+["image/gif","image.gif"],
+["image/webp","image.webp"],
+["image/bmp","image.png"],
+["IMAGE/JPEG","image.png"],
+["","image.png"]
+],
+"addressed": [
+[false,false,false,false],
+[false,false,true,true],
+[false,true,false,true],
+[false,true,true,true],
+[true,false,false,false],
+[true,false,true,false],
+[true,true,false,false],
+[true,true,true,false]
+],
+"defaults": {"info":{"guild_name":"","channel_name":"","bot_name":"","emojis":[],"stickers":[],"dm_with":null,"dm_user":null},"place":{"guild_id":0,"name":"","parent_id":null,"category_id":null,"public":false,"private_thread":false,"dm":false},"doc":{"label":"","filename":"","result":{"kind":"","text":"","detail":"","error":"","images":[],"transient":false,"truncated":false},"source":"文件"},"image_kind":"image","link":{"url":"","title":null,"site":null,"preview_image":false},"result":{"title":"","result":{"kind":"","text":"","detail":"","error":"","images":[],"transient":false,"truncated":false},"paid":0},"search":{"summary":"","sources":[],"usage":{"prompt_tokens":0,"hit":0,"miss":0,"output":0,"reasoning":0,"estimated":false},"provider":"","paid":0},"usage":{"prompt_tokens":0,"hit":0,"miss":0,"output":0,"reasoning":0,"estimated":false}}
+}

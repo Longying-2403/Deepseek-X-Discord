@@ -1,4 +1,6 @@
-//! Python 先造临时数据库，Rust 只读核对后接管并恢复，再交回 Python 逐表检查。
+//! 接手 Python 版留下的数据库。`reference/databases` 里是 Python 版建的三个库：
+//! `before` 停在一次没做完的退组和一条没发完的提醒，`after` 是 Python 版自己恢复、又写了几笔以后的样子，
+//! `legacy` 是更早的旧格式。Rust 版接手以后，每张表都要和 `after` 一样。
 use dsbot::{
     config::AppConfig,
     models::Usage,
@@ -7,21 +9,73 @@ use dsbot::{
         CardStore, MemoryStore, Store, chat::Assignment, reminders::Reminder, usage::UsageRecord,
     },
 };
+use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const RAW: &str = " { \"actions\": [{\"type\":\"reply\",\"messages\":[\"保留原文🐟\"]}] } \n";
+
+fn script(set: &str, name: &str) -> Test<String> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/databases");
+    Ok(std::fs::read_to_string(
+        folder.join(set).join(format!("{name}.sql")),
+    )?)
+}
+
+/// 照着 SQL 建出三个库的文件，依次是聊天、人设卡、记忆。
+fn restore(folder: &Path, set: &str, journal: &str) -> Test<[PathBuf; 3]> {
+    let mut paths = [(); 3].map(|_| PathBuf::new());
+    for (path, name) in paths.iter_mut().zip(["chat", "cards", "memory"]) {
+        *path = folder.join(format!("{set}-{name}.sqlite3"));
+        let db = Connection::open(&path)?;
+        db.pragma_update(None, "journal_mode", journal)?;
+        db.execute_batch(&script(set, name)?)?;
+    }
+    Ok(paths)
+}
+
+/// 每张表的全部内容，不管行的先后。
+fn tables(db: &Connection) -> Test<BTreeMap<String, Vec<String>>> {
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all = BTreeMap::new();
+    for table in names {
+        let mut query = db.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let columns: Vec<_> = query.column_names().iter().map(|c| c.to_string()).collect();
+        let mut rows = query.query([])?;
+        let mut lines = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut line = Vec::new();
+            for (i, column) in columns.iter().enumerate() {
+                line.push(match row.get_ref(i)? {
+                    // 提醒对象存成 JSON，两版的空格写法不同
+                    ValueRef::Text(raw) if column == "targets" => {
+                        serde_json::from_slice::<Value>(raw)?.to_string()
+                    }
+                    ValueRef::Text(raw) => format!("{:?}", std::str::from_utf8(raw)?),
+                    ValueRef::Integer(n) => (n as f64).to_string(),
+                    other => format!("{other:?}").replace("Real(", "").replace(')', ""),
+                });
+            }
+            lines.push(line.join(" | "));
+        }
+        lines.sort();
+        all.insert(table, lines);
+    }
+    Ok(all)
+}
 
 #[test]
-fn python_sqlite_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(dir) = std::env::var_os("DSBOT_STORE_CASES") else {
-        return Ok(());
-    };
-    let dir = PathBuf::from(dir);
-    let data: Value = serde_json::from_slice(&std::fs::read(dir.join("cases.json"))?)?;
-    let raw = data["raw"].as_str().unwrap();
-    let source = dir.join("input");
-    let chat = source.join("chat.sqlite3");
-    let card = source.join("cards.sqlite3");
-    let mem = source.join("memory.sqlite3");
+fn databases_from_the_python_edition_are_recovered_and_upgraded() -> Test {
+    let raw = RAW;
+    let folder = tempfile::tempdir()?;
+    let [chat, card, mem] = restore(folder.path(), "before", "wal")?;
     let cfg = AppConfig::default();
     let day = "2025-01-03";
     {
@@ -39,7 +93,13 @@ fn python_sqlite_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(db.load_msg_origins(-1)?[&1], 202);
         assert_eq!(db.pending_scrub(-1)?, Some((true, false)));
         let history = db.load_conversation(100, 1)?;
-        assert_eq!(history.turns[0].content, data["blocks"]);
+        assert_eq!(
+            history.turns[0].content,
+            json!([
+                {"type":"text","text":"#1 甲：测试图片"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+            ])
+        );
         assert_eq!(history.turns[1].content, raw);
         assert_eq!(cards.get(-1, 12)?.unwrap().text, "新版");
         assert_eq!(memory.entries(-1)?.len(), 2);
@@ -131,9 +191,17 @@ fn python_sqlite_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         assert!(cards.shared()?);
         assert_eq!((again.withdrawn, again.scrubbed), (0, 0));
     }
-    let old = dir.join("legacy");
+    for (path, name) in [(&chat, "chat"), (&card, "cards"), (&mem, "memory")] {
+        let want = Connection::open_in_memory()?;
+        want.execute_batch(&script("after", name)?)?;
+        let (want, got) = (tables(&want)?, tables(&Connection::open(path)?)?);
+        assert!(want.keys().eq(got.keys()), "{name} 的表不一样");
+        for (table, rows) in &want {
+            assert_eq!(rows, &got[table], "{name}.{table}");
+        }
+    }
+    let [path, old_cards, old_memory] = restore(folder.path(), "legacy", "delete")?;
     {
-        let path = old.join("chat.sqlite3");
         let readonly = Store::open_read_only(&path)?;
         assert_eq!(
             readonly.connection().query_row(
@@ -159,7 +227,8 @@ fn python_sqlite_round_trip() -> Result<(), Box<dyn std::error::Error>> {
             40.,
             None,
         )?;
-        let cards = CardStore::open(&old.join("cards.sqlite3"))?;
+        assert_eq!(db.load_msgmap(5)?, BTreeMap::from([(3, 333), (9, 999)]));
+        let cards = CardStore::open(&old_cards)?;
         assert_eq!(
             cards
                 .connection()
@@ -167,13 +236,9 @@ fn python_sqlite_round_trip() -> Result<(), Box<dyn std::error::Error>> {
                     .get::<_, i64>(0))?,
             0
         );
-        let memory = MemoryStore::open(&old.join("memory.sqlite3"))?;
+        let memory = MemoryStore::open(&old_memory)?;
         assert_eq!(memory.get(1, 1)?.unwrap().origin, None);
         assert_eq!(memory.dm_get(11, 1)?.unwrap().shared_as, None);
     }
-    let fresh = dir.join("fresh");
-    Store::open(&fresh.join("chat.sqlite3"))?.set_dm_prompt(99, 1, "新库")?;
-    CardStore::open(&fresh.join("cards.sqlite3"))?.put(1, 99, "甲", "新卡", "chat", 20.)?;
-    MemoryStore::open(&fresh.join("memory.sqlite3"))?.add(1, "新记忆", "chat", 20., None)?;
     Ok(())
 }

@@ -4,7 +4,9 @@ use dsbot::textutil::{
     Said, clean_custom_emoji, clean_text, one_line, quote_tokens, quoted_cards, quotes_card,
     render_custom_emoji, touches_card, truncate, typing_delay, typing_delay_with_factor,
 };
-use serde::Deserialize;
+use serde_json::{Value, json};
+
+mod reference;
 
 #[test]
 fn whitespace_and_multibyte_boundaries() {
@@ -45,80 +47,47 @@ fn card_tokens_and_public_context() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
-#[derive(Deserialize)]
-struct Cases {
-    lookup: Vec<(String, String)>,
-    texts: Vec<TextCase>,
-    cards: Vec<CardCase>,
-}
-
-#[derive(Deserialize)]
-struct TextCase {
-    text: String,
-    limit: usize,
-    cps: f64,
-    factor: f64,
-    delay: f64,
-    clean: String,
-    rendered: String,
-    line: String,
-    truncated: String,
-    tokens: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct CardCase {
-    text: String,
-    cards: Vec<String>,
-    public: Vec<String>,
-    matches: Vec<String>,
-    touches: bool,
-}
-
 #[test]
-fn compare_python_text_and_cards() {
-    let Some(path) = std::env::var_os("DSBOT_TEXT_CASES") else {
-        return;
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(!cases.texts.is_empty() && !cases.cards.is_empty());
-    for (i, case) in cases.texts.iter().enumerate() {
-        let text = &case.text;
-        assert_eq!(clean_text(text), text, "text {i}");
-        assert_eq!(clean_custom_emoji(text), case.clean, "text {i}");
-        assert_eq!(
-            render_custom_emoji(text, &cases.lookup),
-            case.rendered,
-            "text {i}"
-        );
-        assert_eq!(one_line(text, case.limit), case.line, "text {i}");
-        assert_eq!(truncate(text, case.limit), case.truncated, "text {i}");
-        assert_eq!(quote_tokens(text), case.tokens, "text {i}");
-        let delay = typing_delay_with_factor(text, case.cps, 0.5, 30.0, case.factor);
-        assert!((delay - case.delay).abs() < 1e-12, "text {i}");
-    }
-    for (i, case) in cases.cards.iter().enumerate() {
-        let cards: Vec<_> = case.cards.iter().map(String::as_str).collect();
-        let said = Said::new(|| &case.public);
-        assert_eq!(
-            quoted_cards(&case.text, &cards, &said),
-            case.matches,
-            "card {i}"
-        );
-        assert_eq!(
-            quotes_card(&case.text, &cards, &said),
-            !case.matches.is_empty(),
-            "card {i}"
-        );
-        assert_eq!(
-            touches_card(&case.text, &cards, &said),
-            case.touches,
-            "card {i}"
-        );
-    }
-    println!(
-        "{} 组文本和 {} 组人设卡一致",
-        cases.texts.len(),
-        cases.cards.len()
+fn text_and_cards_match_the_reference() {
+    let data = reference::load("text");
+    let lookup: Vec<(String, String)> = serde_json::from_value(data["lookup"].clone()).unwrap();
+    let list = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
+    let texts = reference::recompute(&data["texts"], |case| {
+        let text = case["text"].as_str().unwrap();
+        assert_eq!(clean_text(text), text);
+        let limit = case["limit"].as_u64().unwrap() as usize;
+        let (cps, factor) = (case["cps"].as_f64(), case["factor"].as_f64());
+        let delay = typing_delay_with_factor(text, cps.unwrap(), 0.5, 30., factor.unwrap());
+        json!({
+            "text": text,
+            "limit": limit,
+            "cps": case["cps"],
+            "factor": case["factor"],
+            "delay": delay,
+            "clean": clean_custom_emoji(text),
+            "rendered": render_custom_emoji(text, &lookup),
+            "line": one_line(text, limit),
+            "truncated": truncate(text, limit),
+            "tokens": quote_tokens(text),
+        })
+    });
+    let cards = reference::recompute(&data["cards"], |case| {
+        let text = case["text"].as_str().unwrap();
+        let (cards, public) = (list(&case["cards"]), list(&case["public"]));
+        let cards: Vec<_> = cards.iter().map(String::as_str).collect();
+        let said = Said::new(|| &public);
+        let matches = quoted_cards(text, &cards, &said);
+        assert_eq!(quotes_card(text, &cards, &said), !matches.is_empty());
+        json!({
+            "text": text,
+            "cards": cards,
+            "public": public,
+            "matches": matches,
+            "touches": touches_card(text, &cards, &said),
+        })
+    });
+    reference::settle(
+        "text",
+        json!({"lookup": lookup, "texts": texts, "cards": cards}),
     );
 }

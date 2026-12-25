@@ -1,7 +1,9 @@
 use dsbot::models::Usage;
 use dsbot::pricing::Pricing;
 use dsbot::quota::SlidingWindow;
-use serde::Deserialize;
+use serde_json::json;
+
+mod reference;
 
 #[test]
 fn peak_and_offpeak() {
@@ -26,76 +28,34 @@ fn peak_and_offpeak() {
     assert_eq!(pricing.fetch_cost(1000_u64), 0.75);
 }
 
-#[derive(Deserialize)]
-struct RateCases {
-    overrides: Pricing,
-    usage: Usage,
-    tokens: Vec<(f64, bool, f64)>,
-    tools: Vec<(i64, f64, f64)>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Step {
-    Allow {
-        key: u64,
-        limit: usize,
-        window: f64,
-        now: f64,
-        allowed: bool,
-    },
-    Prune {
-        window: f64,
-        now: f64,
-    },
-}
-
-#[derive(Deserialize)]
-struct Cases {
-    prices: Vec<RateCases>,
-    events: Vec<Step>,
-}
-
 #[test]
-fn compare_with_python() {
-    let Some(path) = std::env::var_os("DSBOT_RATES_CASES") else {
-        return;
-    };
-    let data = std::fs::read_to_string(path).unwrap();
-    let cases: Cases = serde_json::from_str(&data).unwrap();
-    assert!(!cases.prices.is_empty() && !cases.events.is_empty());
-    let mut checked = cases.events.len();
-    for case in cases.prices {
-        let p = case.overrides;
-        assert!(!case.tokens.is_empty() && !case.tools.is_empty());
-        checked += case.tokens.len() + case.tools.len();
-        for (ts, peak, cost) in case.tokens {
-            assert_eq!(p.is_peak(ts), peak, "时间 {ts}");
-            assert_eq!(p.cost(&case.usage, ts), cost, "时间 {ts}");
-        }
-        for (calls, search, fetch) in case.tools {
-            assert_eq!(p.search_cost(calls), search);
-            assert_eq!(p.fetch_cost(calls), fetch);
-        }
-    }
+fn rates_match_the_reference() {
+    let data = reference::load("rates");
+    let prices = reference::recompute(&data["prices"], |case| {
+        let p: Pricing = serde_json::from_value(case["overrides"].clone()).unwrap();
+        let usage: Usage = serde_json::from_value(case["usage"].clone()).unwrap();
+        let tokens = reference::recompute(&case["tokens"], |row| {
+            let ts = row[0].as_f64().unwrap();
+            json!([ts, p.is_peak(ts), p.cost(&usage, ts)])
+        });
+        let tools = reference::recompute(&case["tools"], |row| {
+            let calls = row[0].as_i64().unwrap();
+            json!([calls, p.search_cost(calls), p.fetch_cost(calls)])
+        });
+        json!({"overrides": case["overrides"], "usage": usage, "tokens": tokens, "tools": tools})
+    });
     let mut limiter = SlidingWindow::default();
-    for step in cases.events {
-        match step {
-            Step::Allow {
-                key,
-                limit,
-                window,
-                now,
-                allowed,
-            } => {
-                assert_eq!(
-                    limiter.allow(key, limit, window, now),
-                    allowed,
-                    "用户 {key} 时间 {now}"
-                );
-            }
-            Step::Prune { window, now } => limiter.prune(window, now),
-        }
-    }
-    println!("{checked} 条限速及计价样例一致");
+    let events = reference::recompute(&data["events"], |step| {
+        let (window, now) = (step["window"].as_f64(), step["now"].as_f64());
+        let (window, now) = (window.unwrap(), now.unwrap());
+        let Some(key) = step["key"].as_u64() else {
+            limiter.prune(window, now);
+            return step.clone();
+        };
+        let limit = step["limit"].as_u64().unwrap() as usize;
+        let mut step = step.clone();
+        step["allowed"] = json!(limiter.allow(key, limit, window, now));
+        step
+    });
+    reference::settle("rates", json!({"prices": prices, "events": events}));
 }

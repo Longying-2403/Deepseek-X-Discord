@@ -8,12 +8,13 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    error::Error,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+mod reference;
 
 #[derive(Default)]
 struct Fake {
@@ -89,79 +90,56 @@ impl Http for Fake {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn python_reference() -> Result<(), Box<dyn Error>> {
-    let Some(path) = std::env::var_os("DSBOT_WEB_CASES") else {
-        return Ok(());
-    };
-    let data: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let rows = |key: &str| data[key].as_array().unwrap();
-    for r in rows("urls") {
-        let url = r[0].as_str().unwrap();
-        assert_eq!(
-            json!([
-                url,
-                web::openable(url),
-                web::tweet_id(url),
-                web::site_name(url)
-            ]),
-            *r
-        );
-    }
-    for r in rows("found") {
-        assert_eq!(
-            json!(web::find_urls(
-                r[0].as_str().unwrap(),
-                web::MAX_LINKS_PER_MESSAGE
-            )),
-            r[1]
-        );
-    }
-    for r in rows("posts") {
-        assert_eq!(json!(web::format_tweet(&r[0], "UTC")), r[1]);
-        assert_eq!(json!(web::tweet_photos(&r[0])), r[2]);
-    }
-    for r in rows("markdown") {
-        let (text, cut) = web::tidy_markdown(
-            r[0].as_str().unwrap(),
-            serde_json::from_value(r[1].clone())?,
-        );
-        assert_eq!(text, r[2]);
-        assert_eq!(cut, r[3]);
-        assert_eq!(web::page_title(&text), r[4]);
-    }
-    for r in rows("search") {
-        let (hits, charged) = web::parse_hits(&r[0])?;
-        let (summary, used) = web::format_hits(&hits, r[1].as_u64().unwrap() as usize, "UTC");
-        assert_eq!(summary, r[2]);
-        assert_eq!(used.len(), r[3]);
-        assert_eq!(charged, r[4]);
-    }
-    for r in rows("images") {
-        assert_eq!(json!(web::parse_images(&r[0])), r[1]);
-    }
-    for r in rows("flows") {
-        let kind = r[0].as_str().unwrap();
-        let pay = r[1].as_bool().unwrap();
-        let http = Fake::new(serde_json::from_value(r[2].clone())?);
+async fn links_and_search_match_the_reference() {
+    let data = reference::load("web");
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    let urls = reference::recompute(&data["urls"], |row| {
+        let url = &text(&row[0]);
+        let (tweet, site) = (web::tweet_id(url), web::site_name(url));
+        json!([url, web::openable(url), tweet, site])
+    });
+    let found = reference::recompute(&data["found"], |row| {
+        let links = web::find_urls(&text(&row[0]), web::MAX_LINKS_PER_MESSAGE);
+        json!([row[0], links])
+    });
+    let posts = reference::recompute(&data["posts"], |row| {
+        let post = web::format_tweet(&row[0], "UTC");
+        json!([row[0], post, web::tweet_photos(&row[0])])
+    });
+    let markdown = reference::recompute(&data["markdown"], |row| {
+        let limit = serde_json::from_value(row[1].clone()).unwrap();
+        let (tidy, cut) = web::tidy_markdown(&text(&row[0]), limit);
+        let title = web::page_title(&tidy);
+        json!([row[0], row[1], tidy, cut, title])
+    });
+    let search = reference::recompute(&data["search"], |row| {
+        let (hits, charged) = web::parse_hits(&row[0]).unwrap();
+        let (summary, used) = web::format_hits(&hits, row[1].as_u64().unwrap() as usize, "UTC");
+        json!([row[0], row[1], summary, used.len(), charged])
+    });
+    let images = reference::recompute(&data["images"], |row| {
+        json!([row[0], web::parse_images(&row[0])])
+    });
+    // 按顺序换用的接口、每次发出的请求和算了几次钱
+    let mut flows = Vec::new();
+    for row in data["flows"].as_array().unwrap() {
+        let (kind, pay) = (text(&row[0]), row[1] == true);
+        let http = Fake::new(serde_json::from_value(row[2].clone()).unwrap());
         let count = Arc::new(AtomicU64::new(0));
         let web = http.web().metered(count.clone());
         let result = if kind == "search" {
-            json!(web.search("书店", 200, pay).await?)
+            json!(web.search("书店", 200, pay).await.unwrap())
         } else {
-            json!(web.read(kind, 100, None, pay).await)
+            json!(web.read(&kind, 100, None, pay).await)
         };
-        assert_eq!(Value::Array(http.calls.take()), r[3]);
-        assert_eq!(result, r[4]);
-        assert_eq!(count.load(Ordering::Relaxed), r[4]["paid"]);
+        assert_eq!(count.load(Ordering::Relaxed), result["paid"]);
+        flows.push(json!([kind, pay, row[2], http.calls.take(), result]));
     }
-    let n = data
-        .as_object()
-        .unwrap()
-        .values()
-        .map(|v| v.as_array().unwrap().len())
-        .sum::<usize>();
-    println!("{n} 组链接、X、网页、搜索、图片和计费降级一致");
-    Ok(())
+    reference::settle(
+        "web",
+        json!({"urls": urls, "found": found, "posts": posts, "markdown": markdown,
+            "search": search, "images": images, "flows": flows}),
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

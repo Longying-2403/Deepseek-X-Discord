@@ -3,9 +3,10 @@ use dsbot::actions::{
     parse_actions, parse_response, reply_messages, salvage_response,
 };
 use dsbot::memory::{MemoryOp, coerce_flag, coerce_no, parse_memory_op};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::borrow::Cow;
+
+mod reference;
 
 #[test]
 fn parse_failure_and_deliberate_silence_are_different() {
@@ -184,61 +185,14 @@ fn reminder_prefers_relative_time_and_deduplicates_names() {
         [Action::Remind {op:ReminderOp::Add {minutes: Some(15.0), at:None, who, dm:true, ..}, ..}] if who == &["甲","乙"]));
 }
 
-#[derive(Deserialize)]
-struct Case {
-    raw: String,
-    kinds: Vec<String>,
-    stored: Option<String>,
-    dump: String,
-    mentions: [bool; 4],
-    desktop: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-struct Cut {
-    raw: String,
-    complete: bool,
-    stored: Option<String>,
-    kinds: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Reference {
-    parsed: Vec<Case>,
-    cut: Vec<Cut>,
-}
-
 #[test]
-fn python_reference() {
-    let Some(path) = std::env::var_os("DSBOT_ACTIONS_CASES") else {
-        return;
-    };
-    let all: Reference = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let cases = all.parsed;
-    assert!(!cases.is_empty() && all.cut.len() > 500);
-    for (i, case) in all.cut.iter().enumerate() {
-        assert_eq!(complete_response(&case.raw), case.complete, "完整性 {i}");
-        let (actions, stored) = salvage_response(&case.raw).unzip();
-        assert_eq!(stored, case.stored, "截断 {i}：{}", case.raw);
-        let kinds: Vec<_> = actions.iter().flatten().map(Action::kind).collect();
-        assert_eq!(kinds, case.kinds, "截断后的动作 {i}");
-    }
-    for (i, case) in cases.iter().enumerate() {
-        let (actions, stored) = parse_response(&case.raw);
-        assert_eq!(
-            parse_actions(&case.raw).1,
-            case.stored.is_some(),
-            "解析结果 {i}"
-        );
-        assert_eq!(
-            actions.iter().map(Action::kind).collect::<Vec<_>>(),
-            case.kinds,
-            "动作 {i}"
-        );
-        assert_eq!(stored.as_deref(), case.stored.as_deref(), "历史 {i}");
-        assert_eq!(dump_actions(&actions), case.dump, "规范 JSON {i}");
-        let mentions = ["card", "who", "recall", "memory"].map(|k| mentions_kinds(&case.raw, &[k]));
-        assert_eq!(mentions, case.mentions, "隐私清理 {i}");
+fn parsing_matches_the_reference() {
+    let data = reference::load("actions");
+    let kinds = |actions: &[Action]| actions.iter().map(Action::kind).collect::<Vec<_>>();
+    let parsed = reference::recompute(&data["parsed"], |row| {
+        let raw = row["raw"].as_str().unwrap();
+        let (actions, stored) = parse_response(raw);
+        assert_eq!(parse_actions(raw).1, stored.is_some(), "{raw}");
         let desktop: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -246,11 +200,26 @@ fn python_reference() {
                 _ => None,
             })
             .collect();
-        assert_eq!(desktop, case.desktop, "桌面操作 {i}");
-    }
-    println!(
-        "{} 组动作与历史、{} 个截断位置逐项一致",
-        cases.len(),
-        all.cut.len()
-    );
+        let mentions = ["card", "who", "recall", "memory"].map(|k| mentions_kinds(raw, &[k]));
+        json!({
+            "raw": raw,
+            "kinds": kinds(&actions),
+            "stored": stored,
+            "dump": dump_actions(&actions),
+            "mentions": mentions,
+            "desktop": desktop,
+        })
+    });
+    // 一份完整的回答在每个位置断开，看还能救回什么
+    let cut = reference::recompute(&data["cut"], |row| {
+        let raw = row["raw"].as_str().unwrap();
+        let (actions, stored) = salvage_response(raw).unzip();
+        json!({
+            "raw": raw,
+            "complete": complete_response(raw),
+            "stored": stored,
+            "kinds": kinds(&actions.unwrap_or_default()),
+        })
+    });
+    reference::settle("actions", json!({"parsed": parsed, "cut": cut}));
 }

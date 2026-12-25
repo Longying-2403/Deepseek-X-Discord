@@ -10,8 +10,9 @@ use dsbot::{
     render::{RoundOptions, neutralize_record, render_round},
     settings::{Context, Scope, Settings},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
+
+mod reference;
 
 #[test]
 fn append_preserves_multimodal_history_and_raw_assistant() {
@@ -61,19 +62,10 @@ fn invalid_responses_do_not_expose_content_or_discard_billing() {
     assert!(fallback.miss > 0);
 }
 
-#[derive(Deserialize)]
-struct Cases {
-    requests: Vec<(RequestOptions, Value, Usage)>,
-    messages: Vec<ChatMessage>,
-    responses: Vec<(Value, Option<Value>, Usage)>,
-    config: String,
-    assistant: String,
-    preference: String,
-    dialogues: [[Value; 2]; 2],
-}
-
-fn check_dialogue(cases: &Cases, private: bool) {
-    let cfg = AppConfig::from_toml(&cases.config).unwrap();
+/// 连着两轮对话发出去的完整请求，第二轮要原样带上第一轮。
+fn dialogue(data: &Value, private: bool) -> Vec<Value> {
+    let text = |key: &str| data[key].as_str().unwrap();
+    let cfg = AppConfig::from_toml(text("config")).unwrap();
     let mut settings = Settings::new(&cfg.defaults);
     settings
         .set(Scope::Guild(42), "persona", &json!("服务器人设"))
@@ -95,15 +87,15 @@ fn check_dialogue(cases: &Cases, private: bool) {
         name: "小D".into(),
         persona: view.get("persona").unwrap().as_str().unwrap().to_owned(),
         dm_with: private.then(|| "甲".into()),
-        dm_prompt: neutralize_record(&cases.preference),
+        dm_prompt: neutralize_record(text("preference")),
         ..Default::default()
     });
     assert_eq!(system.contains("测试偏好"), private);
     let thinking = serde_json::from_value(view.get("mention_thinking").unwrap().clone()).unwrap();
     let options = RequestOptions::for_chat(42, thinking, &cfg.engine);
-    let expected = &cases.dialogues[usize::from(private)];
     let mut history = Vec::new();
-    for (index, text) in ["早上好", "刚才说了什么？"].into_iter().enumerate() {
+    let mut requests = Vec::new();
+    for (index, said) in ["早上好", "刚才说了什么？"].into_iter().enumerate() {
         let sid = index as i32 + 1;
         let message = IncomingMessage {
             message_id: sid as u64,
@@ -111,7 +103,7 @@ fn check_dialogue(cases: &Cases, private: bool) {
             guild_id: 42,
             author_id: 11,
             author_name: "甲".into(),
-            text: text.into(),
+            text: said.into(),
             mentions_bot: true,
             private,
             ..Default::default()
@@ -128,40 +120,45 @@ fn check_dialogue(cases: &Cases, private: bool) {
         )
         .unwrap();
         let messages = build_messages(&system, history.iter().cloned(), content);
-        let request = json!(build_payload(&cfg.deepseek.model, &messages, &options));
-        assert!(
-            request == expected[index],
-            "第 {sid} 轮完整请求不一致，私信={private}"
-        );
-        if sid == 1 {
-            history.push(messages.into_iter().last().unwrap());
-            let raw = parse_response(&cases.assistant).1.unwrap();
-            history.push(ChatMessage::new(Role::Assistant, raw.into_owned()));
-        }
+        requests.push(json!(build_payload(
+            &cfg.deepseek.model,
+            &messages,
+            &options
+        )));
+        history.push(messages.into_iter().last().unwrap());
+        let raw = parse_response(text("assistant")).1.unwrap();
+        history.push(ChatMessage::new(Role::Assistant, raw.into_owned()));
     }
+    requests
 }
 
 #[test]
-fn python_reference() {
-    let Some(path) = std::env::var_os("DSBOT_LLM_CASES") else {
-        return;
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    for (options, expected, usage) in &cases.requests {
-        let n = expected["messages"].as_array().unwrap().len();
-        let messages = &cases.messages[..n];
-        assert_eq!(json!(build_payload("test", messages, options)), *expected);
-        assert_eq!(estimate_usage(messages, options.max_tokens), *usage);
-    }
-    for (data, expected, usage) in &cases.responses {
-        let actual = parse_completion(data).ok().map(|c| json!({
-            "content":c.content, "reasoning":c.reasoning, "finish_reason":c.finish_reason, "usage":c.usage
-        }));
-        assert_eq!(&actual, expected);
-        assert_eq!(billed_usage(data, &cases.messages, Some(123)), *usage);
-    }
-    check_dialogue(&cases, false);
-    check_dialogue(&cases, true);
-    let count = cases.requests.len() + cases.responses.len() + cases.dialogues.len();
-    println!("{count} 组请求、响应、用量与连续两轮对话一致");
+fn requests_match_the_reference() {
+    let data = reference::load("llm");
+    let all: Vec<ChatMessage> = serde_json::from_value(data["messages"].clone()).unwrap();
+    let requests = reference::recompute(&data["requests"], |row| {
+        let options: RequestOptions = serde_json::from_value(row[0].clone()).unwrap();
+        let messages = &all[..row[1]["messages"].as_array().unwrap().len()];
+        json!([
+            row[0],
+            build_payload("test", messages, &options),
+            estimate_usage(messages, options.max_tokens)
+        ])
+    });
+    let responses = reference::recompute(&data["responses"], |row| {
+        let parsed = parse_completion(&row[0]).ok().map(|c| {
+            json!({
+                "content": c.content,
+                "reasoning": c.reasoning,
+                "usage": c.usage,
+                "finish_reason": c.finish_reason,
+            })
+        });
+        json!([row[0], parsed, billed_usage(&row[0], &all, Some(123))])
+    });
+    let mut actual = data.clone();
+    actual["requests"] = requests;
+    actual["responses"] = responses;
+    actual["dialogues"] = json!([dialogue(&data, false), dialogue(&data, true)]);
+    reference::settle("llm", actual);
 }

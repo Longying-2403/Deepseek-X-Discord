@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use dsbot::models::*;
-use serde::Deserialize;
 use serde_json::{Value, json};
+
+mod reference;
 
 #[test]
 fn attachment_download_is_lazy_and_not_part_of_equality() {
@@ -35,16 +36,8 @@ fn files_keep_only_embedded_images() {
     assert_eq!(FileText::from_dict(&Value::Null).error, "解析失败");
 }
 
-#[derive(Deserialize)]
-struct Cases {
-    files: Vec<(Value, Value)>,
-    pictures: Vec<(String, String)>,
-    addressed: Vec<(bool, bool, bool, bool)>,
-    defaults: Value,
-}
-
 #[test]
-fn message_rules_and_python_examples() {
+fn only_people_who_mention_or_reply_to_the_bot_address_it() {
     let mut msg = IncomingMessage {
         reply_to_bot: true,
         ..IncomingMessage::default()
@@ -53,53 +46,45 @@ fn message_rules_and_python_examples() {
     msg.is_bot = true;
     msg.mentions_bot = true;
     assert!(!msg.addressed());
-    assert!(!ChannelPlace::default().public);
-    assert_eq!(Picture::default().filename(), "image.png");
-    let usage: Usage = serde_json::from_value(json!({"hit": 17})).unwrap();
-    assert_eq!(
-        usage,
-        Usage {
-            hit: 17,
-            ..Usage::default()
-        }
-    );
+}
 
-    let Some(path) = std::env::var_os("DSBOT_MODELS_CASES") else {
-        return;
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(!cases.files.is_empty() && !cases.pictures.is_empty());
-    assert_eq!(cases.addressed.len(), 8);
-    for (data, expected) in cases.files {
-        assert_eq!(json!(FileText::from_dict(&data)), expected, "{data}");
-    }
-    for (mime, expected) in cases.pictures {
+#[test]
+fn models_match_the_reference() {
+    let data = reference::load("models");
+    let files = reference::recompute(&data["files"], |row| {
+        json!([row[0], FileText::from_dict(&row[0])])
+    });
+    let pictures = reference::recompute(&data["pictures"], |row| {
         let picture = Picture {
-            mime,
+            mime: row[0].as_str().unwrap().into(),
             ..Picture::default()
         };
-        assert_eq!(picture.filename(), expected);
-    }
-    for (is_bot, mentions_bot, reply_to_bot, expected) in cases.addressed {
+        json!([row[0], picture.filename()])
+    });
+    let addressed = reference::recompute(&data["addressed"], |row| {
         let input = IncomingMessage {
-            is_bot,
-            mentions_bot,
-            reply_to_bot,
+            is_bot: row[0] == true,
+            mentions_bot: row[1] == true,
+            reply_to_bot: row[2] == true,
             ..IncomingMessage::default()
         };
-        assert_eq!(input.addressed(), expected);
-    }
-    assert_eq!(
-        json!({
-            "info": ChannelInfo::default(),
-            "place": ChannelPlace::default(),
-            "doc": DocBlock::default(),
-            "image_kind": ImageAttachment::default().kind,
-            "link": LinkRef::default(),
-            "result": LinkResult::default(),
-            "search": SearchResult::default(),
-            "usage": Usage::default(),
-        }),
-        cases.defaults
+        json!([row[0], row[1], row[2], input.addressed()])
+    });
+    let defaults = json!({
+        "info": ChannelInfo::default(),
+        "place": ChannelPlace::default(),
+        "doc": DocBlock::default(),
+        "image_kind": ImageAttachment::default().kind,
+        "link": LinkRef::default(),
+        "result": LinkResult::default(),
+        "search": SearchResult::default(),
+        "usage": Usage::default(),
+    });
+    assert_eq!(Picture::default().filename(), "image.png");
+    let usage: Usage = serde_json::from_value(json!({"hit": 17})).unwrap();
+    assert_eq!((usage.hit, usage.miss, usage.estimated), (17, 0, false));
+    reference::settle(
+        "models",
+        json!({"files": files, "pictures": pictures, "addressed": addressed, "defaults": defaults}),
     );
 }

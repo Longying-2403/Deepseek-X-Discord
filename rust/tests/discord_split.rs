@@ -1,32 +1,17 @@
 use dsbot::textutil::{DISCORD_LIMIT, split_for_discord};
-use serde::Deserialize;
+use serde_json::json;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Case {
-    name: String,
-    text: String,
-    limit: Option<usize>,
-    expected: Vec<String>,
-}
-
-fn check_cases(json: &str) {
-    let cases: Vec<Case> = serde_json::from_str(json).expect("无法读取分段样例");
-    assert!(!cases.is_empty());
-    for case in &cases {
-        let parts = split_for_discord(&case.text, case.limit.unwrap_or(DISCORD_LIMIT));
-        assert_eq!(parts, case.expected, "样例 {}", case.name);
-    }
-    println!("{} 条分段样例一致", cases.len());
-}
+mod reference;
 
 #[test]
-fn shared_examples() {
-    check_cases(include_str!("../../tests/fixtures/discord_split.json"));
-    // 本地只装 Rust 也能测试。CI 额外提供由当前 Python 实现生成的完整回放。
-    if let Some(path) = std::env::var_os("DSBOT_SPLIT_CASES") {
-        check_cases(&std::fs::read_to_string(path).expect("无法读取 Python 分段结果"));
-    }
+fn split_messages_match_the_reference() {
+    let cases = reference::recompute(&reference::load("split"), |case| {
+        let limit = case["limit"].as_u64().map_or(DISCORD_LIMIT, |n| n as usize);
+        let mut case = case.clone();
+        case["expected"] = json!(split_for_discord(case["text"].as_str().unwrap(), limit));
+        case
+    });
+    reference::settle("split", cases);
 }
 
 #[test]

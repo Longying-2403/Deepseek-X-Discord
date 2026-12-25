@@ -1,11 +1,12 @@
 use dsbot::config::{
-    AppConfig, BUBBLE_LEVELS, Interval, Level, PRESETS, REACH_LEVELS, SPECS, builtin_defaults,
-    check_range, format_value, load_config, load_secrets, parse_guild_ids, parse_value, spec,
-    unknown_note,
+    AppConfig, SPECS, builtin_defaults, check_range, format_value, load_config, load_secrets,
+    parse_guild_ids, parse_value, spec, unknown_note,
 };
 use dsbot::settings::{Context, OverrideStore, Scope, Settings};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
+
+mod reference;
 
 #[test]
 fn file_defaults_unknown_and_retired_options() {
@@ -243,58 +244,8 @@ fn failed_writes_preserve_the_last_durable_state() {
     );
 }
 
-fn check_inputs(data: &Value) {
-    for row in data["configs"].as_array().unwrap() {
-        match AppConfig::from_toml(row["toml"].as_str().unwrap()) {
-            Ok(cfg) => {
-                assert_eq!(json!(cfg), row["config"]);
-                assert_eq!(json!(unknown_note(&cfg)), row["note"]);
-            }
-            // 旧版会在此错误中回显配置原文。部署日志只保留相同字段及修正提示。
-            Err(msg) if row["toml"] == "[bot]\nshared_cards='未知'" => {
-                assert_eq!(
-                    row["error"],
-                    "config.toml 里 [bot] shared_cards 只能填 true 或 false（现在是 '未知'）"
-                );
-                assert_eq!(
-                    msg,
-                    "config.toml 里 [bot] shared_cards 只能填 true 或 false"
-                );
-            }
-            Err(msg) => assert_eq!(msg, row["error"]),
-        }
-    }
-    for row in data["values"].as_array().unwrap() {
-        let s = spec(row[0].as_str().unwrap()).unwrap();
-        match parse_value(s, &row[1]) {
-            Ok(value) => {
-                assert_eq!(value, row[2], "{row}");
-                assert_eq!(format_value(s, &value), row[3], "{row}");
-            }
-            Err(msg) => assert_eq!(msg, row[4], "{row}"),
-        }
-    }
-    for row in data["envs"].as_array().unwrap() {
-        let env = serde_json::from_value(row[0].clone()).unwrap();
-        match load_secrets(Some(&env)) {
-            Ok(secrets) => {
-                assert!(secrets.discord_token == row[1]["discord_token"]);
-                assert!(secrets.deepseek_api_key == row[1]["deepseek_api_key"]);
-                assert_eq!(secrets.owner_id, row[1]["owner_id"]);
-                assert_eq!(
-                    json!(secrets.control_guild_ids),
-                    row[1]["control_guild_ids"]
-                );
-                assert!(json!(secrets.discord_proxy) == row[1]["discord_proxy"]);
-                assert!(json!(secrets.tavily_api_key) == row[1]["tavily_api_key"]);
-                assert!(json!(secrets.desktop_token) == row[1]["desktop_token"]);
-            }
-            Err(msg) => assert_eq!(msg, row[2]),
-        }
-    }
-}
-
-fn check_steps(data: &Value) {
+/// 同一个参数在各级先后改动，每一步之后读到的值、来源和存下的内容。
+fn replay(steps: &Value) -> Value {
     let mut settings = Settings::new(&builtin_defaults());
     let ctx = Context {
         guild_id: Some(1),
@@ -307,7 +258,7 @@ fn check_steps(data: &Value) {
         ..Context::default()
     };
     let key = "check_minutes";
-    for step in data["steps"].as_array().unwrap() {
+    reference::recompute(steps, |step| {
         let name = step["scope"].as_str().unwrap();
         let scope = Scope::from_parts(name, step["id"].as_u64().unwrap()).unwrap();
         if step["raw"].is_null() {
@@ -316,51 +267,58 @@ fn check_steps(data: &Value) {
             settings.set(scope, key, &step["raw"]).unwrap();
         }
         let view = settings.view(ctx);
-        assert_eq!(view.get(key), Some(&step["value"]));
-        assert_eq!(view.source(key), step["source"]);
-        assert_eq!(json!(view.origin(key).map(Scope::parts)), step["origin"]);
-        assert_eq!(settings.get(key, other), Some(&step["other_server"]));
-        assert_eq!(json!(settings.overrides(scope)), step["overrides"]);
-        assert_eq!(json!(settings.scoped(name, key)), step["scoped"]);
-    }
+        json!({
+            "scope": name,
+            "id": step["id"],
+            "raw": step["raw"],
+            "value": view.get(key),
+            "source": view.source(key),
+            "origin": view.origin(key).map(Scope::parts),
+            "other_server": settings.get(key, other),
+            "overrides": settings.overrides(scope),
+            "scoped": settings.scoped(name, key).into_iter().collect::<BTreeMap<_, _>>(),
+        })
+    })
 }
 
 #[test]
-fn python_reference() {
-    let Some(path) = std::env::var_os("DSBOT_CONFIG_CASES") else {
-        return;
-    };
-    let data: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    check_inputs(&data);
-    check_steps(&data);
-    let specs: Vec<_> = SPECS
-        .iter()
-        .map(|s| {
-            let level = match s.level {
-                Level::Admin => "admin",
-                Level::Owner => "owner",
-            };
-            json!([s.key, s.label, level, s.help])
-        })
-        .collect();
-    assert_eq!(json!(specs), data["specs"]);
-    assert_eq!(json!(PRESETS), data["presets"]);
-    assert_eq!(json!([1, 3, 5, 10, 720].map(check_range)), data["ranges"]);
-    for (name, levels) in [
-        ("bubble_levels", BUBBLE_LEVELS),
-        ("reach_levels", REACH_LEVELS),
-    ] {
-        let expected: Vec<(String, Interval)> = serde_json::from_value(data[name].clone()).unwrap();
-        assert_eq!(levels.len(), expected.len());
-        for (actual, (key, interval)) in levels.iter().zip(expected) {
-            assert_eq!(*actual, (key.as_str(), interval));
+fn settings_match_the_reference() {
+    let data = reference::load("config");
+    let configs = reference::recompute(&data["configs"], |row| {
+        let toml = row["toml"].as_str().unwrap();
+        match AppConfig::from_toml(toml) {
+            Ok(cfg) => json!({"toml": toml, "config": cfg, "note": unknown_note(&cfg)}),
+            Err(why) => json!({"toml": toml, "error": why}),
         }
-    }
-    let count: usize = data
-        .as_object()
-        .unwrap()
-        .values()
-        .map(|v| v.as_array().unwrap().len())
-        .sum();
-    println!("{count} 组配置、环境和设置对照一致");
+    });
+    let values = reference::recompute(&data["values"], |row| {
+        let s = spec(row[0].as_str().unwrap()).unwrap();
+        match parse_value(s, &row[1]) {
+            Ok(value) => json!([s.key, row[1], value, format_value(s, &value), null]),
+            Err(why) => json!([s.key, row[1], null, null, why]),
+        }
+    });
+    let envs = reference::recompute(&data["envs"], |row| {
+        let env = serde_json::from_value(row[0].clone()).unwrap();
+        match load_secrets(Some(&env)) {
+            Ok(s) => json!([row[0], {
+                "discord_token": s.discord_token,
+                "deepseek_api_key": s.deepseek_api_key,
+                "owner_id": s.owner_id,
+                "control_guild_ids": s.control_guild_ids,
+                "discord_proxy": s.discord_proxy,
+                "tavily_api_key": s.tavily_api_key,
+                "desktop_token": s.desktop_token,
+            }, null]),
+            Err(why) => json!([row[0], null, why]),
+        }
+    });
+    let ranges = reference::recompute(&data["ranges"], |row| {
+        json!(check_range(row[0].as_u64().unwrap() as usize))
+    });
+    let steps = replay(&data["steps"]);
+    reference::settle(
+        "config",
+        json!({"configs": configs, "values": values, "envs": envs, "steps": steps, "ranges": ranges}),
+    );
 }

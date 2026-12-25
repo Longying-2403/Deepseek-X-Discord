@@ -1,4 +1,4 @@
-//! 对照 Python 的 test_reminders 和 test_reminder_delivery。时钟固定，无真实网络。
+//! 提醒从设定到送达。时钟固定，无真实网络。
 use dsbot::{
     actions::{Action, parse_actions},
     config::AppConfig,
@@ -7,6 +7,8 @@ use dsbot::{
     store::{Store, reminders::ReminderScope},
 };
 use serde_json::{Value, json};
+
+mod reference;
 
 type Test = rusqlite::Result<()>;
 const NOW: f64 = 1_791_374_400.;
@@ -746,30 +748,11 @@ fn late_delivery_and_missed_history() -> Test {
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
-struct Flow {
-    fields: Value,
-    result: String,
+struct Flow<'a> {
+    fields: &'a Value,
+    result: &'a str,
     private: bool,
     delay: f64,
-    expected: Value,
-}
-
-#[derive(serde::Deserialize)]
-struct ClockCase(
-    Option<String>,
-    Option<f64>,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-);
-
-#[derive(serde::Deserialize)]
-struct Cases {
-    now: f64,
-    times: Vec<ClockCase>,
-    clean: Vec<(String, String)>,
-    flows: Vec<Flow>,
 }
 
 fn replay(c: &Flow) -> rusqlite::Result<Value> {
@@ -811,7 +794,7 @@ fn replay(c: &Flow) -> rusqlite::Result<Value> {
                         Destination::Dm(user) => (
                             "dm",
                             user,
-                            match c.result.as_str() {
+                            match c.result {
                                 "reject_dm" => Outcome::Rejected,
                                 "uncertain" => Outcome::Uncertain,
                                 _ => Outcome::Sent,
@@ -840,28 +823,37 @@ fn replay(c: &Flow) -> rusqlite::Result<Value> {
 }
 
 #[test]
-fn python_reference() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = std::env::var_os("DSBOT_REMINDERS_CASES") else {
-        return Ok(());
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path)?)?;
-    assert_eq!(cases.now, NOW);
-    assert!(!cases.times.is_empty() && !cases.clean.is_empty() && !cases.flows.is_empty());
-    let count = cases.times.len() + cases.clean.len() + cases.flows.len();
-    for ClockCase(at, minutes, expected, problem, description) in cases.times {
-        let due = parse_when(at.as_deref(), minutes, NOW, "UTC");
-        assert_eq!(due, expected);
-        assert_eq!(check_when(due, NOW).err(), problem.as_deref());
-        assert_eq!(due.map(|ts| when_text(ts, NOW, "UTC")), description);
-    }
-    for (text, expected) in cases.clean {
-        assert_eq!(clean(&text, 200), expected);
-    }
-    for flow in cases.flows {
-        assert_eq!(replay(&flow)?, flow.expected, "{} 提醒流程", flow.result);
-    }
-    println!("{count} 组提醒时间、清理、确认、取消和到点投递一致");
-    Ok(())
+fn reminders_match_the_reference() {
+    let data = reference::load("reminders");
+    assert_eq!(data["now"], NOW);
+    let times = reference::recompute(&data["times"], |row| {
+        let due = parse_when(row[0].as_str(), row[1].as_f64(), NOW, "UTC");
+        let problem = check_when(due, NOW).err();
+        let text = due.map(|ts| when_text(ts, NOW, "UTC"));
+        json!([row[0], row[1], due, problem, text])
+    });
+    let clean = reference::recompute(&data["clean"], |row| {
+        json!([row[0], clean(row[0].as_str().unwrap(), 200)])
+    });
+    let flows = reference::recompute(&data["flows"], |row| {
+        let flow = Flow {
+            fields: &row["fields"],
+            result: row["result"].as_str().unwrap(),
+            private: row["private"].as_bool().unwrap(),
+            delay: row["delay"].as_f64().unwrap(),
+        };
+        json!({
+            "fields": flow.fields,
+            "private": flow.private,
+            "result": flow.result,
+            "delay": row["delay"],
+            "expected": replay(&flow).unwrap(),
+        })
+    });
+    reference::settle(
+        "reminders",
+        json!({"now": NOW, "times": times, "clean": clean, "flows": flows}),
+    );
 }
 
 #[test]

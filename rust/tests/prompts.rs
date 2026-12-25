@@ -1,6 +1,7 @@
 use dsbot::prompts::*;
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use serde_json::json;
+
+mod reference;
 
 #[test]
 fn substitution_does_not_reinterpret_replacement_text() {
@@ -67,57 +68,36 @@ fn review_schema_only_lists_enabled_actions() {
     assert!(review.contains(r#"{"cards": [], "dm_memory": []}"#));
 }
 
-#[derive(Deserialize)]
-struct Cases {
-    systems: Vec<(SystemPrompt, String)>,
-    reviews: Vec<(ReviewPrompt, String)>,
-    auxiliary: Vec<(String, BTreeMap<String, String>, String)>,
-}
-
-fn compare(family: &str, i: usize, got: &str, expected: &str) {
-    if got != expected {
-        // 只打印偏差位置，避免输出整份提示词。
-        let common = got
-            .chars()
-            .zip(expected.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        panic!("{family} 样例 {i} 从第 {} 个字符开始不一致", common + 1);
-    }
-}
-
 #[test]
-fn prompt_reference() {
-    let Some(path) = std::env::var_os("DSBOT_PROMPTS_CASES") else {
-        return;
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(!cases.systems.is_empty() && !cases.reviews.is_empty() && !cases.auxiliary.is_empty());
-    for (i, (input, expected)) in cases.systems.iter().enumerate() {
-        compare("系统提示词", i, &build_system_prompt(input), expected);
-    }
-    for (i, (input, expected)) in cases.reviews.iter().enumerate() {
-        compare("整理提示词", i, &build_review_prompt(input), expected);
-    }
-    for (i, (name, fields, expected)) in cases.auxiliary.iter().enumerate() {
-        let template = match name.as_str() {
+fn prompts_match_the_reference() {
+    let data = reference::load("prompts");
+    let systems = reference::recompute(&data["systems"], |row| {
+        let input: SystemPrompt = serde_json::from_value(row[0].clone()).unwrap();
+        json!([row[0], build_system_prompt(&input)])
+    });
+    let reviews = reference::recompute(&data["reviews"], |row| {
+        let input: ReviewPrompt = serde_json::from_value(row[0].clone()).unwrap();
+        json!([row[0], build_review_prompt(&input)])
+    });
+    let auxiliary = reference::recompute(&data["auxiliary"], |row| {
+        let template = match row[0].as_str().unwrap() {
             "SUMMARY_SYSTEM" => SUMMARY_SYSTEM,
             "BUBBLE_TOPICS_SYSTEM" => BUBBLE_TOPICS_SYSTEM,
             "REMIND_CONFIRM" => REMIND_CONFIRM,
             "GALLERY_HEAD" => GALLERY_HEAD,
             "MUSIC_NOW_AT" => MUSIC_NOW_AT,
-            _ => panic!("未登记的参考模板 {name}"),
+            name => panic!("未登记的参考模板 {name}"),
         };
-        let fields = fields
+        let fields: Vec<_> = row[1]
+            .as_object()
+            .unwrap()
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect::<Vec<_>>();
-        compare(name, i, &format_prompt(template, &fields), expected);
-    }
-    println!(
-        "{} 组系统、{} 组记忆整理、{} 组辅助提示词一致",
-        cases.systems.len(),
-        cases.reviews.len(),
-        cases.auxiliary.len()
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+            .collect();
+        json!([row[0], row[1], format_prompt(template, &fields)])
+    });
+    reference::settle(
+        "prompts",
+        json!({"systems": systems, "reviews": reviews, "auxiliary": auxiliary}),
     );
 }

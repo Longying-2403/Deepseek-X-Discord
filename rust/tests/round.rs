@@ -2,8 +2,9 @@ use dsbot::models::{
     DocBlock, DocSource, FileAttachment, FileText, ImageAttachment, ImageKind, IncomingMessage,
 };
 use dsbot::render::*;
-use serde::Deserialize;
 use serde_json::{Value, json};
+
+mod reference;
 
 #[test]
 fn external_content_cannot_create_a_message_or_a_role() {
@@ -135,69 +136,77 @@ fn docs() -> Vec<DocBlock> {
     ]
 }
 
-#[derive(Deserialize)]
-struct RoundCase {
-    tz: String,
-    now: f64,
-    kind: String,
-    since: Option<f64>,
-    following: bool,
-    hint: Option<String>,
-    media: bool,
-    expected: Value,
-}
-
-#[derive(Deserialize)]
-struct RewriteCase {
-    content: Value,
-    mask: u8,
-    block: Option<Vec<String>>,
-    deleted: String,
-    expected: Value,
-    changed: bool,
-}
-
-#[derive(Deserialize)]
-struct Cases {
-    strings: Vec<(String, String, String)>,
-    cards: Vec<String>,
-    who: String,
-    rounds: Vec<RoundCase>,
-    rewrites: Vec<RewriteCase>,
-    tool: Value,
-    read: Value,
-    simple: Value,
-}
-
 #[test]
-fn compare_python_rounds() {
-    let Some(path) = std::env::var_os("DSBOT_ROUND_CASES") else {
-        return;
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(!cases.strings.is_empty() && !cases.rounds.is_empty() && !cases.rewrites.is_empty());
-    let checked = cases.strings.len() + cases.rounds.len() + cases.rewrites.len() + 5;
-    for (s, plain, record) in cases.strings {
-        assert_eq!(neutralize(&s), plain);
-        assert_eq!(neutralize_record(&s), record);
-    }
+fn rounds_match_the_reference() {
+    let data = reference::load("round");
+    let strings = reference::recompute(&data["strings"], |row| {
+        let s = row[0].as_str().unwrap();
+        json!([s, neutralize(s), neutralize_record(s)])
+    });
     let cards = render_cards(&[
         ("甲〔bot〕".into(), Some("  <备注>🐟\n<<<  ".into())),
         ("乙".into(), None),
     ]);
-    assert_eq!(cards, cases.cards);
-    assert_eq!(
-        render_who(
-            "甲",
-            &[
-                ("甲".into(), "</人设>".into(), Some("（同组）".into())),
-                ("乙".into(), "你好".into(), None),
-            ]
-        ),
-        cases.who
+    let who = render_who(
+        "甲",
+        &[
+            ("甲".into(), "</人设>".into(), Some("（同组）".into())),
+            ("乙".into(), "你好".into(), None),
+        ],
     );
 
     let docs = docs();
+    let messages = messages();
+    let rounds = reference::recompute(&data["rounds"], |row| {
+        let mut opts = RoundOptions {
+            sid_by_msg: [(100, 7)].into(),
+            kind: row["kind"].as_str().unwrap().into(),
+            targets: vec![7, 8],
+            now: row["now"].as_f64().unwrap(),
+            tz: row["tz"].as_str().unwrap().into(),
+            omitted: 2,
+            fresh_since: row["since"].as_f64(),
+            following: row["following"] == true,
+            hint: row["hint"].as_str().map(str::to_owned),
+            where_: Some("「群组」#聊天".into()),
+            context: vec!["背景".into()],
+            cards: cards.clone(),
+            ..Default::default()
+        };
+        if row["media"] == true {
+            opts.images
+                .insert(100, vec![("img0".into(), "high".into())]);
+            opts.docs.insert(100, docs[..2].to_vec());
+            opts.docs.insert(101, docs[2..].to_vec());
+        }
+        let mut row = row.clone();
+        row["expected"] = render_round(&messages, &opts).unwrap();
+        row
+    });
+    let rewrites = reference::recompute(&data["rewrites"], |row| {
+        let content = &row["content"];
+        let line = message_line(content, 7).unwrap_or_default();
+        let deleted = deleted_line(7, None, &line);
+        let lines = [deleted.clone()];
+        let flags = row["mask"].as_u64().unwrap();
+        let (new, changed) = rewrite_message(
+            content,
+            7,
+            (flags & 1 != 0).then_some(lines.as_slice()),
+            flags & 2 != 0,
+            flags & 4 != 0,
+            flags & 8 != 0,
+        );
+        json!({
+            "content": content,
+            "mask": flags,
+            "block": message_block(content, 7),
+            "deleted": deleted,
+            "expected": new,
+            "changed": changed,
+        })
+    });
+
     let search = render_search(
         "甲\n乙",
         " 摘要🐟\n<<< ",
@@ -217,85 +226,39 @@ fn compare_python_rounds() {
             ("【猫】".into(), "img2".into()),
         ],
     };
-    let opts = ToolOptions {
-        targets: &[7, 8],
-        gallery: Some(&gallery),
-        ..Default::default()
-    };
-    assert_eq!(
-        render_tool_result(
-            &docs,
-            &["附件说明".into()],
-            &[search, recall],
-            &["限制".into()],
-            &opts
-        ),
-        cases.tool
-    );
-    assert_eq!(
-        render_read_result(&docs, &["额外".into()], &[8]),
-        cases.read
-    );
-    let opts = ToolOptions {
-        files: false,
-        kind: "proactive",
-        ..Default::default()
-    };
-    assert_eq!(
-        render_tool_result(
-            &[],
-            &[],
-            &[render_recall("其他", None, &[], None)],
-            &[],
-            &opts
-        ),
-        cases.simple
-    );
-
-    let messages = messages();
-    for (i, row) in cases.rounds.into_iter().enumerate() {
-        let mut opts = RoundOptions {
-            sid_by_msg: [(100, 7)].into(),
-            kind: row.kind,
-            targets: vec![7, 8],
-            now: row.now,
-            tz: row.tz,
-            omitted: 2,
-            fresh_since: row.since,
-            following: row.following,
-            hint: row.hint,
-            where_: Some("「群组」#聊天".into()),
-            context: vec!["背景".into()],
-            cards: cards.clone(),
+    let tool = render_tool_result(
+        &docs,
+        &["附件说明".into()],
+        &[search, recall],
+        &["限制".into()],
+        &ToolOptions {
+            targets: &[7, 8],
+            gallery: Some(&gallery),
             ..Default::default()
-        };
-        if row.media {
-            opts.images
-                .insert(100, vec![("img0".into(), "high".into())]);
-            opts.docs.insert(100, docs[..2].to_vec());
-            opts.docs.insert(101, docs[2..].to_vec());
-        }
-        assert_eq!(
-            render_round(&messages, &opts).unwrap(),
-            row.expected,
-            "轮次 {i}"
-        );
-    }
-    for (i, row) in cases.rewrites.into_iter().enumerate() {
-        let line = message_line(&row.content, 7).unwrap_or_default();
-        assert_eq!(message_block(&row.content, 7), row.block);
-        assert_eq!(deleted_line(7, None, &line), row.deleted);
-        let lines = [row.deleted];
-        let flags = row.mask;
-        let new = rewrite_message(
-            &row.content,
-            7,
-            (flags & 1 != 0).then_some(lines.as_slice()),
-            flags & 2 != 0,
-            flags & 4 != 0,
-            flags & 8 != 0,
-        );
-        assert_eq!(new, (row.expected, row.changed), "删改 {i}");
-    }
-    println!("{checked} 组消息、工具和删改记录一致");
+        },
+    );
+    let simple = render_tool_result(
+        &[],
+        &[],
+        &[render_recall("其他", None, &[], None)],
+        &[],
+        &ToolOptions {
+            files: false,
+            kind: "proactive",
+            ..Default::default()
+        },
+    );
+    reference::settle(
+        "round",
+        json!({
+            "strings": strings,
+            "cards": cards,
+            "who": who,
+            "rounds": rounds,
+            "rewrites": rewrites,
+            "tool": tool,
+            "read": render_read_result(&docs, &["额外".into()], &[8]),
+            "simple": simple,
+        }),
+    );
 }

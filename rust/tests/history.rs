@@ -3,8 +3,9 @@ use dsbot::{
     prompts::{CARDS_HEAD, MUSIC_IDLE},
     render::*,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
+
+mod reference;
 
 #[test]
 fn withdrawal_only_changes_the_matching_text_block() {
@@ -75,80 +76,47 @@ fn summary_excludes_card_and_private_payloads() {
     );
 }
 
-#[derive(Deserialize)]
-struct UserCase {
-    value: Value,
-    own: String,
-    text: String,
-    tokens: u64,
-    dm: bool,
-    removed: Value,
-    local: Value,
-    shared: Value,
-    recents: Value,
-    labeled: Value,
-    cards: Vec<String>,
-    public: Vec<String>,
-    review: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct TurnCase(
-    Vec<ChatMessage>,
-    Option<Vec<String>>,
-    Option<String>,
-    Vec<String>,
-);
-
-#[derive(Deserialize)]
-struct Cases {
-    users: Vec<UserCase>,
-    assistants: Vec<(Value, String, Vec<String>)>,
-    turns: Vec<TurnCase>,
-    reviews: Vec<(ReviewInput, String)>,
-}
-
 #[test]
-fn python_reference() {
-    let Some(path) = std::env::var_os("DSBOT_HISTORY_CASES") else {
-        return;
-    };
-    let cases: Cases = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(
-        !cases.users.is_empty()
-            && !cases.turns.is_empty()
-            && !cases.assistants.is_empty()
-            && !cases.reviews.is_empty()
-    );
-    let count =
-        cases.users.len() + cases.turns.len() + cases.assistants.len() + cases.reviews.len();
-    for (i, c) in cases.users.iter().enumerate() {
-        let v = &c.value;
-        assert_eq!(content_text(v), c.text, "纯文本 {i}");
-        assert_eq!(content_tokens(v), c.tokens, "用量 {i}");
-        assert_eq!(own_text(v), c.own, "本频道内容 {i}");
-        assert_eq!(has_dm_memory(v), c.dm, "私信标记 {i}");
-        assert_eq!(drop_dm_memory(v, "阿明"), c.removed, "私信撤回 {i}");
-        assert_eq!(drop_local(v, false), c.local, "跨服撤回 {i}");
-        assert_eq!(drop_local(v, true), c.shared, "跨服共享卡 {i}");
-        assert_eq!(drop_recents(v), c.recents, "外服近况 {i}");
-        assert_eq!(label_music(v, "同好会"), c.labeled, "音乐 {i}");
-        assert_eq!(card_texts(v), c.cards, "人设卡 {i}");
-        assert_eq!(public_lines(v), c.public, "公开发言 {i}");
-        assert_eq!(review_text(v), c.review, "整理 {i}");
-    }
-    for (a, summary, review) in cases.assistants {
+fn history_matches_the_reference() {
+    let data = reference::load("history");
+    let users = reference::recompute(&data["users"], |row| {
+        let v = &row["value"];
+        json!({
+            "value": v,
+            "own": own_text(v),
+            "text": content_text(v),
+            "tokens": content_tokens(v),
+            "dm": has_dm_memory(v),
+            "removed": drop_dm_memory(v, "阿明"),
+            "local": drop_local(v, false),
+            "shared": drop_local(v, true),
+            "recents": drop_recents(v),
+            "labeled": label_music(v, "同好会"),
+            "cards": card_texts(v),
+            "public": public_lines(v),
+            "review": review_text(v),
+        })
+    });
+    let assistants = reference::recompute(&data["assistants"], |row| {
+        let a = &row[0];
         let raw = a.as_str().map_or_else(|| a.to_string(), str::to_owned);
-        assert_eq!(assistant_text(&raw, "小D"), summary);
-        assert_eq!(review_bot_lines(&a, "小D"), review);
-    }
-    for TurnCase(turns, listed, music, history) in cases.turns {
-        assert_eq!(last_listed(&turns), listed);
-        assert_eq!(last_music_line(&turns), music);
-        assert_eq!(history_lines(&turns, "小D"), history);
-    }
-    for (input, expected) in cases.reviews {
-        assert_eq!(render_review_input(&input), expected);
-    }
-    println!("{count} 组历史、隐私与整理结果一致");
+        json!([a, assistant_text(&raw, "小D"), review_bot_lines(a, "小D")])
+    });
+    let turns = reference::recompute(&data["turns"], |row| {
+        let turns: Vec<ChatMessage> = serde_json::from_value(row[0].clone()).unwrap();
+        json!([
+            row[0],
+            last_listed(&turns),
+            last_music_line(&turns),
+            history_lines(&turns, "小D")
+        ])
+    });
+    let reviews = reference::recompute(&data["reviews"], |row| {
+        let input: ReviewInput = serde_json::from_value(row[0].clone()).unwrap();
+        json!([row[0], render_review_input(&input)])
+    });
+    reference::settle(
+        "history",
+        json!({"users": users, "assistants": assistants, "turns": turns, "reviews": reviews}),
+    );
 }
