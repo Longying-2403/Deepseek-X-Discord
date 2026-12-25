@@ -381,7 +381,9 @@ impl<'a> Engine<'a> {
     }
     /// 失效时点名留在队列里，下一次检查时重新回答，调用方用 stopped 收尾。
     pub(super) fn current(&mut self, round: &Round, at: f64) -> Result<bool> {
-        let live = self.round_live(round, at);
+        let live = self
+            .round_live(round, at)
+            .map(|ok| ok && !round.lease.withdrawn());
         if !matches!(live, Ok(true)) {
             let last = self.retire(round, &live);
             if let Some(st) = self.channels.get_mut(&round.lease.room.id) {

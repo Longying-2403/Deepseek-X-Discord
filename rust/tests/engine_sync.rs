@@ -75,6 +75,140 @@ fn history(db: &Store, key: i64) -> rusqlite::Result<String> {
         .join("\n"))
 }
 
+fn check_quote_withdrawal(original: &str, ask: &str, answer: &str) -> Test {
+    for queued in [false, true] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, original, T)?;
+        e.handle_message(msg(2, A, ask, true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        assert!(json!(r.payload()).to_string().contains(original));
+        if !queued {
+            e.handle_delete(B, &[1])?;
+        }
+        let step = e.finish(r, Ok(reply(answer)), T + 3.)?;
+        if queued {
+            e.handle_delete(B, &[1])?;
+            assert_eq!(delivered(&mut e, sending(step))?, ["2⚠️"]);
+        } else {
+            assert!(matches!(step, Step::Idle));
+            let again = request(e.start(A, &info(), T + 4.)?);
+            assert!(!json!(again.payload()).to_string().contains(answer));
+        }
+        assert!(!history(&db, key)?.contains(answer));
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_short_withdrawal() -> Test {
+    check_quote_withdrawal("待撤回", "刚才聊什么", "待撤回")
+}
+
+#[test]
+fn verify_partial_withdrawal() -> Test {
+    check_quote_withdrawal(
+        "活动需要提前一小时到场，请勿迟到，最后再告诉你签到暗号是紫荆花园",
+        "问一下刚才说什么",
+        "签到暗号是紫荆花园",
+    )
+}
+
+#[test]
+fn verify_asking_does_not_supply_the_answer() -> Test {
+    check_quote_withdrawal(
+        "嘉宾签到暗号是紫荆花园",
+        "嘉宾签到暗号是什么",
+        "嘉宾签到暗号是紫荆花园",
+    )
+}
+
+#[test]
+fn repeating_only_the_local_question_is_still_allowed() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.link_channels(A, B, T)?;
+    say(&mut e, 1, B, "嘉宾签到暗号是紫荆花园", T)?;
+    e.handle_message(msg(2, A, "嘉宾签到暗号是什么", true), T + 2.)?;
+    let r = request(e.start(A, &info(), T + 2.)?);
+    e.handle_delete(B, &[1])?;
+    let text = "嘉宾签到暗号是什么？我不知道";
+    let out = sending(e.finish(r, Ok(reply(text)), T + 3.)?);
+    assert_eq!(delivered(&mut e, out)?, [text]);
+    Ok(())
+}
+
+// B 的消息由 A 的回答带进 C 的近期摘录。B 另外那条消息没有被 A 引用。
+const CITED: &str = "我家在南京路八号";
+const OTHER: &str = "明天在空中花园喝茶";
+
+fn indirect_request<'a>(
+    e: &mut Engine<'a>,
+) -> Result<Box<Request<'a>>, Box<dyn std::error::Error>> {
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    e.link_channels(A, B, T)?;
+    say(e, 1, B, CITED, T)?;
+    say(e, 2, B, OTHER, T + 2.)?;
+    e.handle_message(msg(3, A, "他们在聊什么", true), T + 4.)?;
+    let r = request(e.start(A, &info(), T + 4.)?);
+    let payload = json!(r.payload()).to_string();
+    assert!(payload.contains(CITED) && payload.contains(OTHER));
+    let out = sending(e.finish(r, Ok(reply(CITED)), T + 5.)?);
+    assert_eq!(delivered(e, out)?, [CITED]);
+    let same = IncomingMessage {
+        author_id: A + 11,
+        ..msg(4, C, "在吗", true)
+    };
+    e.handle_message(same, T + 10.)?;
+    let r = request(e.start(C, &info(), T + 10.)?);
+    let payload = json!(r.payload()).to_string();
+    assert!(payload.contains(CITED) && !payload.contains(OTHER));
+    Ok(r)
+}
+
+#[test]
+fn verify_indirect_quotation_after_withdrawal() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    let r = indirect_request(&mut e)?;
+    e.handle_delete(B, &[1])?;
+    assert!(matches!(
+        e.finish(r, Ok(reply(CITED)), T + 11.)?,
+        Step::Idle
+    ));
+    let retry = request(e.start(C, &info(), T + 12.)?);
+    assert!(!json!(retry.payload()).to_string().contains(CITED));
+    Ok(())
+}
+
+#[test]
+fn queued_indirect_quotation_tracks_only_the_cited_message() -> Test {
+    for mid in [1, 2] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let r = indirect_request(&mut e)?;
+        let both = Completion {
+            content: json!({"actions":[{"type":"reply","messages":[CITED, "晚安"]}]}).to_string(),
+            ..Default::default()
+        };
+        let out = sending(e.finish(r, Ok(both), T + 11.)?);
+        e.handle_delete(B, &[mid])?;
+        let expected = if mid == 1 {
+            vec!["晚安"]
+        } else {
+            vec![CITED, "晚安"]
+        };
+        assert_eq!(delivered(&mut e, out)?, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn public_text_channels_only_and_no_implicit_permission_on_restart() -> Test {
     let cfg = AppConfig::default();

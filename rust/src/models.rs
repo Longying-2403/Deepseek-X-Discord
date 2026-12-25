@@ -181,8 +181,10 @@ impl Picture {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct IncomingMessage {
-    /// 私信作者直接写下的内容，不包括转发、附件或自动展开的预览。用于当轮桌面授权及本人近期摘录。
+    /// 作者直接写下的原文，保留原始提及，不包括转发、附件或自动展开的预览。
     pub authored_text: Option<String>,
+    /// Discord 原始附件编号，只在编辑时比对。没有编号的适配器回退到文件信息。
+    pub attachment_ids: Option<Vec<u64>>,
     /// 换服前收到、仍待回复的私信可继续参与私聊，其原话不能转到新服务器的近期摘录。
     pub moved_dm: bool,
     pub message_id: u64,

@@ -245,6 +245,13 @@ docker run --rm --env-file "$TEST_ENV" --read-only --cap-drop ALL \
 
 见[中断回放](rust/tests/discord_runtime/interruptions.rs)和[重连回放](rust/tests/discord_runtime/reconnect.rs)。
 
+#### 私信归属、跨频道撤回和编辑指令
+
+- **排队私信**　原服离线、移除 Bot 或重连时，仍按私信频道及消息编号接受单条和批量撤回。自动换服时整批保留的消息可继续私聊，换服前的原文不得进入新服的近期摘录。首次绑定和留在原服不算换服。见[排队与撤回回放](rust/tests/discord_runtime/dm_recent.rs)。
+- **跨频道引用**　按来源频道及消息编号跟踪删除，近期摘录也继承回复引用的原消息。判断某段回复是否引用原话时，检查完整短句、连续四个字符和相邻字对的重合度，排除提问者在当前频道已提供的内容。文字匹配无法可靠识别所有意译。发送前逐段复查，保留无关回复。见[连通频道回放](rust/tests/engine_sync.rs)。
+- **回答前撤回**　若本轮看到的来源已被删除，写入历史时移除本轮附带的共享摘录和翻记录的中间问答。保留本地备注、提问和无关回答。需要调用工具、写记忆或设提醒时，先用最新的内容重新判断。已执行过操作的轮次不自动重做。见[历史和记忆回放](rust/tests/engine_privacy.rs)。
+- **编辑指令**　按作者原文、是否点名 Bot、提及的用户编号和附件编号判断指令有没有改变。显示名相同也要核对收件人，只补链接预览不会撤销操作。见[编辑回放](rust/tests/engine_continuity.rs)和[提醒回放](rust/tests/engine_reminders.rs)。
+
 ### 兼容性与后续工作
 
 - Rust 在编译时读取现有的[繁简字表](dsbot/hanzi.py)，繁简转换无需启动 Python。人设卡检查在一轮中复用公开发言，暂未复用 Python 的 512 项跨轮缓存。

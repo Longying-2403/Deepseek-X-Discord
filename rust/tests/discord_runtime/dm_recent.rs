@@ -74,6 +74,114 @@ async fn ask(app: &App, bot: &mut Client<'_>, gid: u64) -> Test {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn verify_dm_deleted_after_guild_removal() -> Test {
+    let app = setup()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
+    assert!(bot.engine.pending(900).is_empty());
+    bot.event(event("GUILD_DELETE", json!({"id":"1"})), app.at + 1.)
+        .await?;
+    bot.event(
+        event("MESSAGE_DELETE", json!({"channel_id":"900","id":"512"})),
+        app.at + 1.5,
+    )
+    .await?;
+    bot.tick(app.at + 5.).await?;
+    bot.tick(app.at + 10.).await?;
+    bot.drain().await?;
+    let home = app.db.dm_home(11)?;
+    let reused = app
+        .mock
+        .prompts
+        .borrow()
+        .iter()
+        .any(|p| p.to_string().contains("私信问题"));
+    assert!(
+        !reused && home == Some((1, Some(900))),
+        "撤回后仍进模型={reused}，归属={home:?}"
+    );
+    assert!(app.mock.prompts.borrow().is_empty());
+    assert!(app.mock.sent("/channels/900/messages").is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_dm_bulk_delete_after_ready_only_cancels_the_original_channel() -> Test {
+    let app = setup()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    for mid in [601, 602, 603] {
+        bot.event(event("MESSAGE_CREATE", dm(mid)), app.at).await?;
+    }
+    bot.event(event("DISCONNECTED", Value::Null), app.at + 0.5)
+        .await?;
+    let ready = json!({"user":{"id":"999","bot":true},"guilds":[{"id":"2"}]});
+    bot.event(event("READY", ready), app.at + 1.).await?;
+    bot.event(event("GUILD_CREATE", guild(2)), app.at + 1.)
+        .await?;
+    // 一条保留，两条撤回。其他私信或服务器频道给出的同一编号不能取消保留项。
+    for bulk in [
+        json!({"channel_id":"901","ids":["602"]}),
+        json!({"guild_id":"2","channel_id":"200","ids":["602"]}),
+        json!({"channel_id":"900","ids":["601","603"]}),
+    ] {
+        bot.event(event("MESSAGE_DELETE_BULK", bulk), app.at + 1.5)
+            .await?;
+    }
+    bot.event(event("MESSAGE_CREATE", dm(601)), app.at + 1.6)
+        .await?;
+    bot.tick(app.at + 3.).await?;
+    let kept = bot.engine.pending(900);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].message_id, 602);
+    assert!(kept[0].moved_dm);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn verify_waiting_dm_does_not_enter_new_guild_excerpt() -> Test {
+    let app = setup()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(503),
+        code: None,
+    });
+    let mut old = dm(601);
+    old["content"] = NOTE.into();
+    bot.event(event("MESSAGE_CREATE", old), app.at).await?;
+    assert!(bot.engine.pending(900).is_empty());
+    *app.mock.primary.borrow_mut() = Some(DiscordError {
+        status: Some(404),
+        code: Some(10007),
+    });
+    bot.tick(app.at + 3.).await?;
+    bot.tick(app.at + 9.).await?;
+    bot.drain().await?;
+    let home = app.db.dm_home(11)?;
+    assert_eq!(home, Some((2, Some(900))));
+    assert!(latest(&app).contains(NOTE));
+    ask(&app, &mut bot, 2).await?;
+    assert!(
+        !latest(&app).contains(NOTE),
+        "原服排队私信进入了新服群聊模型请求，归属={home:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn withdrawing_a_memory_at_the_rest_queue_preserves_the_safe_part() -> Test {
     for personal in [true, false] {
         let app = setup()?;

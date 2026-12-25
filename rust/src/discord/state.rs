@@ -66,11 +66,19 @@ pub(super) enum Home {
     Unsure,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Retry {
     /// 排队时挂在哪个服务器。本人后来用命令换了，这条就不再处理。那边用不了、自动换的，跟着一起换。
     pub guild: Option<u64>,
     pub tries: usize,
+    /// 已排队的私信随同批消息换过服，即使后来换回去也不带入群聊近况。
+    moved: bool,
+}
+
+impl Retry {
+    pub fn moved_to(self, guild: u64) -> bool {
+        self.moved || self.guild.is_some_and(|old| old != guild)
+    }
 }
 
 pub(super) struct Waiting {
@@ -551,6 +559,7 @@ impl State {
                 if w.user != user {
                     return true;
                 }
+                w.retry.moved = w.retry.moved_to(gid);
                 w.retry.guild = Some(gid);
                 w.channel == cid
             });

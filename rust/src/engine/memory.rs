@@ -19,8 +19,8 @@ mod context;
 mod ops;
 mod quotes;
 mod writes;
-pub(in crate::engine) use ops::batch_secrets;
 pub use ops::{DmResult, Speech, apply_dm_ops, memory_op, reveals};
+pub(in crate::engine) use ops::{batch_secrets, quotes_message};
 pub use quotes::{copies_card, screen_texts};
 pub(in crate::engine) use writes::unsay;
 

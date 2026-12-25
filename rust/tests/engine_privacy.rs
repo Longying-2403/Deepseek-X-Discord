@@ -101,6 +101,126 @@ fn speak(e: &mut Engine<'_>, cid: u64, gid: u64, mid: u64, at: f64) -> Test {
     ));
     Ok(())
 }
+
+fn check_withdrawn_source(recall: bool, write_memory: bool) -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.set_place(100, place(1, "记录", true), "甲服")?;
+    e.set_place(200, place(2, "大厅", true), "乙服")?;
+    if recall {
+        e.link_guilds(1, 2, T)?;
+    }
+    let setting = if recall {
+        "share_memory"
+    } else {
+        "cross_server"
+    };
+    for guild in [1, 2] {
+        e.settings.set(Scope::Guild(guild), setting, &json!(true))?;
+    }
+    speak(&mut e, 100, 1, 11, T + 1.)?;
+    f.db.add_channel_note(200, "本地备注要保留", T + 2.)?;
+    let mut question = msg(200, 2, 22);
+    question.text = "那边在聊什么".into();
+    if recall {
+        question.author_id = 12;
+        question.author_name = "乙".into();
+    }
+    assert!(e.handle_message(question, T + 3.)?);
+    let mut r = req(e.start(200, &info(), T + 3.)?);
+    if recall {
+        let lookup = output(json!({"type":"recall","channel":"「甲服」服务器的 #记录"}));
+        r = req(e.finish(r, Ok(lookup), T + 4.)?);
+    }
+    assert!(json!(r.payload()).to_string().contains("公开发言11"));
+    e.handle_delete(100, &[11])?;
+    let completion = if write_memory {
+        output(json!({"type":"memory","op":"add","text":"公开发言11"}))
+    } else {
+        output(json!({"type":"reply","messages":["随便聊聊"],"note":"公开发言11"}))
+    };
+    let step = e.finish(r, Ok(completion), T + 5.)?;
+    if write_memory {
+        assert!(matches!(step, Step::Idle));
+        let kept = f
+            .mem
+            .entries(2)?
+            .iter()
+            .any(|m| m.text.contains("公开发言11"));
+        assert!(!kept, "撤回原文写进了乙服长期记忆");
+        assert!(f.stored(200)?.is_empty());
+        let again = req(e.start(200, &info(), T + 6.)?);
+        let input = json!(again.payload()).to_string();
+        assert!(input.contains("那边在聊什么") && !input.contains("公开发言11"));
+        assert!(matches!(
+            e.finish(again, Ok(reply("他删掉了")), T + 7.)?,
+            Step::Send(_)
+        ));
+    } else {
+        assert!(matches!(step, Step::Send(_)));
+        drop(step);
+        let turns = f.db.record_turns(200)?;
+        assert_eq!(turns.len(), 2);
+        let first = turns[0].content.to_string();
+        assert!(first.contains("本地备注要保留") && first.contains("那边在聊什么"));
+        assert!(turns[1].content.to_string().contains("随便聊聊"));
+        let saved = f.stored(200)?.contains("公开发言11");
+        assert!(e.handle_message(msg(200, 2, 23), T + 7.)?);
+        let next = req(e.start(200, &info(), T + 7.)?);
+        let reused = json!(next.payload()).to_string().contains("公开发言11");
+        assert!(
+            !saved && !reused,
+            "撤回后，目标频道入库={saved}，下一轮模型可见={reused}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_recent_is_not_saved_after_withdrawal() -> Test {
+    check_withdrawn_source(false, false)
+}
+
+#[test]
+fn verify_lookup_is_not_saved_after_withdrawal() -> Test {
+    check_withdrawn_source(true, false)
+}
+
+#[test]
+fn verify_withdrawal_before_memory_write() -> Test {
+    check_withdrawn_source(false, true)?;
+    check_withdrawn_source(true, true)
+}
+
+#[test]
+fn retry_and_lookup_rebuild_the_request_without_withdrawn_text() -> Test {
+    for completion in [
+        Completion {
+            content: r#"{"actions":["#.into(),
+            finish_reason: Some("length".into()),
+            ..Default::default()
+        },
+        output(json!({"type":"recall","channel":"记录","about":"公开发言11"})),
+    ] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.set_place(100, place(1, "记录", true), "甲服")?;
+        e.set_place(200, place(1, "大厅", true), "甲服")?;
+        e.settings
+            .set(Scope::Guild(1), "share_memory", &json!(true))?;
+        speak(&mut e, 100, 1, 11, T + 1.)?;
+        e.handle_message(msg(200, 1, 22), T + 3.)?;
+        let r = req(e.start(200, &info(), T + 3.)?);
+        assert!(json!(r.payload()).to_string().contains("公开发言11"));
+        e.handle_delete(100, &[11])?;
+        assert!(matches!(e.finish(r, Ok(completion), T + 4.)?, Step::Idle));
+        let again = req(e.start(200, &info(), T + 5.)?);
+        let input = json!(again.payload()).to_string();
+        assert!(input.contains("公开发言22") && !input.contains("公开发言11"));
+    }
+    Ok(())
+}
+
 #[test]
 fn withdraw_edit_delete_clear_redacts_history_even_after_restart() -> Test {
     for operation in 0..4 {

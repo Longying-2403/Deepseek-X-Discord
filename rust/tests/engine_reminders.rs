@@ -68,6 +68,39 @@ fn set(e: &Reminders<'_>, ctx: &ReminderRound<'_>, fields: Value) -> rusqlite::R
 }
 
 #[test]
+fn verify_same_name_different_mention() -> Test {
+    let db = Store::in_memory()?;
+    let cfg = AppConfig::default();
+    let mut e = Engine::new(&db, &cfg, None)?;
+    let (_, mut first) = messages().pop().unwrap();
+    first.text = "十分钟后提醒 @小红 开会".into();
+    e.handle_message(first.clone(), NOW)?;
+    let Step::Request(req) = e.start(100, &ChannelInfo::default(), NOW)? else {
+        panic!("未触发模型")
+    };
+    first.mentioned = vec![(33, "小红".into())];
+    e.handle_edit(first, true, NOW + 1.)?;
+    let action = json!({"type":"remind","to":1,"text":"开会","minutes":10,"who":["小红"]});
+    let result = Completion {
+        content: json!({"actions":[action]}).to_string(),
+        ..Default::default()
+    };
+    let step = e.finish(req, Ok(result.clone()), NOW + 2.)?;
+    let old = db.reminder(1)?.map(|r| r.targets);
+    assert!(
+        !old.iter().flatten().any(|(uid, _)| *uid == 22),
+        "旧收件人仍在确认卡中 {old:?}"
+    );
+    assert!(matches!(step, Step::Idle) && old.is_none());
+    let Step::Request(again) = e.start(100, &ChannelInfo::default(), NOW + 3.)? else {
+        panic!("换了收件人，应该按新消息重问");
+    };
+    drop(e.finish(again, Ok(result), NOW + 4.)?);
+    assert_eq!(db.reminder(1)?.unwrap().targets, [(33, "小红".into())]);
+    Ok(())
+}
+
+#[test]
 fn clock_and_calendar_match_the_reference() {
     for at in [
         "2026-10-08 09:00",

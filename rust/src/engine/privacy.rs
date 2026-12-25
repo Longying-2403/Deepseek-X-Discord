@@ -2,7 +2,7 @@
 use super::{
     Engine,
     channel::{Room, sql_id},
-    memory::Speech,
+    memory::quotes_message,
 };
 use crate::{
     prompts::{DM_MEMORY_HEAD, format_prompt},
@@ -72,7 +72,7 @@ impl Revision {
 
 /// 这一轮让模型看过的、别的频道里的一条消息。和本频道的旧消息一样，改了字照常回答，记录随后更正。
 /// 被删掉以后，只有提到它的那一段不再发。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Quote {
     kept: Revision,
     text: String,
@@ -88,27 +88,38 @@ impl Quote {
         }
     }
 
-    /// 这段话提到的几条里还没删的。叫它的人自己也说过的不算，比如发错频道，删了重发到这里。
+    pub fn withdrawn(&self) -> bool {
+        !self.kept.live()
+    }
+
+    /// 近期摘录和真正投递使用同一套引用判断。
+    pub fn references<'a>(
+        quotes: &'a [Self],
+        text: &str,
+        asked: &str,
+    ) -> impl Iterator<Item = &'a Self> {
+        let said = (!quotes.is_empty() && !text.is_empty()).then(|| quotes_message(text, asked));
+        quotes.iter().filter(move |q| {
+            !q.withdrawn() && said.as_ref().is_some_and(|mentions| mentions(&q.text))
+        })
+    }
+
     pub fn mentioned<'a>(
         quotes: &'a [Self],
         text: &str,
         asked: &str,
     ) -> impl Iterator<Item = &'a Revision> {
-        let said = (!quotes.is_empty()).then(|| Speech::new(text, asked));
-        quotes
-            .iter()
-            .filter(move |q| q.kept.live() && said.as_ref().is_some_and(|s| s.mentions(&q.text)))
-            .map(|q| &q.kept)
+        Self::references(quotes, text, asked).map(|q| &q.kept)
     }
 
     /// 这段话提到了已经删掉的内容。
     pub fn leaked(quotes: &[Self], text: &str, asked: &str) -> bool {
-        let gone: Vec<_> = quotes.iter().filter(|q| !q.kept.live()).collect();
-        if gone.is_empty() {
+        let mut gone = quotes.iter().filter(|q| q.withdrawn()).peekable();
+        if text.is_empty() || gone.peek().is_none() {
             return false;
         }
-        let said = Speech::new(text, asked);
-        gone.iter().any(|q| said.mentions(&q.text))
+        let mentions = quotes_message(text, asked);
+        gone.any(|q| mentions(&q.text))
     }
 }
 

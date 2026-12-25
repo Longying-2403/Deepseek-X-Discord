@@ -23,6 +23,49 @@ fn pairs(text: &str) -> HashSet<(char, char)> {
     text.chars().zip(text.chars().skip(1)).collect()
 }
 
+fn similar(needed: &HashSet<(char, char)>, actual: &HashSet<(char, char)>) -> bool {
+    needed.len() >= 3 && needed.intersection(actual).count() * 5 >= needed.len() * 3
+}
+
+/// 一次准备一段回复，再逐条核对来源。短消息也认整句，长消息可能只摘了其中一小段。
+/// 只有当前频道确实出现过的原文才豁免，不能因为问句与答案相似就放过答案。
+pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str) -> bool + use<> {
+    let text = squash(text);
+    let asked = squash(asked);
+    let grams = pairs(&text);
+    let local = pairs(&asked);
+    let mut fragments: HashSet<[char; 4]> = text
+        .chars()
+        .collect::<Vec<_>>()
+        .array_windows::<4>()
+        .copied()
+        .collect();
+    // 只复述提问中的词语（如“嘉宾签到暗号”）并不等于说出了答案。
+    for phrase in asked.chars().collect::<Vec<_>>().array_windows::<4>() {
+        fragments.remove(phrase);
+    }
+    move |original| {
+        let original = squash(original);
+        if original.is_empty() || asked.contains(&original) {
+            return false;
+        }
+        if text.contains(&original)
+            || original
+                .chars()
+                .collect::<Vec<_>>()
+                .array_windows::<4>()
+                .any(|w| fragments.contains(w))
+        {
+            return true;
+        }
+        let needed = pairs(&original);
+        similar(&needed, &grams)
+            && needed
+                .intersection(&grams)
+                .any(|pair| !local.contains(pair))
+    }
+}
+
 /// 一段话，用来逐条核对它涉及了哪些内容。原本就公开的 already 不算。
 pub struct Speech {
     text: (String, HashSet<(char, char)>),
@@ -49,10 +92,8 @@ impl Speech {
             return false;
         }
         let needed = pairs(&secret);
-        let overlaps = |(s, grams): &(String, HashSet<_>)| {
-            s.contains(&secret)
-                || (needed.len() >= 3 && needed.intersection(grams).count() * 5 >= needed.len() * 3)
-        };
+        let overlaps =
+            |(s, grams): &(String, HashSet<_>)| s.contains(&secret) || similar(&needed, grams);
         overlaps(&self.text) && !overlaps(&self.already)
     }
 }

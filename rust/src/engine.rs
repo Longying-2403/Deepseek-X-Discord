@@ -226,7 +226,9 @@ impl<'a> Engine<'a> {
             // 这批消息已经答过：重说没成就不发照念的那些话，别的照办。
             Err(Failure::Ledger(err)) => return Err(err),
             Err(failure @ (Failure::Timeout | Failure::Rejected { .. }))
-                if round.rewrite.is_some() && self.round_live(&round, at)? =>
+                if round.rewrite.is_some()
+                    && !round.lease.withdrawn()
+                    && self.round_live(&round, at)? =>
             {
                 if let Failure::Rejected { status, usage } = failure {
                     hold.fail(usage, at)?;
@@ -248,6 +250,8 @@ impl<'a> Engine<'a> {
             && (completion.content.trim().is_empty()
                 || (completion.finish_reason.as_deref() == Some("length")
                     && !actions::complete_response(&completion.content)));
+        // 截断重试会复用完整请求，不能再把刚撤回的原话发给模型。
+        let live = live.map(|ok| ok && !(retry && round.lease.withdrawn()));
         let outcome = if !matches!(live, Ok(true)) {
             "discarded"
         } else if retry {
@@ -274,10 +278,12 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
-        let stale = if picked.is_empty() {
+        let stale = if round.needs_clean_input(&actions) {
+            true
+        } else if picked.is_empty() {
             let earlier = round.rewrite.iter().flat_map(|(first, _)| first);
             let ops = earlier.chain(&actions).filter(|a| !tools::is_tool(a));
-            round.outdated(ops) || round.leaks(&actions)
+            round.outdated(ops)
         } else {
             round.outdated(picked.iter())
         };
@@ -377,7 +383,9 @@ impl<'a> Engine<'a> {
         failure: Failure,
         at: f64,
     ) -> Result<Step<'a>> {
-        let live = self.live(&round.lease);
+        let live = self
+            .live(&round.lease)
+            .map(|ok| ok && !round.lease.withdrawn());
         let last = self.retire(&round, &live);
         let problem = match &failure {
             Failure::Timeout => "超时".to_owned(),
@@ -475,7 +483,7 @@ impl<'a> Engine<'a> {
     fn commit(
         &mut self,
         mut round: Round,
-        content: Value,
+        mut content: Value,
         completion: Completion,
         row: i64,
         at: f64,
@@ -575,11 +583,19 @@ impl<'a> Engine<'a> {
             })
             .collect::<Vec<_>>();
         let mut shown = self.channels[&room.id].shown.clone();
+        let withdrawn = round.lease.withdrawn();
         let mut steps = std::mem::take(&mut round.steps);
+        if withdrawn {
+            // 翻记录的中间问答也可能含有撤回的原文。只留下最初的问题和最终的可用动作。
+            if let Some((question, _)) = steps.drain(..).next() {
+                content = question;
+            }
+            stored = actions::dump_actions(&actions);
+        }
         steps.push((content, stored));
         let rest = steps.split_off(1);
         let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
-        round.shared.strip_dm_context(&mut first)?;
+        round.shared.strip_context(&mut first, withdrawn)?;
         let mut reply_turn = None;
         self.store.append_round_with(
             &mut round.conv,

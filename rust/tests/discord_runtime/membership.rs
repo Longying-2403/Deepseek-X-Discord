@@ -272,6 +272,42 @@ async fn departure_during_model_request_settles_once_without_committing_history(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn deleting_a_guild_excerpt_does_not_skip_dm_membership_recheck() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.mark_dm_noticed(11, "dm_memory", app.at)?;
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(
+        event("MESSAGE_CREATE", message(512, "<@999> 临时的群聊原话")),
+        app.at,
+    )
+    .await?;
+    bot.drain().await?;
+    bot.event(event("MESSAGE_CREATE", dm(513)), now()).await?;
+    bot.tick(now() + 9.).await?;
+    app.mock.paused.interrupt("model", bot.drain()).await?;
+    assert!(
+        app.mock
+            .prompts
+            .borrow()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("临时的群聊原话")
+    );
+    let gone = json!({"id":"512", "guild_id":"1", "channel_id":"100"});
+    bot.event(event("MESSAGE_DELETE", gone), now()).await?;
+    *app.mock.primary.borrow_mut() = Some(departed());
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    assert_eq!(outcomes(&app.db)?, ["reply", "discarded"]);
+    assert!(app.db.record_turns(900)?.is_empty());
+    assert!(app.mock.sent("/channels/900/messages").is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn departure_detected_by_command_or_gateway_invalidates_inflight_dm_even_after_rejoin() -> Test
 {
     for command in [true, false] {
@@ -422,6 +458,13 @@ async fn a_waiting_batch_is_still_answered_after_leaving_the_server() -> Test {
             .collect();
         let gid = home as u64;
         assert_eq!(kept, [(512, gid), (513, gid)], "{cause}");
+        assert!(
+            bot.engine
+                .pending(900)
+                .iter()
+                .all(|m| m.moved_dm == (gid != 1)),
+            "整批排队私信都要保留换服状态：{cause}"
+        );
         bot.tick(app.at + 10.).await?;
         bot.drain().await?;
         assert_eq!(app.mock.prompts.borrow().len(), 1, "{cause}");
@@ -554,6 +597,7 @@ async fn unbound_first_batch_recovers_together_unless_explicitly_cleared() -> Te
         *app.mock.primary.borrow_mut() = None;
         bot.tick(app.at + 5.).await?;
         assert_eq!(bot.engine.pending(900).len(), if clear { 0 } else { 2 });
+        assert!(bot.engine.pending(900).iter().all(|m| !m.moved_dm));
         assert_eq!(app.db.dm_home(11)?, (!clear).then_some((1, Some(900))));
     }
     Ok(())

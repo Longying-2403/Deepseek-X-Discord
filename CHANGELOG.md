@@ -4,6 +4,9 @@
 
 ## 未发布 · Unreleased
 
+- **Rust 版私信排队**。原服务器移除 Bot 后，删掉的排队私信也会取消。自动换服后仍会回复保留的私信，换服前的原文不会带到新服的群聊近况。
+- **Rust 版跨频道撤回**。检查短句、局部引用和经第三个频道转述的内容。原消息在模型回答前被删除时，剔除本轮附带的共享摘录和翻记录结果。无关的普通回答照发，记忆、提醒等操作会用更新后的内容重新判断。
+- **Rust 版编辑指令**。两个人显示名相同、取消点名后文字看起来没变，或只替换了附件时，Bot 也会重新核对指令。仅更新链接预览不影响原操作。
 - **Rust 版提醒编号**。`/dsadmin` 和 `/ds-dm` 的提醒按到期时间排列。查看、自动补全和取消时都用同一个固定编号，顺序变化也不会取消错条目。
 - **Rust 版频道连通**。连通前会说明只读频道的发言仍会进入共用记录。连通或断开时，主人能看到哪些频道跳过了通知、哪些发送失败、哪些还不能确认送达。
 - **Rust 版私信和总览**。成员查询没完成时，`/ds-dm 状态` 会提示稍后重试。重连后能区分 Bot 被移除和用户退服。`/dsowner 总览` 按服务器分页，每页顶部保留合计和模型暂停警告。
@@ -18,6 +21,9 @@
 - **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
 - **Rust 版：命令的回复补上提醒和数字**。比如长期记忆记了几条、满没满，这里关着发图时表情包不会发，主动私信多久找你一次、为什么现在发不了，余额不足时 `/dsowner 总览` 会说，连组和连通之前说清楚会怎样。
 - **Rust 版部署**：`docker-compose.rust.yml` 多了 KILL 权限，用来停掉超时的解析进程。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。
+- **Rust DM queue.** Deleting a queued DM cancels it even after the bot leaves the original server. DMs carried over during automatic reassignment can still receive a private answer without appearing in the new server’s recent chat excerpts.
+- **Rust cross-channel deletions.** Delivery checks now cover short, partial and indirect quotes. If a source disappears while the model is answering, shared excerpts and lookup results from that round stay out of history. Unrelated replies can still be sent, while actions such as saving memories and setting reminders require fresh input.
+- **Rust edited requests.** The bot rechecks the original text, mention IDs, bot mention and attachment IDs even when the displayed text is unchanged. Link preview updates alone leave the request intact.
 - **Rust reminders.** Both `/dsadmin` and `/ds-dm` show the same reminder ID in lists, autocomplete and cancellation receipts, even when the order by due time changes.
 - **Rust channel links.** The preview explains that messages from read-only channels still enter shared history. Link and unlink receipts distinguish skipped notices, rejected messages and unconfirmed delivery.
 - **Rust DMs and spending.** Incomplete membership checks prompt a retry. After reconnecting, DM status distinguishes the bot's removal from the user's departure. Every spending overview page shows the total and any model pause warning at the top.

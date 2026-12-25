@@ -5,7 +5,7 @@ use super::{
     proactive::{Policy, Schedule},
 };
 use crate::{
-    models::{ChannelPlace, IncomingMessage},
+    models::{ChannelPlace, ImageKind, IncomingMessage},
     settings::Context,
     store::Store,
 };
@@ -18,6 +18,31 @@ use std::{
 
 pub(super) fn sql_id(id: u64) -> Result<i64> {
     i64::try_from(id).map_err(|_| Error::InvalidQuery)
+}
+
+/// 提及展开成同一个显示名，仍可能已经换了人。只比较原话和用户上传的附件，
+/// 不把 Discord 补上的链接预览和更新后的下载签名当成新的指令。
+fn request_changed(old: &IncomingMessage, new: &IncomingMessage) -> bool {
+    let uploads_changed = match (&old.attachment_ids, &new.attachment_ids) {
+        (Some(a), Some(b)) => a != b,
+        _ => {
+            old.files != new.files
+                || !old
+                    .images
+                    .iter()
+                    .filter(|i| i.kind != ImageKind::Preview)
+                    .eq(new.images.iter().filter(|i| i.kind != ImageKind::Preview))
+        }
+    };
+    uploads_changed
+        || old.authored_text.as_deref().unwrap_or(&old.text)
+            != new.authored_text.as_deref().unwrap_or(&new.text)
+        || old.mentions_bot != new.mentions_bot
+        || old
+            .mentioned
+            .iter()
+            .map(|m| m.0)
+            .ne(new.mentioned.iter().map(|m| m.0))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,6 +332,7 @@ pub(crate) struct DispatchGuard {
     // 只在请求模型、调用工具之前核对，这时重做没有代价。已经写进记录的回复不因后来改了设置而作废。
     settings: Option<super::privacy::Revision>,
     sources: Vec<super::privacy::Revision>,
+    input: Option<Rc<Vec<Quote>>>,
     room: Room,
 }
 
@@ -316,6 +342,7 @@ impl DispatchGuard {
             window,
             settings: None,
             sources: Vec::new(),
+            input: None,
             room,
         }
     }
@@ -327,6 +354,16 @@ impl DispatchGuard {
                 .as_ref()
                 .is_none_or(super::privacy::Revision::live)
             && self.sources.iter().all(super::privacy::Revision::live)
+            && self
+                .input
+                .as_ref()
+                .is_none_or(|quotes| !quotes.iter().any(Quote::withdrawn))
+    }
+
+    /// 已发出的请求由引擎逐段检查撤回。不能因输入变化跳过私信成员复查。
+    pub(crate) fn for_receipt(mut self) -> Self {
+        self.input = None;
+        self
     }
 
     pub(crate) fn channel(&self) -> u64 {
@@ -343,6 +380,10 @@ impl DispatchGuard {
 }
 
 impl Lease {
+    pub fn withdrawn(&self) -> bool {
+        self.quotes.iter().any(Quote::withdrawn)
+    }
+
     pub fn guard(&self) -> DispatchGuard {
         let mut guard = self.delivery_guard();
         guard.settings = Some(self.access.settings.clone());
@@ -350,6 +391,8 @@ impl Lease {
         guard
             .sources
             .extend(self.people.iter().map(|(token, _)| token.clone()));
+        // 模型重试和工具调用会带上全部输入。最终投递则只复查每段实际用到的引用。
+        guard.input = Some(Rc::clone(&self.quotes));
         guard
     }
 
@@ -728,17 +771,17 @@ impl Engine<'_> {
                 if self.tools.is_some() {
                     st.media.note(&mut update);
                 }
+                let changed = request_changed(m, &update);
                 let called = m.addressed();
+                m.attachment_ids = update.attachment_ids;
                 m.images = update.images;
                 m.files = update.files;
                 m.links = update.links;
                 m.stickers = update.stickers;
                 m.awaiting_embeds = update.awaiting_embeds;
-                if !edited {
+                if !edited && !changed {
                     return Ok(());
                 }
-                // Discord 补上预览、重发同样的内容不算改过。
-                let reworded = m.text != update.text;
                 m.text = update.text;
                 m.authored_text = update.authored_text;
                 m.mentioned = update.mentioned;
@@ -757,7 +800,7 @@ impl Engine<'_> {
                 if !m.is_bot
                     && let Some(batch) = batch
                 {
-                    if reworded {
+                    if changed {
                         batch.revoke(mid, Change::Edited);
                     }
                     st.fixes.insert(mid, Some(Box::new(m.clone())));

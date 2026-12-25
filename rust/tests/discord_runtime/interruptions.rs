@@ -54,21 +54,25 @@ async fn a_new_session_keeps_the_reply_in_flight_and_the_question_behind_it() ->
 /// 回复在发送队列里等的时候，连通的另一个频道有人删了消息：没提到它的照常发，提到了的不发，但要加个记号。
 #[tokio::test(flavor = "current_thread")]
 async fn a_linked_message_deleted_at_the_send_queue_only_holds_back_its_quote() -> Test {
-    for quoting in [false, true] {
+    for (original, text, quoting) in [
+        ("我家在南京路八号", "没聊什么，@小明 自己看", false),
+        ("我家在南京路八号", "小明说我家在南京路八号", true),
+        ("待撤回", "小明说待撤回", true),
+        (
+            "活动要提前到场，请不要迟到，签到暗号是紫荆花园",
+            "暗号是紫荆花园",
+            true,
+        ),
+    ] {
         let app = App::new()?;
         let svc = app.services();
         let mut bot = app.online(&svc, policy()).await?;
         bot.engine.link_channels(100, 200, now())?;
-        let mut other = message(600, "我家在南京路八号");
+        let mut other = message(600, original);
         other["channel_id"] = "200".into();
         other["guild_id"] = "2".into();
         other["mentions"] = json!([]);
         bot.event(event("MESSAGE_CREATE", other), now()).await?;
-        let text = if quoting {
-            "小明说我家在南京路八号"
-        } else {
-            "没聊什么，@小明 自己看"
-        };
         let answer = json!({"actions":[{"type":"reply","messages":[text]}]});
         app.mock.answer.replace(Some(answer));
         let ask = message(601, "<@999> 他们在聊什么");
@@ -77,7 +81,7 @@ async fn a_linked_message_deleted_at_the_send_queue_only_holds_back_its_quote() 
             .paused
             .interrupt("before-guild-post", bot.drain())
             .await?;
-        assert!(app.mock.prompts.borrow()[0].to_string().contains("南京路"));
+        assert!(app.mock.prompts.borrow()[0].to_string().contains(original));
         let gone = json!({"id":"600","channel_id":"200","guild_id":"2"});
         bot.event(event("MESSAGE_DELETE", gone), now()).await?;
         app.mock.paused.release.notify_one();

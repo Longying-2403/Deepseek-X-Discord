@@ -296,16 +296,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             "MESSAGE_CREATE" => self.message(data, false, at, Retry::default()).await?,
             "MESSAGE_UPDATE" => self.message(data, true, at, Retry::default()).await?,
             "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" => {
-                // 归档的帖子不在快照里，那里删掉的消息也要从记录里去掉。
                 let Some(cid) = cid else { return Ok(()) };
-                let known = self.state.location(cid);
-                if known.is_some_and(|(g, u)| u.is_none().then_some(g) != gid)
-                    || known.is_some() && !self.in_scope(cid) && !self.state.paused(cid)
-                    || known.is_none() && gid.is_some() && !self.accepts_channel(cid)
-                {
-                    return Ok(());
-                }
-                let ids: Vec<_> = if kind == "MESSAGE_DELETE" {
+                let mut ids: Vec<_> = if kind == "MESSAGE_DELETE" {
                     id(&data["id"]).into_iter().collect()
                 } else {
                     data["ids"]
@@ -315,6 +307,26 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                         .filter_map(id)
                         .collect()
                 };
+                // 等待项已核过私信入口，尚未交给引擎。原服消失后也要接受本私信频道的撤回。
+                ids.retain(|mid| {
+                    let Some(w) = self.state.waiting_dms.get(mid) else {
+                        return true;
+                    };
+                    if gid.is_none() && w.channel == cid && !self.state.channels.contains_key(&cid)
+                    {
+                        self.state.forget(*mid);
+                    }
+                    false
+                });
+                // 归档的帖子不在快照里，那里删掉的消息也要从记录里去掉。
+                let known = self.state.location(cid);
+                if ids.is_empty()
+                    || known.is_some_and(|(g, u)| u.is_none().then_some(g) != gid)
+                    || known.is_some() && !self.in_scope(cid) && !self.state.paused(cid)
+                    || known.is_none() && gid.is_some() && !self.accepts_channel(cid)
+                {
+                    return Ok(());
+                }
                 for &mid in &ids {
                     self.state.forget(mid);
                 }
@@ -557,9 +569,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             own_ids: &self.state.own.ids,
             http: self.http,
         };
-        let Some(msg) = incoming::convert_in_guild(&data, &ctx, g) else {
+        let Some(mut msg) = incoming::convert_in_guild(&data, &ctx, g) else {
             return Ok(());
         };
+        // 触发自动换服的第一条已从等待队列取出，和跟着换服的后续消息一样保护。
+        msg.moved_dm = msg.private && retry.moved_to(guild);
         self.state.cache(
             mid,
             data,

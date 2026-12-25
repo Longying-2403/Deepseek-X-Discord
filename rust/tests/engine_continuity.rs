@@ -115,6 +115,95 @@ fn sent(e: &mut Engine<'_>, step: Step<'_>) -> rusqlite::Result<Vec<String>> {
 type Change = fn(&mut Engine<'_>, &Fixture) -> Test;
 
 #[test]
+fn verify_removing_ping_without_changing_displayed_text() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    let mut call = msg(100, 2, "@小D 记住周五开黑");
+    e.handle_message(call.clone(), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    call.mentions_bot = false;
+    e.handle_edit(call, true, T + 1.)?;
+    let answer = output(json!([{"type":"memory","op":"add","text":"周五开黑"}]));
+    drop(e.finish(r, Ok(answer), T + 2.)?);
+    assert!(
+        f.mem.entries(1)?.is_empty(),
+        "撤掉真正的点名后仍写入长期记忆"
+    );
+    assert!(matches!(e.start(100, &info(), T + 3.)?, Step::Idle));
+    Ok(())
+}
+
+#[test]
+fn edits_compare_authored_content_and_uploads_but_ignore_link_previews() -> Test {
+    use dsbot::{
+        discord::incoming::{Context, convert},
+        net::HttpClient,
+    };
+    use std::collections::HashSet;
+
+    let http = HttpClient::new()?;
+    let ctx = Context {
+        bot_id: 999,
+        dm_guild: None,
+        parent: None,
+        category: None,
+        aliases: &[],
+        own_ids: &HashSet::new(),
+        http: &http,
+    };
+    for change in ["原文", "替换附件", "移除附件", "预览"] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        let mut data = json!({
+            "id":"2","guild_id":"1","channel_id":"100",
+            "author":{"id":"11","username":"甲"},
+            "mentions":[{"id":"999","username":"小D","bot":true}],
+            "content":"<@999> 十分钟后提醒我看 <#81> 的安排 https://example.com/",
+            "attachments":[{"id":"7000123456","filename":"安排.txt","size":18}]
+        });
+        let m = convert(&data, &ctx).unwrap();
+        let displayed = m.text.clone();
+        assert!(e.handle_message(m, T)?);
+        let r = req(e.start(100, &info(), T + 3.)?);
+        let input = json!(r.payload()).to_string();
+        assert!(!input.contains("<#81>") && !input.contains("7000123456"));
+        match change {
+            "原文" => {
+                data["content"] = data["content"]
+                    .as_str()
+                    .unwrap()
+                    .replace("<#81>", "<#82>")
+                    .into()
+            }
+            "替换附件" => data["attachments"][0]["id"] = "7000123457".into(),
+            "移除附件" => data["attachments"] = json!([]),
+            _ => {
+                data["embeds"] =
+                    json!([{"type":"link","url":"https://example.com/","title":"新预览"}])
+            }
+        }
+        let update = convert(&data, &ctx).unwrap();
+        assert_eq!(displayed == update.text, change != "预览");
+        // 只变更附件时也可能不带 edited_timestamp。旧消息曾编辑过，补预览时也可能带时间。
+        e.handle_edit(update, change != "移除附件", T + 4.)?;
+        let answer = output(json!([{"type":"remind","to":1,"minutes":10,"text":"看安排"}]));
+        let step = e.finish(r, Ok(answer), T + 5.)?;
+        if change == "预览" {
+            assert!(matches!(step, Step::Send(_)) && f.db.reminder(1)?.is_some());
+            let history = f.stored(100)?;
+            assert!(!history.contains("<#81>") && !history.contains("7000123456"));
+        } else {
+            assert!(
+                matches!(step, Step::Idle) && f.db.reminder(1)?.is_none(),
+                "{change}"
+            );
+            assert!(matches!(e.start(100, &info(), T + 6.)?, Step::Request(_)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unrelated_changes_never_drop_a_reply() -> Test {
     let changes: [(&str, Change); 7] = [
         ("别人清空自己的私信记忆", |e, _| {

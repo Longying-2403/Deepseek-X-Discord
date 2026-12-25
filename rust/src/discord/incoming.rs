@@ -217,7 +217,11 @@ pub fn convert_in_guild(data: &Value, ctx: &Context<'_>, guild: &Value) -> Optio
     });
 
     let mut message = IncomingMessage {
-        authored_text: private.then(|| data["content"].as_str().unwrap_or_default().to_owned()),
+        authored_text: Some(data["content"].as_str().unwrap_or_default().to_owned()),
+        attachment_ids: items(&data["attachments"])
+            .iter()
+            .map(|a| id(&a["id"]))
+            .collect(),
         message_id: id(&data["id"])?,
         channel_id,
         guild_id,

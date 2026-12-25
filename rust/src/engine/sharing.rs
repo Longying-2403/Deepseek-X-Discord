@@ -31,6 +31,8 @@ pub(super) struct Shared {
     pub quotes: Vec<Quote>,
     pub people: Vec<(Revision, Vec<String>)>,
     pub lines: Vec<String>,
+    // 不计时间戳和临时私信摘录，公开摘录之前的本地备注占用的字节数。
+    local_bytes: usize,
     pub dm_context: String,
     dm_window: Option<Revision>,
     pub marks: BTreeMap<u64, u64>,
@@ -38,10 +40,18 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    pub fn append_to(&mut self, context: &mut Vec<String>) {
+        self.local_bytes = context.iter().map(|line| line.len() + 1).sum();
+        if let Some(dm) = self.dm_context.strip_suffix('\n') {
+            context.insert(0, dm.to_owned());
+        }
+        context.extend(self.lines.iter().cloned());
+    }
+
     // 私信近况只给点名的这一轮使用。正文和图文混排的首个文本块都从时间戳开始。
     // 按插入位置核对原文，避免误删用户自己写下的同名内容。格式异常时中止保存。
-    pub fn strip_dm_context(&self, content: &mut Value) -> Result<()> {
-        if self.dm_context.is_empty() {
+    pub fn strip_context(&mut self, content: &mut Value, withdrawn: bool) -> Result<()> {
+        if self.dm_context.is_empty() && (!withdrawn || self.lines.is_empty()) {
             return Ok(());
         }
         let first = match content {
@@ -56,6 +66,17 @@ impl Shared {
             return Err(Error::InvalidQuery);
         }
         text.replace_range(start..start + self.dm_context.len(), "");
+        if withdrawn && !self.lines.is_empty() {
+            // 只撤下这次附带的共享块，保留频道备注、记忆和用户自己发的图文。
+            let start = start + self.local_bytes;
+            let block = format!("{}\n", self.lines.join("\n"));
+            if !text.get(start..).is_some_and(|s| s.starts_with(&block)) {
+                return Err(Error::InvalidQuery);
+            }
+            text.replace_range(start..start + block.len(), "");
+            self.marks.clear();
+            self.listed = None;
+        }
         Ok(())
     }
 }
@@ -81,6 +102,30 @@ impl Interaction {
         };
         !self.sources.iter().all(Revision::live)
             || matches!(&self.source, Source::Channel(lines) if leaks(lines))
+    }
+
+    /// C 看到 A 的回答时，也要跟踪回答里引用的 B 的消息，直到 C 真正发出为止。
+    /// 只传递进入摘录的回答实际用过的引用，不把 B 的原文额外拼进 C 的请求。
+    fn inherit_quotes(&self, lines: &[String], shared: &mut Shared) {
+        let Some((asked, replies)) = lines.split_first() else {
+            return;
+        };
+        let mut cited = false;
+        for reply in replies {
+            for quote in Quote::references(&self.quotes, reply, asked) {
+                cited = true;
+                if !shared.quotes.contains(quote) {
+                    shared.quotes.push(quote.clone());
+                }
+            }
+        }
+        if cited {
+            for source in &self.sources {
+                if !shared.sources.contains(source) {
+                    shared.sources.push(source.clone());
+                }
+            }
+        }
     }
 }
 
@@ -541,7 +586,10 @@ impl Engine<'_> {
                         ..Default::default()
                     },
                 };
-                s.sources.push(self.watch_source(i.channel, from));
+                let source = self.watch_source(i.channel, from);
+                if !s.sources.contains(&source) {
+                    s.sources.push(source);
+                }
                 let kept = self.sources.watch_message(i.channel, i.mid);
                 let name = neutralize(&one_line(&m.author_name, 32));
                 let age = ago(now - i.at);
@@ -557,7 +605,11 @@ impl Engine<'_> {
                     }
                     Source::Channel(lines) => lines,
                 };
-                s.quotes.push(Quote::new(kept, &lines[0]));
+                i.inherit_quotes(lines, &mut s);
+                let direct = Quote::new(kept, &lines[0]);
+                if !s.quotes.contains(&direct) {
+                    s.quotes.push(direct);
+                }
                 let (p, server) = &self.places[&i.channel];
                 let place = if p.guild_id != r.guild {
                     format!(

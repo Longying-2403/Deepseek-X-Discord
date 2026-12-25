@@ -101,11 +101,20 @@ impl Round {
         })
     }
 
-    /// 回话里提到了别的频道的一条消息，它在等模型的时候被删了。
-    pub(super) fn leaks(&self, actions: &[Action]) -> bool {
-        actions.iter().any(|a| {
-            matches!(a, Action::Reply { messages, .. } if messages.iter().any(|m| self.lease.leaks(m)))
-        })
+    /// 来源已经撤回时，无关的普通回话仍可发出。操作没有可靠的逐条来源，须重新判断。
+    pub(super) fn needs_clean_input(&self, actions: &[Action]) -> bool {
+        self.lease.withdrawn()
+            && (self.rewrite.is_some()
+                || self.memory.recited(actions)
+                || actions.iter().any(|a| match a {
+                    Action::Reply { messages, .. } => messages.iter().any(|m| self.lease.leaks(m)),
+                    Action::React { emoji, .. } => self.lease.leaks(emoji),
+                    Action::Sticker { name, .. } | Action::Meme { name, .. } => {
+                        self.lease.leaks(name)
+                    }
+                    Action::Pick { .. } => false,
+                    _ => true,
+                }))
     }
 
     pub fn kind(&self) -> &'static str {
@@ -343,10 +352,7 @@ impl<'a> Engine<'a> {
         } else {
             Shared::default()
         };
-        if let Some(dm) = shared.dm_context.strip_suffix('\n') {
-            context.insert(0, dm.to_owned());
-        }
-        context.extend(shared.lines.iter().cloned());
+        shared.append_to(&mut context);
         let mut system = prompt(
             self.store,
             self.cfg,
@@ -481,9 +487,10 @@ impl<'a> Engine<'a> {
         lease.quotes = Rc::new(std::mem::take(&mut shared.quotes));
         lease.asked = numbered
             .iter()
+            .filter(|(_, m)| m.trigger && !m.is_bot)
             .map(|(_, m)| m.text.as_str())
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\0");
         let restarts = st.restarts;
         if restarts > 0 && mode != Mode::Mention {
             st.restarts = 0;

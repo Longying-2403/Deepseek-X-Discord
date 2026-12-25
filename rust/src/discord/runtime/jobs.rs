@@ -121,6 +121,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             };
             let done = result?;
             // 回到事件循环再决定何时复查成员，避免在网关断线期间凭旧授权写回。
+            let guard = guard.for_receipt();
             if guard.home().is_some() && guard.current(db) {
                 return Ok(Done::Verify(guard, Box::new(done)));
             }
