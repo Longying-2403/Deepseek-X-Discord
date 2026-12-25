@@ -52,6 +52,8 @@ pub(super) struct Round {
     pub persona_next: bool,
     /// 已经点了歌、操作了电脑、改了人设：这一轮作废时不从头再来，免得办两次。
     pub acted: bool,
+    /// 已经问过模型，或者读过资料、花过钱。
+    pub begun: bool,
     /// 这一轮已经花了多少，写进日志。
     pub spent: f64,
     pub thinking: Thinking,
@@ -101,20 +103,22 @@ impl Round {
         })
     }
 
-    /// 来源已经撤回时，无关的普通回话仍可发出。操作没有可靠的逐条来源，须重新判断。
-    pub(super) fn needs_clean_input(&self, actions: &[Action]) -> bool {
-        self.lease.withdrawn()
-            && (self.rewrite.is_some()
-                || self.memory.recited(actions)
-                || actions.iter().any(|a| match a {
-                    Action::Reply { messages, .. } => messages.iter().any(|m| self.lease.leaks(m)),
-                    Action::React { emoji, .. } => self.lease.leaks(emoji),
-                    Action::Sticker { name, .. } | Action::Meme { name, .. } => {
-                        self.lease.leaks(name)
-                    }
-                    Action::Pick { .. } => false,
-                    _ => true,
-                }))
+    /// 要说的话、要办的事里用到了别的频道刚删掉的消息。没用到的照常说、照常办。
+    pub(super) fn leaks<'b>(&self, actions: impl IntoIterator<Item = &'b Action>) -> bool {
+        self.lease.withdrawn().next().is_some()
+            && actions
+                .into_iter()
+                .flat_map(Action::texts)
+                .any(|text| self.lease.leaks(text))
+    }
+
+    /// 第一次问之前，重做没有代价。问过、办过事以后，别处的变化不再打断它。
+    pub(super) fn guard(&self) -> super::DispatchGuard {
+        if self.begun {
+            self.lease.guard()
+        } else {
+            self.lease.draft_guard()
+        }
     }
 
     pub fn kind(&self) -> &'static str {
@@ -514,6 +518,7 @@ impl<'a> Engine<'a> {
             steps: Vec::new(),
             persona_next: false,
             acted: false,
+            begun: false,
             spent: 0.,
             thinking,
             mode,

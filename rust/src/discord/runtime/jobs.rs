@@ -55,8 +55,6 @@ pub(super) enum Deferred<'a> {
 
 pub(super) enum Done<'a> {
     Cancelled,
-    /// 还没提交就作废了。点名还在队列里，马上按现在的情况重新开始。
-    Dropped(u64),
     Channel(u64, Option<Value>),
     Voice(StdResult<mpsc::Sender<Value>, String>),
     Told(Vec<u64>),
@@ -96,23 +94,18 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     }
 
     /// 不依赖发言缓存授权。查询成员时事件循环仍可处理换服、撤回和停用。
+    /// 已经作废的不再查成员。work 自己也会核对，什么都不发出去，原样交回引擎决定重新问还是收尾。
     fn protected(&self, guard: DispatchGuard, work: impl Future<Output = Result<Done<'a>>> + 'a) {
         let (api, db) = (self.api.clone(), self.db);
         let mut stop = self.stopping.subscribe();
         let known = self.confirmed(&guard);
         self.jobs.push(Box::pin(async move {
-            if !guard.current(db) {
-                return Ok(Done::Dropped(guard.channel()));
-            }
-            if let Some((user, gid)) = guard.home() {
+            if let Some((user, gid)) = guard.home().filter(|_| guard.current(db)) {
                 let Some(ok) = until_stop(&mut stop, State::lookup(&api, gid, user)).await else {
                     return Ok(Done::Cancelled);
                 };
-                if !guard.current(db) {
-                    return Ok(Done::Dropped(guard.channel()));
-                }
                 let ok = ok.or(known);
-                if ok != Some(true) {
+                if ok != Some(true) && guard.current(db) {
                     return Ok(Done::Denied(guard, ok, None));
                 }
             }
@@ -298,9 +291,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         };
         let cid = guard.channel();
         let paused = self.state.paused(cid);
+        // 等着恢复的时候作废了的请求，也交回引擎收尾，已经办过的事不能从头再办一遍。
+        let stale = matches!(step, Step::Send(_)) && !guard.current(self.db);
         if *self.stopping.borrow()
             || !paused && !self.in_scope(cid)
-            || !guard.current(self.db)
+            || stale
             || self.state.homes.get(&cid).copied() != guard.home()
             || !self.state.online && self.disconnected_at.is_none()
         {
@@ -379,7 +374,6 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 }
             }
             Done::Cancelled | Done::Sent(None) => {}
-            Done::Dropped(cid) => self.start(cid, at)?,
             Done::Voice(result) => {
                 if let Some(voice) = &self.services.voice {
                     voice.restarted(result, at);

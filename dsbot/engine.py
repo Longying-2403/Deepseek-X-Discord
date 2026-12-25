@@ -737,6 +737,7 @@ class ConvState:
     reviewing: bool = False
     last_review_at: float = 0.0
     review_failures: int = 0  # 连着整理失败了几次（越失败等得越久）
+    summary_cut: bool = False  # 上一次压缩的摘要没写完就断了
     review_bad: int = 0  # 其中模型输出不能用的次数（连着几次就放弃这批聊天）
     review_jobs: list[_ReviewJob] = field(default_factory=list)  # 整理的时候又压缩了：压掉的原话排在这里，按先后接着整理
     review_held: int = 0  # 安静时整理的那批正在问的那一段到哪条记录（压缩时只挑这之后的；压缩挑走了后面的，它问完这段就停）
@@ -6833,8 +6834,15 @@ class Engine:
             log.warning("频道 %s：压缩摘要失败：%s", st.channel_id, exc)
             return
         summary = completion.content.strip()
-        if not summary or completion.finish_reason == "length":
-            return  # 用量已经结算。摘要被截断时保留旧摘要和原话，等下次触发压缩
+        if not summary:
+            return
+        # 写得太长的照旧截短了用。还没写满字数就断了的，先留着原话，下次再压。
+        # 再压还是这样就用它，不然之后每次回复都要白付一次压缩的钱
+        cut = completion.finish_reason == "length" and len(summary) < self.ec.summary_max_chars
+        if cut and not st.conv.summary_cut:
+            st.conv.summary_cut = True
+            return
+        st.conv.summary_cut = False
         if st.generation != generation or self.closing:
             return  # 关机了：压掉的那部分来不及整理记忆，留到下次启动再压
         last_removed = conv.turns[remove - 1].id

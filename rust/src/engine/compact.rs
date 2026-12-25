@@ -52,6 +52,8 @@ struct Lane {
     frozen_wake: f64,
     failed: HashMap<u64, u32>,
     bad: HashMap<u64, u32>,
+    /// 上一次的摘要没写完就断了。
+    cut: bool,
     // 原记录只在摘要提交成功后移出库。暂时无预算的复查只在内存保留精简过的发言。
     archived: VecDeque<Chunk>,
 }
@@ -707,15 +709,25 @@ impl<'a> Engine<'a> {
                 remove,
                 info,
             } => {
-                self.maintenance.lanes.get_mut(&key).unwrap().prompt_tokens = 0;
+                let limit = self.cfg.engine.summary_max_chars;
+                let lane = self.maintenance.lanes.get_mut(&key).unwrap();
+                lane.prompt_tokens = 0;
                 let Some(completion) = completion else {
                     return Ok(None);
                 };
                 let text = completion.content.trim();
-                // 用量已经结算。摘要被截断时保留旧摘要和原话，等下次触发压缩。
-                if text.is_empty() || completion.finish_reason.as_deref() == Some("length") {
+                if text.is_empty() {
                     return Ok(None);
                 }
+                // 写得太长的照旧截短了用。还没写满字数就断了的，先留着原话，下次再压。
+                // 再压还是这样就用它，不然之后每次回复都要白付一次压缩的钱。
+                let cut = completion.finish_reason.as_deref() == Some("length")
+                    && text.chars().count() < limit;
+                if cut && !lane.cut {
+                    lane.cut = true;
+                    return Ok(None);
+                }
+                lane.cut = false;
                 // 只要求压掉的那一段没变。后面新说的、改过的照样留在记录里。
                 let current = self.store.load_conversation(key, batch.guild)?;
                 if current.summary != conv.summary
@@ -724,10 +736,7 @@ impl<'a> Engine<'a> {
                     return Ok(None);
                 }
                 conv = current;
-                let summary: String = text
-                    .chars()
-                    .take(self.cfg.engine.summary_max_chars.saturating_mul(2))
-                    .collect();
+                let summary: String = text.chars().take(limit.saturating_mul(2)).collect();
                 let (parts, _) = self.review_plan(&conv, conv.turns[remove - 1].id, room, &info)?;
                 self.store.compact(&mut conv, &summary, remove)?;
                 // “能翻哪些频道”那句可能一起压掉了，下次被叫到时重新写。

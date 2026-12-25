@@ -8,14 +8,15 @@
 - **用量估算**。兼容接口缺少用量时，两版会先根据已返回的计数推算，只对缺失部分估算。费用计入预算，状态和总览会标出估算笔数，估算不参与缓存命中率。
 - **Rust 版消息编辑**。更换链接或同名附件时，会清除旧来源的解析内容，保留仍在原消息里的资料。
 - **Rust 版离线恢复**。网关断线和各服务器暂停分别计时。一个服务器离线超时不会清空其他服务器的待发回复。
-- **Rust 版撤回判断**。英文按完整单词和词组判断，避免两句话碰巧都有 “with” 就拦下回答。仍会检查完整短句、中文片段和数字编号。
+- **Rust 版撤回判断**。看相同的那一串字好不好认。“好”“可以”“？”这样的短消息、“今天晚上”这样谁都会说的话、碰巧都有的 “with”，都不算引用。地址、人名、暗号和编号，只说了一半也认得出来。
 - **Rust 版私信选服**。同名服务器暂时离线或名称还没同步时，手输名称不会切换服务器或清空私信。可以从列表选择或直接输入服务器 ID。
 - **Rust 版撤回**。新保存的近期摘录、翻记录结果和引用原话的回复会追踪消息来源。撤回原消息时，即使回答已经生成、Bot 重启过或频道已断开连通，也会清理对应历史。翻记录读到的间接引用也会在发送前复查。
 - **Rust 版待发回复和提醒**。在提交给 Discord 前撤回提问，会拦下对应的回复并清理未发出的文字。尚未发出的提醒确认卡随原指令取消，其他人的回复和提醒不受影响。
-- **聊天摘要**。Rust 和 Python 都会保留旧摘要和原始消息，等下次压缩时再处理被模型截断的摘要。已使用的额度照常结算。
+- **聊天摘要**。摘要写得太长时照旧截短了用。没写满字数就断了的，先保留旧摘要和原始消息，下次再压。连着两次都没写完就用它，不会每次回复都重复付一次压缩的钱。Rust 和 Python 均已更新。
 - **Rust 版私信排队**。原服务器移除 Bot 后，删掉的排队私信也会取消。自动换服后仍会回复保留的私信，换服前的原文不会带到新服的群聊近况。
-- **Rust 版跨频道撤回**。检查短句、局部引用和经第三个频道转述的内容。原消息在模型回答前被删除时，剔除本轮附带的共享摘录和翻记录结果。无关的普通回答照发，记忆、提醒等操作会用更新后的内容重新判断。
+- **Rust 版跨频道撤回**。检查短句、局部引用和经第三个频道转述的内容。原消息在模型回答前被删除时，只有要说的话、要办的事用到了它，才拿现在的记录重新问。没用到的照常说、照常办，搜到的资料和读过的文章也留在记录里。
 - **Rust 版编辑指令**。两个人显示名相同、取消点名后文字看起来没变，或只替换了附件时，Bot 也会重新核对指令。仅更新链接预览不影响原操作。
+- **Rust 版：等重试时不丢点名**。DeepSeek 出故障、正等着重试的时候，别的服务器改设置不再影响这边。这里改了设置或频道换了分类，会重新整理后再问，不会悄悄没了下文。
 - **Rust 版提醒编号**。`/dsadmin` 和 `/ds-dm` 的提醒按到期时间排列。查看、自动补全和取消时都用同一个固定编号，顺序变化也不会取消错条目。
 - **Rust 版频道连通**。连通前会说明只读频道的发言仍会进入共用记录。连通或断开时，主人能看到哪些频道跳过了通知、哪些发送失败、哪些还不能确认送达。
 - **Rust 版私信和总览**。成员查询没完成时，`/ds-dm 状态` 会提示稍后重试。重连后能区分 Bot 被移除和用户退服。`/dsowner 总览` 按服务器分页，每页顶部保留合计和模型暂停警告。
@@ -34,14 +35,15 @@
 - **Usage estimates.** Both versions keep reported token counts, derive missing counts from totals when possible and estimate the remainder. Estimates count toward budgets and are marked in spending reports. Cache hit rates exclude estimated calls.
 - **Rust message edits.** Replacing a URL or attachment removes its old extracted content. Unchanged sources stay in history.
 - **Rust reconnects.** Each server has its own outage timer, separate from the gateway. A long outage on one server no longer discards another server’s queued replies.
-- **Rust quote detection.** Sharing a common English word such as “with” no longer blocks unrelated replies. Checks still cover short quotes, Chinese excerpts and numeric codes.
+- **Rust quote detection.** What counts is how recognizable the shared words are. Very short messages, phrases anyone might use and a common word such as “with” no longer count as quotes. Addresses, names, passwords and codes are still caught, even when only part of the message is repeated.
 - **Rust DM server selection.** When a server with the same or an unknown name is unavailable, typing a name preserves the current server and history. Select a server from the list or enter its ID to switch.
 - **Rust quote tracking.** Newly saved excerpts, history lookups and quoted replies track their sources across restarts and channel unlinking. Deleting the source cleans up those copies. Delivery checks also cover indirect quotes found through history lookups.
 - **Rust queued replies and reminders.** Deleting a request before submission to Discord drops the corresponding reply, removes unsent text from history and cancels pending confirmation cards for that request.
-- **Chat summaries.** Rust and Python keep the previous summary and original messages if the model hits its output limit. Usage is still counted. Summarization can resume on the next run.
+- **Chat summaries.** In both versions an overlong summary is cut to size, as before. One that stops well short of its length keeps the previous summary and the original messages until the next run, and is used if that happens twice in a row, so replies don't keep paying for the same summary.
 - **Rust DM queue.** Deleting a queued DM cancels it even after the bot leaves the original server. DMs carried over during automatic reassignment can still receive a private answer without appearing in the new server’s recent chat excerpts.
-- **Rust cross-channel deletions.** Delivery checks now cover short, partial and indirect quotes. If a source disappears while the model is answering, shared excerpts and lookup results from that round stay out of history. Unrelated replies can still be sent, while actions such as saving memories and setting reminders require fresh input.
+- **Rust cross-channel deletions.** Delivery checks now cover short, partial and indirect quotes. If a source disappears while the model is answering, the bot asks again only when its reply or action uses that message. Everything else goes ahead, and search results and articles it has read stay in history.
 - **Rust edited requests.** The bot rechecks the original text, mention IDs, bot mention and attachment IDs even when the displayed text is unchanged. Link preview updates alone leave the request intact.
+- **Rust: questions survive a retry.** While a failed DeepSeek call waits to be retried, a setting changed in another server no longer matters. If settings change here or the channel moves to another category, the bot prepares the question again instead of silently dropping it.
 - **Rust reminders.** Both `/dsadmin` and `/ds-dm` show the same reminder ID in lists, autocomplete and cancellation receipts, even when the order by due time changes.
 - **Rust channel links.** The preview explains that messages from read-only channels still enter shared history. Link and unlink receipts distinguish skipped notices, rejected messages and unconfirmed delivery.
 - **Rust DMs and spending.** Incomplete membership checks prompt a retry. After reconnecting, DM status distinguishes the bot's removal from the user's departure. Every spending overview page shows the total and any model pause warning at the top.

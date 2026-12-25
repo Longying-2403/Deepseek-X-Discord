@@ -344,7 +344,8 @@ fn timeout_does_not_swallow_new_mention_or_charge_twice() -> Test {
     let stats = db.day_stats(DAY, None, None)?;
     assert_eq!((stats.calls, stats.outcomes["error"]), (1, 1));
     assert!(stats.cost > 0.);
-    assert!(matches!(e.start(100, &info(), T + 5.)?, Step::Idle));
+    // 还没发出去就作废的不算问过，点名留着重新问。
+    assert!(matches!(e.start(100, &info(), T + 5.)?, Step::Request(_)));
     Ok(())
 }
 

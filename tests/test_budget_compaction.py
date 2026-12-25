@@ -78,6 +78,25 @@ class SummaryCompletion(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conv.summary, "新的完整摘要")
         self.assertEqual(engine.store.count_usage(day, guild_id=GUILD, kind="summary"), 2)
 
+    async def test_overlong_or_twice_unfinished_summary_is_used(self):
+        """写得太长的截短了用，连着两次没写完的也用：不能每次回复都再付一次压缩的钱。"""
+        for text, tries in (("内容很长。" * 300, 1), ("聊到一半", 2)):
+            engine, llm, transport, clock = make_engine(
+                lambda call, text=text: ACTIONS(REPLY(None, "嗯"))
+                if call["json_mode"]
+                else Completion(text, None, Usage(output=2000), finish_reason="length")
+            )
+            llm.prompt_tokens = 10
+            await long_chat(engine, clock, rounds=5)
+            st = engine.states[CHANNEL]
+            conv = st.conversation
+            before = len(conv.turns)
+            for n in range(1, tries + 1):
+                await engine._compact(st, conv, transport.channel_info(CHANNEL), force=True)
+                self.assertEqual(len(conv.turns) < before, n == tries)
+            self.assertEqual(conv.summary, text[: engine.ec.summary_max_chars * 2])
+            self.assertEqual(len(summaries(llm)), tries)
+
 
 class OverDailyBudget(unittest.IsolatedAsyncioTestCase):
     async def test_mentions_keep_the_history_short(self):

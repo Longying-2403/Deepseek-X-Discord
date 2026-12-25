@@ -159,11 +159,13 @@ fn check_withdrawn_source(recall: bool, write_memory: bool) -> Test {
     } else {
         assert!(matches!(step, Step::Send(_)));
         drop(step);
+        // 翻记录的那一步照样留着，只清掉撤回的那句。
         let turns = f.db.record_turns(200)?;
-        assert_eq!(turns.len(), 2);
+        assert_eq!(turns.len(), if recall { 4 } else { 2 });
         let first = turns[0].content.to_string();
         assert!(first.contains("本地备注要保留") && first.contains("那边在聊什么"));
-        assert!(turns[1].content.to_string().contains("随便聊聊"));
+        let last = turns.last().unwrap().content.to_string();
+        assert!(last.contains("随便聊聊"));
         let saved = f.stored(200)?.contains("公开发言11");
         assert!(e.handle_message(msg(200, 2, 23), T + 7.)?);
         let next = req(e.start(200, &info(), T + 7.)?);
@@ -192,16 +194,10 @@ fn verify_withdrawal_before_memory_write() -> Test {
     check_withdrawn_source(true, true)
 }
 
+/// 没写完要重说的，接着问。去查刚删掉的内容，或者重说时又提到它，就拿现在的记录重新问。
 #[test]
-fn retry_and_lookup_rebuild_the_request_without_withdrawn_text() -> Test {
-    for completion in [
-        Completion {
-            content: r#"{"actions":["#.into(),
-            finish_reason: Some("length".into()),
-            ..Default::default()
-        },
-        output(json!({"type":"recall","channel":"记录","about":"公开发言11"})),
-    ] {
+fn a_retry_or_lookup_never_brings_withdrawn_text_back() -> Test {
+    for cut in [true, false] {
         let f = Fixture::new()?;
         let mut e = f.engine()?;
         e.set_place(100, place(1, "记录", true), "甲服")?;
@@ -213,7 +209,19 @@ fn retry_and_lookup_rebuild_the_request_without_withdrawn_text() -> Test {
         let r = req(e.start(200, &info(), T + 3.)?);
         assert!(json!(r.payload()).to_string().contains("公开发言11"));
         e.handle_delete(100, &[11])?;
-        assert!(matches!(e.finish(r, Ok(completion), T + 4.)?, Step::Idle));
+        let (r, answer) = if cut {
+            let part = Completion {
+                content: r#"{"actions":["#.into(),
+                finish_reason: Some("length".into()),
+                ..Default::default()
+            };
+            let retry = req(e.finish(r, Ok(part), T + 4.)?);
+            (retry, reply("他说公开发言11"))
+        } else {
+            let lookup = json!({"type":"recall","channel":"记录","about":"公开发言11"});
+            (r, output(lookup))
+        };
+        assert!(matches!(e.finish(r, Ok(answer), T + 4.)?, Step::Idle));
         let again = req(e.start(200, &info(), T + 5.)?);
         let input = json!(again.payload()).to_string();
         assert!(input.contains("公开发言22") && !input.contains("公开发言11"));
@@ -1016,6 +1024,42 @@ fn withdrawal_after_restart_also_removes_repeated_recall_topic() -> Test {
         let history = f.stored(200)?;
         assert!(!history.contains("公开发言11"), "{history}");
         assert!(history.contains("找过了") && history.contains("公开发言22"));
+    }
+    Ok(())
+}
+
+/// 照念了人设卡、正在让它重说，这时要办的事用到的那句删了，重说又没成：那件事不办。
+#[test]
+fn a_failed_rewrite_drops_an_order_built_on_withdrawn_text() -> Test {
+    for deleted in [false, true] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        let secret = "独自在古老的橙色钟楼顶端偷偷收集雪花和晾晒干燥的玫瑰花瓣";
+        f.cards.put(1, 11, "甲", secret, "user", T)?;
+        for (channel, name) in [(100, "记录"), (200, "大厅")] {
+            e.set_place(channel, place(1, name, true), "甲服")?;
+        }
+        e.settings
+            .set(Scope::Guild(1), "share_memory", &json!(true))?;
+        speak(&mut e, 100, 1, 11, T)?;
+        e.handle_message(msg(200, 1, 22), T + 2.)?;
+        let r = req(e.start(200, &info(), T + 2.)?);
+        let input = json!(r.payload()).to_string();
+        assert!(input.contains("公开发言11") && input.contains(secret));
+        let mut both = reply(secret);
+        both.content = json!({"actions":[{"type":"reply","messages":[secret]},
+            {"type":"remind","text":"公开发言11","minutes":10}]})
+        .to_string();
+        let rewrite = req(e.finish(r, Ok(both), T + 3.)?);
+        if deleted {
+            e.handle_delete(100, &[11])?;
+        }
+        let failed = Err(dsbot::engine::Failure::Timeout);
+        assert!(matches!(
+            e.finish(rewrite, failed, T + 4.)?,
+            Step::Send(_)
+        ));
+        assert_eq!(f.db.reminder(1)?.is_none(), deleted);
     }
     Ok(())
 }

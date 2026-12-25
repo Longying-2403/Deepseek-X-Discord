@@ -755,3 +755,24 @@ fn deleting_after_a_part_was_sent_keeps_it_and_the_other_callers_reply() -> Test
     assert!(stored.contains("给乙的尾句") && !stored.contains("不该发出的尾句"));
     Ok(())
 }
+
+/// Discord 不保证提及名单的顺序。只补了预览、顺序不一样，不算改过。
+#[test]
+fn a_reordered_mention_list_is_not_an_edit() -> Test {
+    for (now, asked_again) in [([33, 22], false), ([33, 44], true)] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        let named = |ids: [u64; 2]| ids.map(|id| (id, format!("群友{id}"))).to_vec();
+        let mut m = msg(100, 2, "十分钟后提醒大家看 https://example.com/");
+        m.mentioned = named([22, 33]);
+        e.handle_message(m.clone(), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        m.mentioned = named(now);
+        e.handle_edit(m, false, T + 1.)?;
+        let order = json!([{"type":"remind","text":"看链接","minutes":10}]);
+        let step = e.finish(r, Ok(output(order)), T + 2.)?;
+        assert_eq!(matches!(step, Step::Idle), asked_again);
+        assert_eq!(f.db.reminder(1)?.is_none(), asked_again);
+    }
+    Ok(())
+}

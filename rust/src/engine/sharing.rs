@@ -34,8 +34,6 @@ pub(super) struct Shared {
     pub attached: BTreeMap<usize, Fragments>,
     pub people: Vec<(Revision, Vec<String>)>,
     pub lines: Vec<String>,
-    // 不计时间戳和临时私信摘录，公开摘录之前的本地备注占用的字节数。
-    local_bytes: usize,
     pub dm_context: String,
     dm_window: Option<Revision>,
     pub marks: BTreeMap<u64, u64>,
@@ -44,7 +42,6 @@ pub(super) struct Shared {
 
 impl Shared {
     pub fn append_to(&mut self, context: &mut Vec<String>) {
-        self.local_bytes = context.iter().map(|line| line.len() + 1).sum();
         // 保存时首行是时间戳，临时私信摘录已移除。用户续行即使逐字相同也不属于共享块。
         if let Some(parts) = self.attached.get_mut(&0) {
             let start = 1 + context.iter().map(|s| s.split('\n').count()).sum::<usize>();
@@ -58,8 +55,8 @@ impl Shared {
 
     // 私信近况只给点名的这一轮使用。正文和图文混排的首个文本块都从时间戳开始。
     // 按插入位置核对原文，避免误删用户自己写下的同名内容。格式异常时中止保存。
-    pub fn strip_context(&mut self, content: &mut Value, withdrawn: bool) -> Result<()> {
-        if self.dm_context.is_empty() && (!withdrawn || self.lines.is_empty()) {
+    pub fn strip_dm_context(&self, content: &mut Value) -> Result<()> {
+        if self.dm_context.is_empty() {
             return Ok(());
         }
         let first = match content {
@@ -74,17 +71,6 @@ impl Shared {
             return Err(Error::InvalidQuery);
         }
         text.replace_range(start..start + self.dm_context.len(), "");
-        if withdrawn && !self.lines.is_empty() {
-            // 只撤下这次附带的共享块，保留频道备注、记忆和用户自己发的图文。
-            let start = start + self.local_bytes;
-            let block = format!("{}\n", self.lines.join("\n"));
-            if !text.get(start..).is_some_and(|s| s.starts_with(&block)) {
-                return Err(Error::InvalidQuery);
-            }
-            text.replace_range(start..start + block.len(), "");
-            self.marks.clear();
-            self.listed = None;
-        }
         Ok(())
     }
 }

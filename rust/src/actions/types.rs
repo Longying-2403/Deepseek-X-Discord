@@ -130,6 +130,42 @@ impl std::fmt::Debug for Action {
 }
 
 impl Action {
+    /// 模型写进去的话，用来核对有没有用到刚撤回的内容。
+    pub fn texts(&self) -> Vec<&str> {
+        match self {
+            Self::Reply { messages, .. } => messages.iter().map(String::as_str).collect(),
+            Self::Search { query } | Self::Image { query } => vec![query],
+            Self::Card { text, .. } => vec![text],
+            Self::Desktop { target, .. } => vec![target],
+            Self::Recall { about: text, .. } | Self::Persona { text, .. } => {
+                text.as_deref().into_iter().collect()
+            }
+            Self::Memory(op) | Self::DmMemory(op) => match op {
+                MemoryOp::Add { text, .. } => vec![text],
+                MemoryOp::Edit { text, .. } => text.as_deref().into_iter().collect(),
+                MemoryOp::Delete(_) => Vec::new(),
+            },
+            Self::Music { op, .. } => match op {
+                MusicOp::Play(query) | MusicOp::Remove(Removal::Query(query)) => vec![query],
+                _ => Vec::new(),
+            },
+            Self::Remind { op, .. } => match op {
+                ReminderOp::Add { text, say, .. } => std::iter::once(text.as_str())
+                    .chain(say.as_deref())
+                    .collect(),
+                ReminderOp::Cancel(text) | ReminderOp::List(text) => {
+                    text.as_deref().into_iter().collect()
+                }
+            },
+            Self::React { .. }
+            | Self::Sticker { .. }
+            | Self::Meme { .. }
+            | Self::Pick { .. }
+            | Self::Read { .. }
+            | Self::Who { .. } => Vec::new(),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Reply { .. } => "reply",

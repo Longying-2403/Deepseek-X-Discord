@@ -184,7 +184,7 @@ impl Store {
     }
 
     /// 与原消息的删除同一事务。批量撤回时每个目标轮次只解码和重写一次。
-    pub(super) fn withdraw_sources(&self, channel: i64, ids: &[i64]) -> Result<()> {
+    pub(crate) fn withdraw_sources(&self, channel: i64, ids: &[i64]) -> Result<()> {
         let mut affected = HashMap::<i64, (bool, HashSet<Fingerprint>)>::new();
         let mut stmt = self.db.prepare_cached(
             "SELECT s.turn_id,t.role='assistant',s.fragment FROM turn_sources s

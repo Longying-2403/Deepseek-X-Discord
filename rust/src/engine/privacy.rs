@@ -8,7 +8,7 @@ use crate::{
     actions::{Action, parse_actions},
     prompts::{DM_MEMORY_HEAD, format_prompt},
     render::{content_text, drop_dm_memory, neutralize},
-    settings::Context,
+    settings::{Context, RIGHTS, Rights},
     store::{
         CardStore, MemoryStore,
         groups::{self, GroupError},
@@ -96,12 +96,12 @@ impl Quote {
         !self.kept.live()
     }
 
-    /// 和发送时一样按分段判断，保留没有引用原话的其他回复。
+    /// 和发送时一样按分段判断，保留没有引用原话的其他回复。已经撤回的也登记，写进记录后一起清掉。
     pub fn record(quotes: &[Self], asked: &str, raw: &str) -> Fragments {
         let mut parts = Fragments::default();
         if !quotes.is_empty() {
             let mut save = |text: &str| {
-                for quote in Self::references(quotes, text, asked) {
+                for quote in Self::quoted(quotes, text, asked) {
                     parts.add(text, quote.source);
                 }
             };
@@ -122,16 +122,20 @@ impl Quote {
         parts
     }
 
+    fn quoted<'a>(quotes: &'a [Self], text: &str, asked: &str) -> impl Iterator<Item = &'a Self> {
+        let said = (!quotes.is_empty() && !text.is_empty()).then(|| quotes_message(text, asked));
+        quotes
+            .iter()
+            .filter(move |q| said.as_ref().is_some_and(|mentions| mentions(&q.text)))
+    }
+
     /// 近期摘录和真正投递使用同一套引用判断。
     pub fn references<'a>(
         quotes: &'a [Self],
         text: &str,
         asked: &str,
     ) -> impl Iterator<Item = &'a Self> {
-        let said = (!quotes.is_empty() && !text.is_empty()).then(|| quotes_message(text, asked));
-        quotes.iter().filter(move |q| {
-            !q.withdrawn() && said.as_ref().is_some_and(|mentions| mentions(&q.text))
-        })
+        Self::quoted(quotes, text, asked).filter(|q| !q.withdrawn())
     }
 
     pub fn mentioned<'a>(
@@ -264,25 +268,6 @@ impl Sources {
     }
 }
 
-/// 影响一个频道能读什么、能做什么的设置。只比较这个频道实际生效的值，别的服务器怎么改都无关。
-const RIGHTS: [&str; 14] = [
-    "enabled",
-    "dm",
-    "dm_memory",
-    "cross_server",
-    "share_memory",
-    "long_memory",
-    "cards",
-    "files",
-    "vision",
-    "images",
-    "links",
-    "web_search",
-    "proactive_links",
-    "proactive_search",
-];
-pub(super) type Rights = [Option<bool>; RIGHTS.len()];
-
 pub(super) struct Access {
     pub key: i64,
     pub settings: Revision,
@@ -324,16 +309,12 @@ impl<'a> Engine<'a> {
         batch.dm_revoked.get()
     }
 
-    pub(super) fn rights(&self, context: Context) -> Rights {
-        RIGHTS.map(|key| self.settings.get(key, context).and_then(|v| v.as_bool()))
-    }
-
     /// 读到了这个频道的内容。它变成私密、关掉共享、清空记录时，还没发出的回复作废。
     pub(super) fn watch_source(&self, channel: u64, context: Context) -> Revision {
         self.sources.watch(
             channel,
             context,
-            self.rights(context),
+            self.settings.rights(context),
             self.shares_out(channel),
         )
     }
@@ -348,7 +329,7 @@ impl<'a> Engine<'a> {
             .filter(|&(&id, watch)| {
                 // 仅监听连通历史中的消息时没有登记额外的频道共享权限。
                 Rc::weak_count(&watch.all) != 0
-                    && (watch.granted != self.rights(watch.context)
+                    && (watch.granted != self.settings.rights(watch.context)
                         || watch.shares != self.shares_out(id))
             })
             .map(|(&id, _)| id)
@@ -388,8 +369,8 @@ impl<'a> Engine<'a> {
         }
         Ok(Access {
             key,
-            settings: Revision::of(&self.settings.privacy_revision),
-            rights: self.rights(room.context()),
+            settings: Revision(self.settings.watch(room.context())),
+            rights: self.settings.rights(room.context()),
             members,
         })
     }

@@ -2,7 +2,30 @@
 
 use crate::config::{parse_value, spec};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
+
+/// 影响一个频道能读什么、能做什么的设置。
+pub(crate) const RIGHTS: [&str; 14] = [
+    "enabled",
+    "dm",
+    "dm_memory",
+    "cross_server",
+    "share_memory",
+    "long_memory",
+    "cards",
+    "files",
+    "vision",
+    "images",
+    "links",
+    "web_search",
+    "proactive_links",
+    "proactive_search",
+];
+pub(crate) type Rights = [Option<bool>; RIGHTS.len()];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
@@ -33,7 +56,7 @@ impl Scope {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Context {
     pub guild_id: Option<u64>,
     pub channel_id: Option<u64>,
@@ -75,8 +98,9 @@ impl OverrideStore for () {
 }
 
 pub struct Settings<S = ()> {
-    pub(crate) controls: std::rc::Rc<()>,
-    pub(crate) privacy_revision: std::rc::Rc<()>,
+    pub(crate) controls: Rc<()>,
+    pub(crate) privacy_revision: Rc<()>,
+    watched: RefCell<HashMap<Context, (Rights, Rc<()>)>>,
     defaults: Map<String, Value>,
     overrides: HashMap<Scope, Map<String, Value>>,
     store: S,
@@ -85,8 +109,9 @@ pub struct Settings<S = ()> {
 impl Settings {
     pub fn new(defaults: &Map<String, Value>) -> Self {
         Self {
-            controls: std::rc::Rc::new(()),
+            controls: Default::default(),
             privacy_revision: Default::default(),
+            watched: Default::default(),
             defaults: defaults.clone(),
             overrides: HashMap::new(),
             store: (),
@@ -103,8 +128,9 @@ impl<S: OverrideStore> Settings<S> {
             }
         }
         Ok(Self {
-            controls: std::rc::Rc::new(()),
+            controls: Default::default(),
             privacy_revision: Default::default(),
+            watched: Default::default(),
             defaults: defaults.clone(),
             overrides,
             store,
@@ -115,23 +141,23 @@ impl<S: OverrideStore> Settings<S> {
         let definition = spec(key).ok_or_else(|| format!("未知参数：{key}"))?;
         let value = parse_value(definition, raw)?;
         self.store.set_override(scope, key, &value)?;
-        self.note_change(key);
         self.overrides
             .entry(scope)
             .or_default()
             .insert(key.to_owned(), value.clone());
+        self.note_change(key);
         Ok(value)
     }
 
     pub fn unset(&mut self, scope: Scope, key: &str) -> Result<(), String> {
         self.store.delete_override(scope, key)?;
-        self.note_change(key);
         if let Some(map) = self.overrides.get_mut(&scope) {
             map.remove(key);
             if map.is_empty() {
                 self.overrides.remove(&scope);
             }
         }
+        self.note_change(key);
         Ok(())
     }
 }
@@ -139,27 +165,29 @@ impl<S: OverrideStore> Settings<S> {
 impl<S> Settings<S> {
     fn note_change(&mut self, key: &str) {
         if matches!(key, "desktop" | "dm" | "enabled") {
-            self.controls = std::rc::Rc::new(());
+            self.controls = Default::default();
         }
-        if matches!(
-            key,
-            "dm_memory"
-                | "cross_server"
-                | "share_memory"
-                | "long_memory"
-                | "cards"
-                | "dm"
-                | "enabled"
-                | "files"
-                | "vision"
-                | "images"
-                | "links"
-                | "web_search"
-                | "proactive_links"
-                | "proactive_search"
-        ) {
+        if RIGHTS.contains(&key) {
             self.privacy_revision = Default::default();
+            let mut watched = std::mem::take(self.watched.get_mut());
+            watched.retain(|&at, (rights, token)| {
+                Rc::weak_count(token) != 0 && *rights == self.rights(at)
+            });
+            *self.watched.get_mut() = watched;
         }
+    }
+
+    pub(crate) fn rights(&self, at: Context) -> Rights {
+        RIGHTS.map(|key| self.get(key, at).and_then(Value::as_bool))
+    }
+
+    /// 这里实际生效的开关变过一次就失效，改回来也不恢复。别的频道、别的服务器怎么改都无关。
+    pub(crate) fn watch(&self, at: Context) -> Weak<()> {
+        let mut watched = self.watched.borrow_mut();
+        let entry = watched
+            .entry(at)
+            .or_insert_with(|| (self.rights(at), Default::default()));
+        Rc::downgrade(&entry.1)
     }
 
     pub fn view(&self, context: Context) -> View<'_, S> {
@@ -226,5 +254,36 @@ impl<'a, S> View<'a, S> {
 
     pub fn origin(&self, key: &str) -> Option<Scope> {
         self.settings.origin(key, self.context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_change_that_applies_here_ends_the_watch() {
+        let mut s = Settings::new(&Map::new());
+        let here = Context {
+            guild_id: Some(1),
+            channel_id: Some(100),
+            ..Default::default()
+        };
+        let mut set = |scope, key, on: bool, live: bool| {
+            let token = s.watch(here);
+            s.set(scope, key, &json!(on)).unwrap();
+            assert_eq!(token.strong_count() != 0, live, "{scope:?} {key} {on}");
+        };
+        set(Scope::Guild(2), "vision", false, true);
+        set(Scope::Channel(200), "vision", false, true);
+        set(Scope::Guild(1), "vision", false, false);
+        // 同样的值再存一次，或者有更近的一级盖住了，都不算变。
+        set(Scope::Guild(1), "vision", false, true);
+        set(Scope::Global, "vision", true, true);
+        set(Scope::Channel(100), "vision", true, false);
+        let token = s.watch(here);
+        s.unset(Scope::Channel(100), "vision").unwrap();
+        assert_eq!(token.strong_count(), 0);
     }
 }

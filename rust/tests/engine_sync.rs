@@ -952,3 +952,80 @@ fn check_b404_unsent_local_reply_does_not_reappear_in_history() -> Test {
     );
     Ok(())
 }
+
+/// 另一边删掉一条不相干的旧消息：这边要说的、要办的照常，不多问一次模型，自己说过的话也留在记录里。
+#[test]
+fn deleting_an_unrelated_remote_message_changes_nothing_here() -> Test {
+    // 短消息、谁都会说的话、只是碰巧有几个字一样，都不算提到了它。
+    for (remote, answer) in [
+        ("好", "八点在地铁口集合，好找的"),
+        ("可以", "带把伞就行，可以少带点东西"),
+        ("？", "附近有家面馆，要不要试试？"),
+        ("😂", "会一点，不是很厉害😂"),
+        ("今天晚上吃什么好呢", "今天晚上可以看《盗梦空间》，节奏很紧"),
+        ("今天晚上吃什麼好呢", "今天晚上吃什麼都行，别点太辣"),
+        ("我也不知道怎么办了", "先画图，再不知道怎么做就列已知条件"),
+        ("没什么意思，睡了", "前两小时没什么意思，后面停不下来"),
+        ("哈哈哈哈哈哈哈哈哈", "哈哈哈哈哈哈哈哈哈赶紧倒过来晾着"),
+        ("good morning everyone", "good morning! barely"),
+        ("2026 年的计划写好了", "冬奥会就在 2026 年 2 月，米兰"),
+    ] {
+        for stage in 0..3 {
+            let cfg = AppConfig::default();
+            let db = Store::in_memory()?;
+            let mut e = world(&db, &cfg)?;
+            let key = e.link_channels(A, B, T)?;
+            say(&mut e, 1, B, remote, T)?;
+            e.handle_message(msg(2, A, "你说呢", true), T + 2.)?;
+            let r = request(e.start(A, &info(), T + 2.)?);
+            if stage == 0 {
+                e.handle_delete(B, &[1])?;
+            }
+            let both = json!({"actions":[{"type":"reply","messages":[answer]},
+                {"type":"remind","text":"关火","minutes":10}]});
+            let both = Completion {
+                content: both.to_string(),
+                ..Default::default()
+            };
+            let out = sending(e.finish(r, Ok(both), T + 3.)?);
+            if stage == 1 {
+                e.handle_delete(B, &[1])?;
+            }
+            assert_eq!(delivered(&mut e, out)?, [answer], "{remote} {stage}");
+            e.handle_delete(B, &[1])?;
+            assert!(db.reminder(1)?.is_some(), "{remote} {stage}");
+            assert!(history(&db, key)?.contains(answer), "{remote} {stage}");
+            assert_eq!(db.day_stats("2026-10-07", None, None)?.calls, 2);
+        }
+    }
+    Ok(())
+}
+
+/// 等模型的时候那句删了，要办的事却照着它写：不办，拿现在的记录重新问。
+#[test]
+fn an_order_built_on_a_withdrawn_message_is_asked_again() -> Test {
+    for order in [
+        json!({"type":"remind","text":"去南京路八号","minutes":10}),
+        json!({"type":"remind","text":"出门","say":"该去南京路八号了","minutes":10}),
+        json!({"type":"reply","messages":["地址是南京路八号"]}),
+    ] {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        let key = e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, CITED, T)?;
+        e.handle_message(msg(2, A, "十分钟后提醒我去小红家", true), T + 2.)?;
+        let r = request(e.start(A, &info(), T + 2.)?);
+        e.handle_delete(B, &[1])?;
+        let order = Completion {
+            content: json!({"actions":[order]}).to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(e.finish(r, Ok(order), T + 3.)?, Step::Idle));
+        assert!(db.reminder(1)?.is_none());
+        let again = request(e.start(A, &info(), T + 4.)?);
+        assert!(!json!(again.payload()).to_string().contains("南京路"));
+        assert!(!history(&db, key)?.contains("南京路"));
+    }
+    Ok(())
+}

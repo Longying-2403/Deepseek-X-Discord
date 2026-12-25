@@ -382,9 +382,7 @@ impl<'a> Engine<'a> {
     }
     /// 失效时点名留在队列里，下一次检查时重新回答，调用方用 stopped 收尾。
     pub(super) fn current(&mut self, round: &Round, at: f64) -> Result<bool> {
-        let live = self
-            .round_live(round, at)
-            .map(|ok| ok && !round.lease.withdrawn());
+        let live = self.round_live(round, at);
         if !matches!(live, Ok(true)) {
             let last = self.retire(round, &live);
             if let Some(st) = self.channels.get_mut(&round.lease.room.id) {
@@ -656,7 +654,7 @@ impl<'a> Engine<'a> {
     }
     pub fn finish_tools(&mut self, ready: Prepared<'a>, at: f64) -> Result<Step<'a>> {
         let Task {
-            round,
+            mut round,
             mut input,
             stage,
             ..
@@ -664,6 +662,7 @@ impl<'a> Engine<'a> {
         if !self.current(&round, at)? {
             return Ok(self.stopped(round));
         }
+        round.begun = true;
         if let Stage::Initial {
             mut render,
             dm_with,

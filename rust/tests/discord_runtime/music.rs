@@ -281,3 +281,101 @@ async fn removing_a_song_offers_the_queue_while_typing() -> Test {
     assert_eq!(shown[0]["data"]["choices"][0]["value"], "id:7");
     Ok(())
 }
+
+/// 歌已经点了，还没告诉他。这时连通的频道删了条不相干的消息，照常说一声。
+/// 这里关了功能、这一轮不能接着用了，也要加个 ⚠️。都不能再点一遍。
+async fn interrupted_song(change: &str, retrying: bool) -> Test {
+    let app = App::new()?;
+    let mut helper = Helper::new();
+    helper.voice.set_places(
+        1,
+        vec![Place {
+            id: 150,
+            name: "客厅".into(),
+            ..Default::default()
+        }],
+    );
+    let svc = app.services().with_voice(helper.voice.clone());
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("GUILD_CREATE", listening()), now()).await?;
+    bot.engine.link_channels(100, 200, now())?;
+    let mut other = message(600, "周六去爬山吗");
+    other["channel_id"] = "200".into();
+    other["guild_id"] = "2".into();
+    other["mentions"] = json!([]);
+    bot.event(event("MESSAGE_CREATE", other), now()).await?;
+    *app.mock.answer.borrow_mut() =
+        Some(json!({"actions":[{"type":"music","op":"play","query":"晴天"}]}));
+    let ask = message(830, "<@999> 放首晴天");
+    bot.event(event("MESSAGE_CREATE", ask), now()).await?;
+    let work = async {
+        loop {
+            if let Some(msg) = helper.last("request") {
+                break msg;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let msg = tokio::select! {
+        done = bot.drain() => panic!("没等结果就结束了 {done:?}"),
+        msg = work => msg,
+    };
+    let done = json!({"op":"done","key":msg["key"],"texts":["开始播放：《晴天》"],"queued":0});
+    let outage = json!({"id":"1","unavailable":true});
+    if retrying {
+        // 第二次请求碰上 503，正等着重试。
+        app.mock.response.replace(Some((503, json!({}))));
+        bot.event(from_helper(done.clone()), now()).await?;
+        let work = timeout(Duration::from_millis(500), bot.drain());
+        assert!(work.await.is_err());
+    } else if change == "关了功能" {
+        // 服务器正好出故障，第二次请求等着恢复。
+        bot.event(event("GUILD_DELETE", outage), now()).await?;
+        bot.event(from_helper(done.clone()), now()).await?;
+        bot.drain().await?;
+    }
+    if change == "删了消息" {
+        let gone = json!({"id":"600","channel_id":"200","guild_id":"2"});
+        bot.event(event("MESSAGE_DELETE", gone), now()).await?;
+    } else {
+        let here = dsbot::settings::Scope::Guild(1);
+        bot.engine.settings.set(here, "vision", &json!(false))?;
+    }
+    if !retrying {
+        bot.event(event("GUILD_CREATE", listening()), now()).await?;
+        bot.event(from_helper(done), now()).await?;
+    }
+    bot.drain().await?;
+    for _ in 0..2 {
+        bot.tick(now()).await?;
+        bot.drain().await?;
+    }
+    let answered = change == "删了消息";
+    let posts = app.mock.sent(POSTS);
+    assert_eq!(posts.len(), usize::from(answered));
+    let calls = app.mock.calls.borrow();
+    let warned = calls.iter().filter(|c| c[0] == "PUT").count();
+    assert_eq!(warned, usize::from(!answered));
+    assert!(helper.last("request").is_none(), "又点了一遍");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_song_is_still_answered_when_a_linked_message_is_deleted() -> Test {
+    interrupted_song("删了消息", false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_song_is_still_answered_when_the_deletion_hits_a_retry() -> Test {
+    interrupted_song("删了消息", true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_song_is_flagged_and_not_played_twice_when_the_retry_is_revoked() -> Test {
+    interrupted_song("关了功能", true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_song_is_flagged_and_not_played_twice_after_an_outage() -> Test {
+    interrupted_song("关了功能", false).await
+}

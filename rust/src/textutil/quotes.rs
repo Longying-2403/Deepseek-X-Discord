@@ -43,6 +43,51 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"[{CJK}]|[[\pL\pN]--[{CJK}]]+")).unwrap()
 });
 
+// 单凭这些字词凑成的一串，比如“不知道怎么”“今天晚上”“good morning”，认不出是在引用谁。
+const COMMON: &str = "的了是不我你您他她它们在有没这那哪个一两几些点什么怎样为就都也还又再才只和跟或但而因所以如果虽然\
+吗呢吧啊呀哦噢嗯哈嘿呵嘛啦哎唉喔诶欸会能可得地着过被把让给对从到向往比更最很太真挺好多少大小上下里外前后中间\
+来去出进起开说讲问答想知道觉看见听做用行成完事情时候现今明昨天晚早日年月周末号分人家自己别谁意思谢请帮感应该定\
+其实已经直当次种等找叫喜欢爱怕吃喝玩睡买要东西快慢先钱";
+const COMMON_WORDS: &str = " the and for you your are was were have has had not but this that with what how why who when where \
+which can could will would should about just like get got going from they them there here she his her him our out all any one \
+some see know think good morning night today tomorrow tonight yes yeah thanks thank really very too now then than more much \
+been being because want need make made time day people thing things something anything everyone someone please sorry right \
+okay sure also only even still well let its did does done doing say said tell back over into after before again never always ";
+
+/// 一个词有多好认。常用字词 1 分，别的汉字 2 分，英文按长短，编号单独拿出来就认得。
+fn token_weight(token: &str) -> usize {
+    let n = token.chars().count();
+    if token.chars().any(|c| c.is_ascii_digit()) {
+        // 年份和整百整千到处都有。
+        let plain = n == 4 && (token.starts_with("19") || token.starts_with("20"));
+        return match n {
+            1 => 1,
+            2..=3 => 2,
+            _ if plain || token.ends_with("00") => 2,
+            _ => 8,
+        };
+    }
+    let first = token.chars().next().unwrap_or_default();
+    if n == 1 && !first.is_ascii() {
+        let simple = T2S.get(&first).copied().unwrap_or(first);
+        // 平假名多半是语法成分。
+        let common = COMMON.contains(simple) || matches!(first, '\u{3040}'..='\u{309f}');
+        return if common { 1 } else { 2 };
+    }
+    match n {
+        0..=2 => 1,
+        _ if COMMON_WORDS.contains(&format!(" {token} ")) => 1,
+        3..=5 => 3,
+        _ => 6,
+    }
+}
+
+/// 一串词合起来有多好认。重复的只算一次，“哈哈哈哈”再长也不算。
+pub(crate) fn recognizable<'a>(tokens: impl IntoIterator<Item = &'a String>) -> usize {
+    let seen: HashSet<_> = tokens.into_iter().collect();
+    seen.into_iter().map(|t| token_weight(t)).sum()
+}
+
 /// 消息撤回保留原来的人称，避免把提问中的“我”当成引文里的“你”。
 pub(crate) fn message_tokens(text: &str) -> Vec<String> {
     let normalized: String = text.nfkc().default_case_fold().collect();

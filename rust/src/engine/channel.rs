@@ -12,7 +12,7 @@ use crate::{
 use rusqlite::{Error, Result};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     rc::{Rc, Weak},
 };
 
@@ -38,11 +38,12 @@ fn request_changed(old: &IncomingMessage, new: &IncomingMessage) -> bool {
         || old.authored_text.as_deref().unwrap_or(&old.text)
             != new.authored_text.as_deref().unwrap_or(&new.text)
         || old.mentions_bot != new.mentions_bot
-        || old
-            .mentioned
-            .iter()
-            .map(|m| m.0)
-            .ne(new.mentioned.iter().map(|m| m.0))
+        || people(old) != people(new)
+}
+
+/// Discord 给的提及名单不保证顺序，只看有哪些人。
+fn people(m: &IncomingMessage) -> BTreeSet<u64> {
+    m.mentioned.iter().map(|&(uid, _)| uid).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -334,10 +335,11 @@ pub(super) struct Lease {
 #[derive(Clone)]
 pub(crate) struct DispatchGuard {
     window: Weak<()>,
-    // 只在请求模型、调用工具之前核对，这时重做没有代价。已经写进记录的回复不因后来改了设置而作废。
+    // 只在请求模型、调用工具之前核对。已经写进记录的回复不因后来改了设置而作废。
     settings: Option<super::privacy::Revision>,
     sources: Vec<super::privacy::Revision>,
-    input: Option<Rc<Vec<Quote>>>,
+    // 第一次问模型之前才有：频道的位置，和这次要带上的别的频道的消息。
+    draft: Option<(super::privacy::Revision, Rc<Vec<Quote>>)>,
     room: Room,
 }
 
@@ -347,7 +349,7 @@ impl DispatchGuard {
             window,
             settings: None,
             sources: Vec::new(),
-            input: None,
+            draft: None,
             room,
         }
     }
@@ -360,14 +362,14 @@ impl DispatchGuard {
                 .is_none_or(super::privacy::Revision::live)
             && self.sources.iter().all(super::privacy::Revision::live)
             && self
-                .input
+                .draft
                 .as_ref()
-                .is_none_or(|quotes| !quotes.iter().any(Quote::withdrawn))
+                .is_none_or(|(place, quotes)| place.live() && !quotes.iter().any(Quote::withdrawn))
     }
 
     /// 已发出的请求由引擎逐段检查撤回。不能因输入变化跳过私信成员复查。
     pub(crate) fn for_receipt(mut self) -> Self {
-        self.input = None;
+        self.draft = None;
         self
     }
 
@@ -389,19 +391,25 @@ impl DispatchGuard {
 }
 
 impl Lease {
-    pub fn withdrawn(&self) -> bool {
-        self.quotes.iter().any(Quote::withdrawn)
+    /// 等模型的时候被删掉的那几条，别的频道的。
+    pub fn withdrawn(&self) -> impl Iterator<Item = &Quote> {
+        self.quotes.iter().filter(|q| q.withdrawn())
     }
 
+    /// 问过、办过事以后用：只有跟这一轮有关的变化才叫停。
     pub fn guard(&self) -> DispatchGuard {
         let mut guard = self.delivery_guard();
         guard.settings = Some(self.access.settings.clone());
-        guard.sources.push(self.place.clone());
         guard
             .sources
             .extend(self.people.iter().map(|(token, _)| token.clone()));
-        // 模型重试和工具调用会带上全部输入。最终投递则只复查每段实际用到的引用。
-        guard.input = Some(Rc::clone(&self.quotes));
+        guard
+    }
+
+    /// 第一次问之前用。这时重做没有代价：频道换了位置、要带上的消息被删了，都重新整理一遍再问。
+    pub fn draft_guard(&self) -> DispatchGuard {
+        let mut guard = self.guard();
+        guard.draft = Some((self.place.clone(), Rc::clone(&self.quotes)));
         guard
     }
 

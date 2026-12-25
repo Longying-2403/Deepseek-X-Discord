@@ -632,3 +632,121 @@ async fn bubble_discovers_interests_from_chat_without_exposing_private_annotatio
     assert_eq!(db.record_turns(100)?.len(), 2);
     Ok(())
 }
+
+/// 大厅（100）和别的服务器的频道（200）连通，那边先聊了几句。
+fn linked<'a>(e: &mut Engine<'a>) -> Test {
+    for (guild, channel, name) in [(1, 100, "大厅"), (2, 200, "那边")] {
+        let place = dsbot::models::ChannelPlace {
+            guild_id: guild,
+            name: name.into(),
+            public: true,
+            ..Default::default()
+        };
+        e.set_place(channel, place, "某服")?;
+    }
+    e.link_channels(100, 200, T - 900.)?;
+    for (id, text) in [(1, "周六去爬山吗"), (2, "我家在南京路八号"), (3, "晚安")] {
+        let at = T - 800. + id as f64 * 70.;
+        let there = IncomingMessage {
+            guild_id: 2,
+            channel_id: 200,
+            author_id: 20,
+            author_name: "小红".into(),
+            ..msg(id, text)
+        };
+        e.handle_message(there, at)?;
+        let r = request(e.start(200, &info(), at)?);
+        drop(e.finish(r, Ok(said("嗯")), at + 1.)?);
+    }
+    Ok(())
+}
+fn said(text: &str) -> Completion {
+    completion(json!([{"type":"reply","messages":[text]}]))
+}
+fn search(query: &str) -> Completion {
+    completion(json!([{"type":"search","query":query}]))
+}
+fn first_text(e: &mut Engine<'_>, step: Step<'_>) -> rusqlite::Result<Option<String>> {
+    let Step::Send(mut out) = step else {
+        return Ok(None);
+    };
+    Ok(match e.next_send(&mut out)? {
+        Some(Outgoing::Text { text, .. }) => Some(text),
+        _ => None,
+    })
+}
+
+/// 去查资料的时候，另一边不管删掉几条不相干的消息，都不从头再查一遍、再付一次钱。
+#[tokio::test(flavor = "current_thread")]
+async fn unrelated_remote_deletions_never_repeat_a_search() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    linked(&mut e)?;
+    e.handle_message(msg(9, "帮我查班次"), T)?;
+    let r = request(e.start(100, &info(), T)?);
+    e.handle_delete(200, &[1])?;
+    let ready = task(e.finish(r, Ok(search("班次")), T + 1.)?)
+        .run(&svc, || T + 2.)
+        .await?;
+    e.handle_delete(200, &[2])?;
+    let r = request(e.finish_tools(ready, T + 2.)?);
+    assert!(json!(r.payload()).to_string().contains("乘车安排"));
+    e.handle_delete(200, &[3])?;
+    let step = e.finish(r, Ok(said("末班车十点半")), T + 3.)?;
+    assert_eq!(first_text(&mut e, step)?.as_deref(), Some("末班车十点半"));
+    assert_eq!(db.count_usage(DAY, 1, "mention")?, 2);
+    assert_eq!(db.count_usage(DAY, 1, "search")?, 1);
+    Ok(())
+}
+
+/// 要搜的就是刚删掉的内容：不能拿去搜。
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawn_text_is_not_sent_to_the_search_engine() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    linked(&mut e)?;
+    e.handle_message(msg(9, "小红家怎么走"), T)?;
+    let r = request(e.start(100, &info(), T)?);
+    e.handle_delete(200, &[2])?;
+    let step = e.finish(r, Ok(search("南京路八号 怎么走")), T + 1.)?;
+    assert!(matches!(step, Step::Idle) && http.calls.borrow().is_empty());
+    let again = request(e.start(100, &info(), T + 2.)?);
+    assert!(!json!(again.payload()).to_string().contains("南京路"));
+    Ok(())
+}
+
+/// 写答复时另一边删了消息：读过的文章要留在记录里，追问时用得上。
+#[tokio::test(flavor = "current_thread")]
+async fn an_article_stays_in_history_when_a_remote_message_is_deleted() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    linked(&mut e)?;
+    let link = IncomingMessage {
+        author_id: 12,
+        author_name: "乙".into(),
+        mentions_bot: false,
+        ..msg(8, "https://example.org/start")
+    };
+    e.handle_message(link, T)?;
+    e.handle_message(msg(9, "上面那篇讲了什么，和小红说的一样吗"), T)?;
+    let r = request(e.start(100, &info(), T)?);
+    let sid = db.load_conversation(-1, 0)?.next_short_id;
+    let read = completion(json!([{"type":"read","to":sid}]));
+    let ready = task(e.finish(r, Ok(read), T + 1.)?)
+        .run(&svc, || T + 2.)
+        .await?;
+    let r = request(e.finish_tools(ready, T + 2.)?);
+    e.handle_delete(200, &[2])?;
+    drop(e.finish(r, Ok(said("讲坐车的")), T + 3.)?);
+    e.handle_message(msg(10, "具体怎么坐"), T + 60.)?;
+    let r = request(e.start(100, &info(), T + 60.)?);
+    let input = json!(r.payload()).to_string();
+    assert!(input.contains("模拟网页的内容") && !input.contains("南京路"));
+    Ok(())
+}

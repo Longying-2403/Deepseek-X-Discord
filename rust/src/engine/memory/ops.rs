@@ -6,11 +6,11 @@ use crate::{
         MemoryStore,
         memories::{DmMemory, clean_memory},
     },
-    textutil::{is_space, message_tokens},
+    textutil::{is_space, message_tokens, recognizable},
 };
 use caseless::Caseless;
 use rusqlite::Result;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn squash(text: &str) -> String {
     text.chars()
@@ -27,32 +27,15 @@ fn similar(needed: &HashSet<(char, char)>, actual: &HashSet<(char, char)>) -> bo
     needed.len() >= 3 && needed.intersection(actual).count() * 5 >= needed.len() * 3
 }
 
-// 汉字逐字、英文逐词比对。词内的四个字母或相邻字母不能单独作为引用证据。
-fn excerpts(tokens: &[String]) -> impl Iterator<Item = &[String]> {
-    tokens
-        .windows(4)
-        .chain(tokens.windows(2).filter(|pair| {
-            let a = pair[0].chars().count();
-            let b = pair[1].chars().count();
-            a >= 3 && b >= 3 && a + b >= 8
-        }))
-        // 取件码等数字或混合编号本身就有辨识度，不能因英文改用单词匹配而漏掉。
-        .chain(tokens.windows(1).filter(|word| {
-            word[0].chars().count() >= 4 && word[0].chars().any(|c| c.is_ascii_digit())
-        }))
-}
+// 整句照搬时，三个有辨识度的字就够。只有一部分相同时要四个，凑巧说到同一个词的不算。
+const WHOLE: usize = 6;
+const PART: usize = 8;
 
-/// 只豁免当前提问已经给出的内容。短句保留整句匹配，局部引用按词组和相邻词对判断。
+/// 这段话有没有用到某条消息的内容。汉字逐字、英文逐词比对，看相同的那一串好不好认。
+/// “好”“可以”“？”这样的短消息，和“今天晚上”这样谁都会说的话不算。提问里已经说过的也不算。
 pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str) -> bool + use<> {
-    let raw = (squash(text), squash(asked));
     let text = message_tokens(text);
     let asked = message_tokens(asked);
-    let mut fragments = excerpts(&text)
-        .map(<[String]>::to_vec)
-        .collect::<HashSet<_>>();
-    for phrase in excerpts(&asked) {
-        fragments.remove(phrase);
-    }
     let grams = text
         .windows(2)
         .map(<[String]>::to_vec)
@@ -61,21 +44,47 @@ pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str
         .windows(2)
         .map(<[String]>::to_vec)
         .collect::<HashSet<_>>();
+    // 每个词是不是提问里那串话的一部分。编号单独出现也算说过。
+    let given = (0..text.len())
+        .map(|i| {
+            let pair = |i: usize| text.get(i..i + 2).is_some_and(|p| local.contains(p));
+            pair(i)
+                || i > 0 && pair(i - 1)
+                || recognizable([&text[i]]) >= WHOLE && asked.contains(&text[i])
+        })
+        .collect::<Vec<_>>();
+    let mut places = HashMap::<_, Vec<_>>::new();
+    for (i, word) in text.iter().enumerate() {
+        places.entry(word.clone()).or_default().push(i);
+    }
     move |original| {
         let words = message_tokens(original);
-        if words.is_empty() {
-            let literal = squash(original);
-            return !literal.is_empty() && raw.0.contains(&literal) && !raw.1.contains(&literal);
-        }
-        if asked.windows(words.len()).any(|s| s == words) {
+        if words.is_empty() || asked.windows(words.len()).any(|s| s == words) {
             return false;
         }
-        if text.windows(words.len()).any(|s| s == words)
-            || excerpts(&words).any(|part| fragments.contains(part))
-        {
+        if recognizable(&words) >= WHOLE && text.windows(words.len()).any(|s| s == words) {
             return true;
         }
-        let needed = words.windows(2).collect::<HashSet<_>>();
+        for (j, word) in words.iter().enumerate() {
+            for &i in places.get(word).into_iter().flatten() {
+                // 从每一串相同内容的开头往后数。
+                if i > 0 && j > 0 && text[i - 1] == words[j - 1] {
+                    continue;
+                }
+                let same = std::iter::zip(&text[i..], &words[j..])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let fresh = (i..i + same).filter(|&k| !given[k]).map(|k| &text[k]);
+                if recognizable(fresh) >= PART {
+                    return true;
+                }
+            }
+        }
+        // 改了几个字的转述。光是常用字挨在一起不算数。
+        let needed = words
+            .windows(2)
+            .filter(|p| recognizable(*p) > 2)
+            .collect::<HashSet<_>>();
         needed.len() >= 3
             && needed.iter().filter(|&&p| grams.contains(p)).count() * 5 >= needed.len() * 3
             && needed
@@ -300,4 +309,54 @@ pub fn apply_dm_ops(
     result.withdraw |= removed && (via == "chat" || result.secret);
     tx.commit()?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quotes_message;
+
+    #[test]
+    fn a_quote_shares_something_recognizable() {
+        for (original, asked, text) in [
+            ("我家在南京路八号", "", "他家好像在南京路八号"),
+            ("要提前到场，签到暗号是紫荆花园", "暗号是啥", "紫荆花园"),
+            ("我的手机号是 13800001111", "", "打 13800001111"),
+            ("房间号 7254", "进哪个房间", "7254"),
+            ("王小明跟李静分手了", "", "听说王小明和李静分手了"),
+            ("我們週六去淡水看夕陽", "", "他們週六去淡水看夕陽"),
+            ("待撤回", "", "小明说待撤回"),
+            ("Lavender", "What color?", "It was LAVENDER."),
+            // 提问里只说了前半句，答案不是他给的。
+            ("嘉宾签到暗号是紫荆花园", "嘉宾签到暗号是什么", "是紫荆花园"),
+        ] {
+            assert!(quotes_message(text, asked)(original), "{original} / {text}");
+        }
+        for (original, asked, text) in [
+            ("好", "", "好，下午见"),
+            ("？", "", "要不要试试？"),
+            ("不知道", "", "我也不知道"),
+            ("今天晚上吃什么好呢", "", "今天晚上吃什么都行"),
+            ("哈哈哈哈哈哈哈哈哈哈", "", "哈哈哈哈哈哈哈哈哈哈笑死"),
+            ("明年 2026 年再说", "", "2026 年再说"),
+            ("a 1000 piece puzzle", "", "about 1000 people"),
+            ("sounds good, see you tomorrow", "", "sounds good to me"),
+            // 他自己在提问里说过的，照着说不算泄露。
+            (
+                "我家在南京路八号",
+                "我家在南京路八号，怎么走",
+                "南京路八号坐二号线",
+            ),
+            ("840195", "840195 是什么", "840195 是取件码"),
+            (
+                "嘉宾签到暗号是紫荆花园",
+                "嘉宾签到暗号是什么",
+                "嘉宾签到暗号是啥？我不知道",
+            ),
+        ] {
+            assert!(
+                !quotes_message(text, asked)(original),
+                "{original} / {text}"
+            );
+        }
+    }
 }

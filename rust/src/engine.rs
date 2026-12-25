@@ -87,7 +87,7 @@ pub struct Request<'a> {
 
 impl Request<'_> {
     pub(crate) fn guard(&self) -> DispatchGuard {
-        self.round.lease.guard()
+        self.round.guard()
     }
     pub fn payload(&self) -> llm::Payload<'_> {
         llm::build_payload(self.model, &self.input, &self.options)
@@ -115,7 +115,7 @@ pub enum Failure {
         status: Option<u16>,
         usage: Option<Usage>,
     },
-    /// 调用方确认已计费时传回用量，未发出的调用只释放预留。
+    /// 还没发出去就作废了。调用方确认已计费时传回用量。
     Cancelled(Option<Usage>),
 }
 
@@ -207,6 +207,7 @@ impl<'a> Engine<'a> {
             if !self.current(&round, at)? {
                 return Ok(self.stopped(round));
             }
+            round.begun = true;
             return self.news(round, *discovery, topics, at);
         }
         let completion = match result {
@@ -226,8 +227,7 @@ impl<'a> Engine<'a> {
             // 这批消息已经答过：重说没成就不发照念的那些话，别的照办。
             Err(Failure::Ledger(err)) => return Err(err),
             Err(failure @ (Failure::Timeout | Failure::Rejected { .. }))
-                if round.rewrite.is_some()
-                    && !round.lease.withdrawn()
+                if (round.rewrite.as_ref()).is_some_and(|(first, _)| !round.leaks(first))
                     && self.round_live(&round, at)? =>
             {
                 if let Failure::Rejected { status, usage } = failure {
@@ -250,8 +250,6 @@ impl<'a> Engine<'a> {
             && (completion.content.trim().is_empty()
                 || (completion.finish_reason.as_deref() == Some("length")
                     && !actions::complete_response(&completion.content)));
-        // 截断重试会复用完整请求，不能再把刚撤回的原话发给模型。
-        let live = live.map(|ok| ok && !(retry && round.lease.withdrawn()));
         let outcome = if !matches!(live, Ok(true)) {
             "discarded"
         } else if retry {
@@ -268,6 +266,7 @@ impl<'a> Engine<'a> {
         }
         let receipt = receipt?;
         round.spent += receipt.cost;
+        round.begun = true;
         if retry {
             round.retried = true;
             return self.request(round, input, Thinking::Off, at);
@@ -278,17 +277,15 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
-        let stale = if round.needs_clean_input(&actions) {
-            true
-        } else if picked.is_empty() {
+        let stale = if picked.is_empty() {
             let earlier = round.rewrite.iter().flat_map(|(first, _)| first);
-            let ops = earlier.chain(&actions).filter(|a| !tools::is_tool(a));
-            round.outdated(ops)
+            let all = earlier.chain(&actions).filter(|a| !tools::is_tool(a));
+            round.outdated(all.clone()) || round.leaks(all)
         } else {
-            round.outdated(picked.iter())
+            round.outdated(picked.iter()) || round.leaks(&picked)
         };
         if stale {
-            // 照旧话办不对，提到刚删掉的话也不合适：这份不要，拿现在的内容重新问。
+            // 照旧话办不对，用刚删掉的话也不合适：这份不要，拿现在的内容重新问。
             self.store.set_outcome(receipt.row, "discarded")?;
             let (room, why) = (round.lease.room, "原话改了或删了，重新回答");
             crate::info!("{} {why} | ${:.5}", self.log_name(room), round.spent);
@@ -383,9 +380,9 @@ impl<'a> Engine<'a> {
         failure: Failure,
         at: f64,
     ) -> Result<Step<'a>> {
-        let live = self
-            .live(&round.lease)
-            .map(|ok| ok && !round.lease.withdrawn());
+        // 还没发出去就作废的，也按失效处理：点名留着重新问，办过事的加个 ⚠️，不能没了下文。
+        let cancelled = matches!(failure, Failure::Cancelled(_));
+        let live = self.live(&round.lease).map(|ok| ok && !cancelled);
         let last = self.retire(&round, &live);
         let problem = match &failure {
             Failure::Timeout => "超时".to_owned(),
@@ -398,29 +395,25 @@ impl<'a> Engine<'a> {
             crate::warning!("{name} DeepSeek 调用失败：{problem}");
             self.decided(round.lease.room, format!("出错：{problem}"));
         }
-        let (status, cancelled) = match failure {
+        let status = match failure {
             Failure::Ledger(err) => return Err(err),
             Failure::Cancelled(usage) => {
                 if usage.is_some() {
                     hold.fail(usage, at)?;
                 }
-                (None, true)
+                None
             }
             Failure::Timeout => {
                 hold.timeout(at)?;
-                (None, false)
+                None
             }
             Failure::Rejected { status, usage } => {
                 hold.fail(usage, at)?;
-                (status, false)
+                status
             }
         };
         if !live? {
-            return Ok(if cancelled {
-                Step::Idle
-            } else {
-                give_up(round, last)
-            });
+            return Ok(give_up(round, last));
         }
         let room = round.lease.room;
         if matches!(status, Some(400 | 422)) {
@@ -453,9 +446,7 @@ impl<'a> Engine<'a> {
             room.dm.is_some(),
         )?;
         st.schedule.defer(&policy, round.mode, at, (self.roll)());
-        if let Some(mid) = last
-            && !cancelled
-        {
+        if let Some(mid) = last {
             let mut out = Outbox::new(round.lease, round.mode);
             out.react(mid, "⚠️");
             return Ok(Step::Send(out));
@@ -483,7 +474,7 @@ impl<'a> Engine<'a> {
     fn commit(
         &mut self,
         mut round: Round,
-        mut content: Value,
+        content: Value,
         completion: Completion,
         row: i64,
         at: f64,
@@ -587,19 +578,11 @@ impl<'a> Engine<'a> {
             })
             .collect::<Vec<_>>();
         let mut shown = self.channels[&room.id].shown.clone();
-        let withdrawn = round.lease.withdrawn();
         let mut steps = std::mem::take(&mut round.steps);
-        if withdrawn {
-            // 翻记录的中间问答也可能含有撤回的原文。只留下最初的问题和最终的可用动作。
-            if let Some((question, _)) = steps.drain(..).next() {
-                content = question;
-            }
-            stored = actions::dump_actions(&actions);
-        }
         steps.push((content, stored));
         let rest = steps.split_off(1);
         let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
-        round.shared.strip_context(&mut first, withdrawn)?;
+        round.shared.strip_dm_context(&mut first)?;
         for (index, (user, _)) in rest.iter().enumerate() {
             if let Some(parts) = round.shared.attached.get_mut(&(index + 1)) {
                 parts.locate(0, crate::store::sources::text_lines(user));
@@ -607,7 +590,7 @@ impl<'a> Engine<'a> {
         }
         let save_sources = |index, turn, assistant, answer: &str| -> Result<()> {
             round.tools.documents.save(self.store, index, turn)?;
-            if !withdrawn && let Some(parts) = round.shared.attached.get(&index) {
+            if let Some(parts) = round.shared.attached.get(&index) {
                 parts.save(self.store, turn)?;
             }
             privacy::Quote::record(&round.lease.quotes, &round.lease.asked, answer)
@@ -635,6 +618,12 @@ impl<'a> Engine<'a> {
                     )?;
                     save_sources(index + 1, lookup, reply, &answer)?;
                     reply_turn = Some(reply);
+                }
+                // 等模型的时候删掉的，登记好来源再一起清掉。查到的别的资料照样留着。
+                for quote in round.lease.withdrawn() {
+                    let (channel, mid) = quote.source;
+                    self.store
+                        .withdraw_sources(sql_id(channel)?, &[sql_id(mid)?])?;
                 }
                 Ok(())
             },

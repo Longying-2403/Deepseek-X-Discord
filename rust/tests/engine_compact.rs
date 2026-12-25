@@ -907,3 +907,32 @@ fn check_b404_cut_off_summary_does_not_replace_history() -> Test {
     assert_eq!(db.count_usage(DAY, 1, "summary")?, 2);
     Ok(())
 }
+
+/// 摘要写得太长、碰到输出上限：和以前一样截短了用，不能每次回复都再付一次压缩的钱。
+#[test]
+fn an_overlong_summary_is_cut_instead_of_paid_for_again() -> Test {
+    // 没写满字数就断了的，头一次先留着原话，再来一次还是这样就用它。
+    for (text, tries) in [("内容很长。".repeat(300), 1), ("聊到一半".to_owned(), 2)] {
+        let db = Store::in_memory()?;
+        let cards = CardStore::in_memory()?;
+        let mem = MemoryStore::in_memory()?;
+        let cfg = AppConfig::default();
+        let mut e = open(&db, &cards, &mem, &cfg)?;
+        let before = seed(&db, 5)?.turns.len();
+        for n in 1..=tries {
+            let at = T + 400. + n as f64;
+            let task = e.maintain(100, &info(), Mode::Force, at)?.unwrap();
+            assert_eq!(task.kind(), "summary");
+            let mut c = completed(&text);
+            c.finish_reason = Some("length".into());
+            drop(e.finish_maintenance(task, Ok(c), at)?);
+            let conv = db.load_conversation(100, 1)?;
+            assert_eq!(conv.turns.len() < before, n == tries);
+        }
+        let limit = cfg.engine.summary_max_chars * 2;
+        let kept: String = text.chars().take(limit).collect();
+        assert_eq!(db.load_conversation(100, 1)?.summary, Some(kept));
+        assert_eq!(db.count_usage(DAY, 1, "summary")?, tries);
+    }
+    Ok(())
+}

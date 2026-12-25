@@ -584,3 +584,80 @@ async fn deleting_a_queued_post_releases_the_next_question_without_a_tick() -> T
     assert_eq!(app.mock.prompts.borrow().len(), 2);
     Ok(())
 }
+
+/// 请求碰上故障正等着重试时，别处改设置、这里关功能、频道换分类、要带上的消息删了：
+/// 都要给叫它的人一个答复，用的是现在的设置和记录。
+async fn change_during_a_retry(change: &str) -> Test {
+    use dsbot::settings::Scope;
+    let app = App::new()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.engine
+        .settings
+        .set(Scope::Category(190), "persona", &json!("新分类的人设"))?;
+    bot.engine.link_channels(100, 200, now())?;
+    let mut other = message(749, "周六去爬山吗");
+    other["channel_id"] = "200".into();
+    other["guild_id"] = "2".into();
+    other["mentions"] = json!([]);
+    bot.event(event("MESSAGE_CREATE", other), now()).await?;
+    app.mock.response.replace(Some((503, json!({}))));
+    let ask = message(750, "<@999> 在吗");
+    bot.event(event("MESSAGE_CREATE", ask), now()).await?;
+    let work = timeout(Duration::from_millis(500), bot.drain());
+    assert!(work.await.is_err());
+    match change {
+        "别的服务器" => drop(bot.engine.settings.set(
+            Scope::Guild(2),
+            "vision",
+            &json!(false),
+        )?),
+        "这个服务器" => drop(bot.engine.settings.set(
+            Scope::Guild(1),
+            "vision",
+            &json!(false),
+        )?),
+        "删消息" => {
+            let gone = json!({"id":"749","channel_id":"200","guild_id":"2"});
+            bot.event(event("MESSAGE_DELETE", gone), now()).await?;
+        }
+        _ => {
+            let mut moved = guild(1)["channels"][0].clone();
+            moved["guild_id"] = "1".into();
+            moved["parent_id"] = "190".into();
+            bot.event(event("CHANNEL_UPDATE", moved), now()).await?;
+        }
+    }
+    bot.drain().await?;
+    let posts = app.mock.sent(POSTS);
+    assert_eq!(posts.len(), 1, "{change}：没有回");
+    assert_eq!(posts[0]["message_reference"]["message_id"], "750");
+    // 第一次没成的不算钱，之后只问了一次。
+    let prompts = app.mock.prompts.borrow();
+    assert_eq!(prompts.len(), 2);
+    let sent = prompts[1].to_string();
+    assert!(prompts[0].to_string().contains("周六去爬山吗"));
+    assert_eq!(sent.contains("周六去爬山吗"), change != "删消息");
+    assert_eq!(sent.contains("新分类的人设"), change == "换分类");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_changed_elsewhere_during_a_retry_do_not_lose_the_question() -> Test {
+    change_during_a_retry("别的服务器").await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_changed_here_during_a_retry_do_not_lose_the_question() -> Test {
+    change_during_a_retry("这个服务器").await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_channel_moved_during_a_retry_does_not_lose_the_question() -> Test {
+    change_during_a_retry("换分类").await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_deleted_during_a_retry_is_left_out_of_the_question() -> Test {
+    change_during_a_retry("删消息").await
+}
