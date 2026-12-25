@@ -105,6 +105,13 @@ jobs:
       - name: 构建正式镜像
         run: docker build --target deployment -f rust/Dockerfile --build-arg CARGO_BUILD_JOBS=4 -t dsbot-rust:local .
 
+      # 语音加密库升级后可能不配套：头像会亮，别人却听不到。放一段声音，在对面解密了听
+      - name: 点歌放出来的声音对面听得到
+        run: >-
+          docker run --rm --network none --read-only --tmpfs /tmp -e DSBOT_NEED_SOUND=1 -e PYTHONDONTWRITEBYTECODE=1
+          -v "$PWD/tests:/t/tests:ro" -v "$PWD/rust/src/voice:/t/rust/src/voice:ro" -w /t
+          --entrypoint python dsbot-rust:local -m unittest tests.test_voice_sound
+
       - name: 用正式的 Compose 文件离线跑一遍
         run: |
           work=$(mktemp -d)

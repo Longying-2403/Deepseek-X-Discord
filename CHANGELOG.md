@@ -26,6 +26,7 @@
 - **长回复**。Rust 和 Python 在修补被截断的输出时只保留完整的回复文字，避免因缺少范围等字段而误执行操作。没按格式写的长回答照样发出去。
 - 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的 1～5 条回复和 3.0.7 的长回复修复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
 - **Rust 版：B 站点歌**。和 Python 版用同一份点歌代码，`/ds-music` 和聊天里点歌都能用。去掉了只能放本地文件、只能在一个频道用的旧做法，`DSBOT_MUSIC_DIR` 等四个环境变量不再使用。
+- **点歌有头像、没有声音**。语音加密用的 davey 从 0.2 起换了用法，discord.py 2.7 还不会用。重新构建镜像时装到新版，就会进得了频道、头像也亮，别人却听不到。现在固定用配套的版本。每次构建镜像后还会放一段声音，在对面解密了听。Rust 和 Python 均已更新。
 - **Rust 版：不再漏回**。以前有人改错字、删旧消息、别的频道记了记忆，或任何服务器改了设置，正在进行的回复都会作废，之后也不补。现在只有和这一轮有关的变化才作废，作废了会重新回答。
 - **Rust 版：断线、限流、服务器故障和归档帖子**都不再丢消息。某个频道一次出错也不再让整个 Bot 重启。
 - **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
@@ -65,6 +66,7 @@
 - **Long replies.** Both editions recover only complete reply text from truncated JSON so missing fields cannot change the scope of an operation. A long answer in plain text is still sent.
 - This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5, flexible replies from 3.0.6 and the fix for cut-off long replies from 3.0.7. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
 - **Rust: music from Bilibili**, using the same code as the Python edition, through `/ds-music` or in chat. The local-library player and its four `DSBOT_MUSIC_*` variables are gone.
+- **Songs that nobody could hear.** Version 0.2 of davey, the voice encryption library, changed how it is used, and discord.py 2.7 doesn't support that yet. An image rebuilt with the new version joined the channel and lit up its avatar, but stayed silent for everyone. The two libraries are now pinned to versions that work together, and every image build plays a tone and checks that a listener can decrypt and hear it. Fixed in both editions.
 - **Rust: replies are no longer dropped.** An edit, a deletion, a memory saved in another channel or a setting changed in any server used to cancel every reply in progress for good. Now only a change that affects the round cancels it, and the round is then answered again.
 - **Rust: reconnects, rate limits, server outages and archived threads** no longer lose messages, and a single error in one channel no longer restarts the whole bot.
 - **Rust: missing features added**: changing the persona in chat, the full `/dsadmin 状态` panel, logs, automatic compaction when the context is too long, and finding people by name who spoke earlier. When a search or a file read isn't possible, the bot says why.

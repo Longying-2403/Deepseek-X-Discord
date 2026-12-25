@@ -80,7 +80,7 @@ if (Test-Path -LiteralPath '..\.dsbot-rust\cargo\bin\cargo.exe') {
 python -S tests/compare_rust.py
 ```
 
-[持续集成](.github/workflows/tests.yml) 在推送到 `rust` 时分开跑四部分，互不影响。格式和静态检查，用 Python 3.12 生成参考输出的 Rust 测试，正式镜像的自检、建库、升级和备份还原，以及 Python 3.11、3.12、3.13 回归测试。P2 完成时的对照包括 122 组分段、31 组模型、42 组文本、49 组人设卡、304 组动作与历史、383 组限速和计价样例。动作样例包含当前系统提示词的 35 条输出示例。
+[持续集成](.github/workflows/tests.yml) 在推送到 `rust` 时分开跑四部分，互不影响。格式和静态检查，用 Python 3.12 生成参考输出的 Rust 测试，正式镜像的自检、放一段声音看对面听不听得到、建库、升级和备份还原，以及 Python 3.11、3.12、3.13 回归测试。P2 完成时的对照包括 122 组分段、31 组模型、42 组文本、49 组人设卡、304 组动作与历史、383 组限速和计价样例。动作样例包含当前系统提示词的 35 条输出示例。
 
 P3 增加 1,030 组对照，包含 396 组配置和设置、169 组提示词、127 组消息和工具结果、272 组历史和隐私处理、66 组模型请求与响应。最后一组中的[两轮对话测试](rust/tests/llm.rs)从读取配置开始，经过设置覆盖、提示词拼接和消息渲染，逐项核对群聊和私信的请求体。
 
@@ -309,7 +309,7 @@ docker run --rm --env-file "$TEST_ENV" --read-only --cap-drop ALL \
 | --- | --- | --- |
 | Bot 主程序 | [Rust 镜像](rust/Dockerfile) 以 Rust 为入口，保留 Python 解析和语音依赖。原 [Python 镜像](Dockerfile) 继续使用原有挂载 | 加载 [Rust 覆盖配置](docker-compose.rust.yml) 切换，同一数据目录只运行一个实例 |
 | 文件与图片 | [受限子进程](dsbot/files.py) 使用 Python、charset-normalizer、Pillow 和 pypdf 的加密扩展。Linux 上保留降权、内存、CPU 和时间限制 | P7 验证受限用户可以读取解析代码，超时可终止，主进程不直接解析上传文件 |
-| 点歌与语音 | 辅助进程沿用 [dsbot/music.py](dsbot/music.py)、yt-dlp、FFmpeg、discord.py 语音扩展、PyNaCl 和 davey | NAS 实测连接与退出，以及 B 站下载和解码。待在真实语音频道试听 |
+| 点歌与语音 | 辅助进程沿用 [dsbot/music.py](dsbot/music.py)、yt-dlp、FFmpeg、discord.py 语音扩展、PyNaCl 和 davey | NAS 实测连接与退出，以及 B 站下载和解码。[声音测试](tests/test_voice_sound.py)在镜像里放一段声音，在对面解密了听。真实语音频道里进得去，声音待再次试听 |
 | 桌面操作 | 主人电脑上的 [小程序](desktop_agent/agent.py) 使用 Python 3.11 以上、aiohttp 和独立的 `agent.toml`，主动连回 Bot | P9 保留现有授权协议和可选端口 |
 
 切换 Bot 主程序后，镜像中仍有依赖 Python 的辅助组件时，逐项替换并验收后再移除相应依赖。
