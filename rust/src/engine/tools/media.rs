@@ -56,6 +56,9 @@ struct Entry {
 }
 
 impl Recent {
+    pub fn has_file(&self, mid: u64) -> bool {
+        self.0.iter().any(|e| e.mid == mid && !e.files.is_empty())
+    }
     pub fn note(&mut self, m: &mut IncomingMessage) {
         // 编辑和补预览的更新不带收到的时间。没换掉的文件、链接，看过就是看过。
         let old = self

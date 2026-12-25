@@ -144,6 +144,8 @@ struct Mock {
     failing: Rc<Cell<u32>>,
     paused: Rc<Pause>,
     answer: Rc<RefCell<Option<Value>>>,
+    /// 接下来几次依次这样答，用完才照常回答。
+    answers: Rc<RefCell<VecDeque<Value>>>,
     response: Rc<RefCell<Option<(u16, Value)>>>,
     /// 单独查得到的频道，路径到内容。
     rooms: Rc<RefCell<HashMap<String, Value>>>,
@@ -313,6 +315,7 @@ impl Http for Mock {
             .answer
             .borrow_mut()
             .take()
+            .or_else(|| self.answers.borrow_mut().pop_front())
             .unwrap_or_else(|| json!({"actions":[{"type":"reply","messages":["收到啦"]}]}));
         Ok((
             200,

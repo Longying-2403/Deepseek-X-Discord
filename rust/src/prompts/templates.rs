@@ -93,6 +93,8 @@ pub const REMIND_LIST: &str = r#"⏰ {name} 在这里设着的提醒：
 想取消：`/ds-dm 提醒`。"#;
 pub const REMIND_WHICH: &str = r#"⏰ {name}，分不出要取消哪一条，用 `/ds-dm 提醒` 自己选：
 {entries}"#;
+pub const REMIND_CALL: &str = r#"⏰ {name}，查看、取消提醒要 @ 我说，也可以用 `/ds-dm 提醒` 自己来。"#;
+pub const REMIND_WHO: &str = r#"⏰ 分不清是谁要的提醒，这次没设。要提醒的话 @ 我再说一次。"#;
 pub const REMIND_NOTE_SET: &str = r#"（{name} 点了确认，提醒设好了：{what}。到点会自动发，不用你再管。）"#;
 pub const REMIND_NOTE_DECLINED: &str = r#"（{name} 点了取消，「{text}」那条提醒没有设。）"#;
 pub const REMIND_NOTE_FAILED: &str = r#"（{name} 要的提醒没设成：{reason}。已经告诉他了。）"#;
@@ -251,7 +253,7 @@ pub const SYSTEM_RULES: &str = r#"你在一个 Discord 群聊里，和大家一�
 14. 点歌：{"type": "music", "op": "play", "query": "歌名 歌手，或者 B站链接"}
    - op 还可以是 skip（切歌）、pause（暂停）、resume（继续）、stop（停止，离开语音频道）、queue（看在放什么、后面还有什么）、clear（清空后面排着的，正在放的接着放），这几个不写 query。
    - 删歌：{"type": "music", "op": "remove", "query": "歌名"} 或者 {"type": "music", "op": "remove", "index": 2}；删他自己最近点的那首就只写 {"type": "music", "op": "remove"}。
-   - 一次最多点 3 首。好几个人同时点歌、删歌时，加上 "to": 那个人那条消息的编号。
+   - 一次最多点 3 首。好几个人同时点歌、删歌时，还有没人叫你、有人接着让你放歌切歌时，加上 "to": 那个人那条消息的编号。
 15. 提醒：{"type": "remind", "to": 他那条消息的编号, "at": "2026-11-21 09:00", "text": "开会", "say": "到点时你要说的那句话"}
    - 只在被叫到、有人要你到某个时间提醒他（或者提醒别人、提醒大家）时用，和 reply 放在一起。
    - 时间：他说的是具体的时刻就写 at（照聊天记录里写的今天的日期、星期换算成 "年-月-日 时:分"，24 小时制）；说的是"半小时后""两小时后"这种就写 "in_minutes": 30，不写 at，别自己算钟点。没说清楚几点的（"明天提醒我"），先问他，不写 remind。
@@ -262,7 +264,7 @@ pub const SYSTEM_RULES: &str = r#"你在一个 Discord 群聊里，和大家一�
    - 只能设一次性的：要每天、每周重复的，照实说现在只能设一次。「这里能用的」里说没开提醒时别用，直说这里没开。
 
 card、memory、remind 可以和 reply 放在一起，记完顺便回一句。
-read、search、recall、persona、who、music 只在被叫到时用（「这里能用的」里写了没人叫你时也能搜的，search 没人叫你也能用，一次只搜一个；写了没人叫你时也能打开链接的，read 没人叫你也能用，一次只开一个链接），read、search、recall、who、music 可以一起用；image 被叫到或者没人叫你时都能用，也可以和 read、search 一起用。用这些动作的时候这一次只输出它们，结果给你之后再回复。
+read、search、recall、persona、who、music 只在被叫到时用（你正跟他们聊着、有人接着让你放歌切歌设提醒的，也算叫到了你，动作里写上 to；「这里能用的」里写了没人叫你时也能搜的，search 没人叫你也能用，一次只搜一个；写了没人叫你时也能打开链接的，read 没人叫你也能用，一次只开一个链接），read、search、recall、who、music 可以一起用；image 被叫到或者没人叫你时都能用，也可以和 read、search 一起用。用这些动作的时候这一次只输出它们，结果给你之后再回复。
 不说话就输出 {"actions": []}。
 
 ## 例子

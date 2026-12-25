@@ -184,6 +184,9 @@ pub(super) struct RoundTools {
 }
 
 impl RoundTools {
+    pub fn has_file(&self, mid: u64) -> bool {
+        self.recent.has_file(mid)
+    }
     pub fn begin_step(&mut self) {
         self.before = Some(self.recent.clone());
     }

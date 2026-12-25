@@ -536,3 +536,35 @@ async fn only_the_caller_sees_their_own_recent_dm_once_even_without_guild_histor
     assert!(!latest(&app).contains(NOTE));
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_without_a_mention_does_not_bring_private_words_along() -> Test {
+    let app = setup()?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.engine
+        .settings
+        .set(Scope::Guild(1), "proactive", &json!(true))?;
+    private(&app, &mut bot, NOTE).await?;
+    // 别人叫了它，它答了，接着留意这场聊天。
+    let mut other = message(630, "<@999> 在吗");
+    other["author"] = json!({"id":"12","username":"小红"});
+    bot.event(event("MESSAGE_CREATE", other), now()).await?;
+    bot.drain().await?;
+    // 本人没 @ 它、接着让它设提醒。算叫了它，但私信里聊的不带。
+    let mut plain = message(631, "十分钟后提醒我关火");
+    plain["mentions"] = json!([]);
+    let at = now() + 80.;
+    bot.event(event("MESSAGE_CREATE", plain), at).await?;
+    let remind = json!({"actions":[{"type":"remind","to":2,"in_minutes":10,"text":"关火"}]});
+    app.mock.answers.borrow_mut().push_back(remind);
+    bot.tick(at + 10.).await?;
+    bot.drain().await?;
+    let text = latest(&app);
+    assert!(text.contains("在叫你，回应一下") && text.contains("提醒我关火"));
+    assert!(!text.contains(NOTE), "{text}");
+    // 真的叫了它才带上。
+    ask(&app, &mut bot, 1).await?;
+    assert!(latest(&app).contains(NOTE));
+    Ok(())
+}

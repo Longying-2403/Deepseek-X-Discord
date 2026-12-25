@@ -236,6 +236,7 @@ impl MemoryRound {
         else {
             return Ok(CardChange::Denied);
         };
+        // 要本人明确叫它。没 @ 它、接着聊的时候说的不算，免得旁人一句话就改了他的卡。
         if !m.trigger || m.is_bot || (!m.addressed() && !m.private) {
             return Ok(CardChange::Denied);
         }

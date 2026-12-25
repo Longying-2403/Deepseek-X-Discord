@@ -293,6 +293,25 @@ class Memory(unittest.IsolatedAsyncioTestCase):
         await engine.drain()
         self.assertNotIn("准备期末考试", user_text(chats(llm)[-1]))  # 带过一次就不再带
 
+    async def test_own_dm_stays_out_when_they_did_not_really_call_it(self):
+        # 没 @ 它、接着聊的时候让它点歌：按叫了它来办，但私信里聊的不带（说好了他叫它时才带）
+        song = '{"actions": [{"type": "music", "op": "play", "query": "晴天"}]}'
+        engine, llm, transport, clock = dm_engine(
+            chat([ACTIONS(REPLY(1, "收到")), ACTIONS(REPLY(1, "在")), song, ACTIONS(REPLY(1, "先进个语音频道"))]), defaults={"proactive": True}
+        )
+        await engine.handle_message(dm(1, "我在准备期末考试"))
+        await engine.drain()
+        await engine.handle_message(msg(2, "@小D 在吗", author=12, name="小雨", mentions_bot=True))
+        await engine.drain()
+        clock.advance(60)
+        await engine.handle_message(msg(3, "放首晴天"))
+        clock.advance(10)
+        await engine.tick()
+        await engine.drain()
+        text = user_text(chats(llm)[-1])
+        self.assertIn("在叫你，回应一下", text)
+        self.assertNotIn("期末考试", text)
+
     async def test_dm_of_one_person_is_not_shown_for_another(self):
         engine, llm, transport, clock = dm_engine(chat([ACTIONS(REPLY(1, "收到"))]), defaults={"share_memory": True})
         await engine.handle_message(dm(1, "我的秘密是喜欢小雨"))

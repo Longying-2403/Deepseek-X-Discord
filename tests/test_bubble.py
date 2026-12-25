@@ -96,6 +96,12 @@ class Case(unittest.IsolatedAsyncioTestCase):
         await self.wait(engine, clock, 61)
         return engine, llm, transport, clock, searcher
 
+    async def test_it_does_not_claim_what_it_cannot_do(self):
+        answer = '{"actions": [{"type": "music", "op": "play", "query": "晴天"}, {"type": "reply", "messages": ["放上了"]}]}'
+        engine, llm, transport, clock, searcher = await self.bubbled([answer, answer])
+        self.assertGreaterEqual(len(llm.calls), 1)
+        self.assertEqual(transport.sent, [])  # 冒泡时没人叫它，放不了歌：不能说放上了
+
     async def again(self, engine, clock):
         """有人理了上一次冒的泡，然后又安静了 4 小时。"""
         st = engine.states[CHANNEL]

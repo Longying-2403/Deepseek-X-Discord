@@ -210,7 +210,7 @@ impl<'a> Engine<'a> {
             round.begun = true;
             return self.news(round, *discovery, topics, at);
         }
-        let completion = match result {
+        let mut completion = match result {
             Ok(result) => result,
             Err(Failure::Rejected {
                 status: Some(400 | 413 | 422),
@@ -277,6 +277,18 @@ impl<'a> Engine<'a> {
             return self.request(round, input, Thinking::Off, at);
         }
         let (actions, _) = interpret(&round, &completion);
+        if round.following || round.asked_mid_chat() {
+            let ids = round.unknown(&actions);
+            if !ids.is_empty() {
+                let found = self.store.load_authors(round.sync.key, &ids)?;
+                let older = found.into_iter();
+                round.older = older.map(|(n, (uid, _))| (n as i32, uid as u64)).collect();
+            }
+        }
+        let asked = round.asked(&actions);
+        if !asked.is_empty() {
+            return self.called(&round, &asked, receipt.row, at);
+        }
         let picked = if round.rewrite.is_none() {
             self.pick(&round, &actions, at)?
         } else {
@@ -305,6 +317,12 @@ impl<'a> Engine<'a> {
             input.truncate(input.len().saturating_sub(2));
         } else if !picked.is_empty() {
             return self.tool_step(round, input, picked, receipt.row, at);
+        } else if round.beyond(&actions) {
+            // 办不了，连同“办好了”之类的话一起不要，当成没话说。
+            let kinds: std::collections::BTreeSet<_> = actions.iter().map(Action::kind).collect();
+            let name = self.log_name(round.lease.room);
+            crate::info!("{name} 没人叫它，办不了 {kinds:?}，不说话");
+            completion.content = actions::dump_actions(&[]);
         } else if round.mode == Mode::Mention && round.memory.recited(&actions) {
             self.store.set_outcome(receipt.row, "recited")?;
             round.rewrite = Some((actions, receipt.row));
@@ -321,6 +339,23 @@ impl<'a> Engine<'a> {
         }
 
         self.close(round, input, completion, receipt.row, at)
+    }
+
+    /// 没人 @ 它的时候它只能说话，办不了，说了“歌点了”也是空话。这份不要，按他们叫了它马上重来一轮。
+    fn called(&mut self, round: &Round, asked: &[u64], row: i64, at: f64) -> Result<Step<'a>> {
+        self.store.set_outcome(row, "discarded")?;
+        let (room, why) = (round.lease.room, "有人接着让它办事，按叫了它来办");
+        crate::info!("{} {why} | ${:.5}", self.log_name(room), round.spent);
+        self.decided(room, why.into());
+        if let Some(st) = self.channels.get_mut(&room.id) {
+            for m in &mut st.queue.messages {
+                if asked.contains(&m.message_id) {
+                    (m.trigger, m.asked) = (true, true);
+                }
+            }
+            st.schedule.asked(at, (self.roll)());
+        }
+        Ok(Step::Idle)
     }
 
     /// 这一轮不用再问了：写进记录，准备发送。
@@ -535,6 +570,7 @@ impl<'a> Engine<'a> {
         }
         // 在删减点名列表之前核对提醒的原发起人，不能回落到另一位用户。
         let before = actions.len();
+        let lost = round.lost_reminder(&actions);
         let calls_unchanged = round
             .numbered
             .iter()
@@ -633,8 +669,9 @@ impl<'a> Engine<'a> {
             Vec::new()
         };
         let view = self.settings.view(room.context());
+        let (askers, chat) = round.reminders(&mut actions);
         let st = self.channels.get_mut(&room.id).unwrap();
-        let cards = self.reminders.actions(
+        let mut cards = self.reminders.actions(
             &ReminderRound {
                 guild_id: sql_id(room.guild)?,
                 channel_id: cid,
@@ -643,12 +680,17 @@ impl<'a> Engine<'a> {
                 kind: round.kind(),
                 now: at,
                 numbered: &round.numbered,
-                targets: &round.targets,
+                targets: &askers,
+                chat: &chat,
                 deleted: st.deleted.make_contiguous(),
                 people: &people,
             },
             &actions,
         )?;
+        if lost && let Some((_, m)) = round.numbered.iter().rev().find(|(_, m)| m.trigger) {
+            let text = crate::prompts::REMIND_WHO.into();
+            cards.push(reminders::Card::plain(m, text));
+        }
         actions.retain(|a| !matches!(a, Action::Remind { .. }));
         if dropped
             && actions.is_empty()
@@ -680,6 +722,11 @@ impl<'a> Engine<'a> {
             "pass"
         };
         let policy = Policy::new(self.store, self.cfg, &view, cid, room.dm.is_some())?;
+        if round.asked_mid_chat() {
+            // 说了话、加了表情、记下了、发了确认提醒的按钮，都算办了。
+            let active = !actions.is_empty() || !cards.is_empty();
+            st.schedule.answered(&policy, active, at, (self.roll)());
+        }
         st.schedule
             .finish(&policy, round.mode, &actions, at, (self.roll)())?;
         if !quiet {

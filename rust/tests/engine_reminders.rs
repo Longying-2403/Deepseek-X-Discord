@@ -31,6 +31,7 @@ fn messages() -> Vec<(i32, IncomingMessage)> {
 
 fn round(numbered: &[(i32, IncomingMessage)]) -> ReminderRound<'_> {
     ReminderRound {
+        chat: &[],
         guild_id: 1,
         channel_id: 100,
         private: false,

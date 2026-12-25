@@ -211,6 +211,8 @@ pub struct IncomingMessage {
     pub links_parsed: bool,
     pub received_at: f64,
     pub trigger: bool,
+    /// 没 @ 它、接着聊的时候让它办事，已经按叫了它办过。只算一次。
+    pub asked: bool,
     pub awaiting_embeds: bool,
     pub from_owner: bool,
     pub mentioned: Vec<(u64, String)>,

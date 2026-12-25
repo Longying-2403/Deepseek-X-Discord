@@ -27,7 +27,7 @@ fn snapshot(m: IncomingMessage) -> Value {
         "author_id":m.author_id,"author_name":m.author_name,"text":m.text,"is_bot":m.is_bot,
         "parent_id":m.parent_id,"category_id":m.category_id,"reply_to_id":m.reply_to_id,
         "reply_to_bot":m.reply_to_bot,"mentions_bot":m.mentions_bot,"images":images,"files":files,
-        "stickers":m.stickers,"links":m.links,"received_at":m.received_at,"trigger":m.trigger,
+        "stickers":m.stickers,"links":m.links,"received_at":m.received_at,"trigger":m.trigger,"asked":m.asked,
         "awaiting_embeds":m.awaiting_embeds,"from_owner":m.from_owner,"mentioned":m.mentioned,"private":m.private})
 }
 

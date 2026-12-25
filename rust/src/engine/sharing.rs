@@ -485,7 +485,8 @@ impl Engine<'_> {
                 .is_some_and(|(g, _)| cross_enabled(g as u64));
         }
         for (_, m) in numbered.iter().filter(|(_, m)| m.trigger && !m.is_bot) {
-            if s.marks.contains_key(&m.author_id) {
+            // 说好了他叫它时才带。没 @ 它、接着让它办事的不带，也不算带过。
+            if s.marks.contains_key(&m.author_id) || (!m.addressed() && !m.private) {
                 continue;
             }
             let since = st.digests.get(&m.author_id).copied().unwrap_or_default();

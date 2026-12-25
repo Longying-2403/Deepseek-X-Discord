@@ -2,6 +2,7 @@
 use super::*;
 use dsbot::{
     engine::budget::Budget,
+    settings::Scope,
     voice::{Place, Voice},
 };
 use tokio::sync::mpsc;
@@ -241,6 +242,119 @@ async fn the_model_asks_for_a_song_and_answers_with_what_really_happened() -> Te
     assert!(second.contains("（点歌：加进队列了：《晴天》）"));
     assert!(second.contains("1. 《晴天》"));
     assert_eq!(app.mock.sent(POSTS).len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_song_asked_for_in_an_ongoing_chat_is_really_requested() -> Test {
+    let app = App::new()?;
+    let mut helper = Helper::new();
+    helper.voice.set_places(
+        1,
+        vec![Place {
+            id: 150,
+            name: "客厅".into(),
+            ..Default::default()
+        }],
+    );
+    let svc = app.services().with_voice(helper.voice.clone());
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("GUILD_CREATE", listening()), now()).await?;
+    bot.engine
+        .settings
+        .set(Scope::Guild(1), "proactive", &json!(true))?;
+    let call = event("MESSAGE_CREATE", message(820, "<@999> 在吗"));
+    bot.event(call, app.at).await?;
+    bot.drain().await?;
+    assert_eq!(app.mock.sent(POSTS).len(), 1);
+    // 接着聊，没有 @ 它。它这时候说点了也没用，要真的去点。
+    let mut plain = message(821, "进语音频道放首晴天吧");
+    plain["mentions"] = json!([]);
+    bot.event(event("MESSAGE_CREATE", plain), app.at + 80.)
+        .await?;
+    let play = json!({"type":"music","op":"play","query":"晴天"});
+    app.mock.answers.borrow_mut().extend([
+        json!({"actions":[play, {"type":"reply","messages":["歌点了，等它起"]}]}),
+        json!({ "actions": [play] }),
+    ]);
+    bot.tick(app.at + 90.).await?;
+    let work = async {
+        loop {
+            if let Some(msg) = helper.last("request") {
+                break msg;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let msg = tokio::select! {
+        done = bot.drain() => panic!("没等结果就结束了 {done:?}"),
+        msg = timeout(Duration::from_secs(5), work) => msg?,
+    };
+    assert_eq!(app.mock.prompts.borrow().len(), 3);
+    assert_eq!(app.mock.sent(POSTS).len(), 1, "还没办的事不能说办了");
+    assert_eq!(msg["items"][0]["user_id"], 11);
+    assert_eq!(msg["items"][0]["query"], "晴天");
+    assert_eq!(msg["items"][0]["voice"]["name"], "客厅");
+    let done = json!({"op":"done","key":msg["key"],"texts":["开始播放：《晴天》"],"queued":0});
+    bot.event(from_helper(done), now()).await?;
+    bot.drain().await?;
+    let sent = app.mock.sent(POSTS);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["message_reference"]["message_id"], "821");
+    assert!(
+        app.mock.prompts.borrow()[3]
+            .to_string()
+            .contains("（点歌：开始播放：《晴天》）")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn songs_in_that_round_are_asked_for_by_the_one_who_said_it() -> Test {
+    let app = App::new()?;
+    let mut helper = Helper::new();
+    let svc = app.services().with_voice(helper.voice.clone());
+    let mut bot = app.online(&svc, policy()).await?;
+    bot.event(event("GUILD_CREATE", listening()), now()).await?;
+    bot.engine
+        .settings
+        .set(Scope::Guild(1), "proactive", &json!(true))?;
+    let call = event("MESSAGE_CREATE", message(830, "<@999> 在吗"));
+    bot.event(call, app.at).await?;
+    bot.drain().await?;
+    // #2 小明在语音频道里。#3 小红不在，她让它放歌，按叫了它重来一轮。
+    for (mid, user, text) in [(831, "11", "哈哈"), (832, "12", "放首晴天")] {
+        let mut plain = message(mid, text);
+        plain["mentions"] = json!([]);
+        plain["author"] = json!({"id":user,"username":"群友"});
+        bot.event(event("MESSAGE_CREATE", plain), app.at + 80.)
+            .await?;
+    }
+    let play = |to: i32| json!({"type":"music","op":"play","query":"晴天","to":to});
+    // 重来的那一轮里，写明是谁就算谁的，没写就算她的。
+    app.mock.answers.borrow_mut().extend([
+        json!({ "actions": [play(3)] }),
+        // 停歌没写是谁要的，旁边又有别人说话：不停。
+        json!({"actions":[{"type":"music","op":"stop"}, play(2), {"type":"music","op":"play","query":"稻香"}]}),
+    ]);
+    bot.tick(app.at + 90.).await?;
+    let work = async {
+        loop {
+            if let Some(msg) = helper.last("request") {
+                break msg;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let msg = tokio::select! {
+        done = bot.drain() => panic!("没等结果就结束了 {done:?}"),
+        msg = timeout(Duration::from_secs(5), work) => msg?,
+    };
+    let items = msg["items"].as_array().unwrap();
+    let users: Vec<_> = items.iter().map(|i| i["user_id"].clone()).collect();
+    assert_eq!(users, [11, 12]);
+    // 各看各的语音频道，不会借旁人的。
+    assert!(items[0]["voice"].is_object() && items[1]["voice"].is_null());
     Ok(())
 }
 

@@ -504,6 +504,20 @@ impl Schedule {
         Ok(())
     }
 
+    /// 有人接着让它办事，马上按叫了它重来一轮。隔一阵再看下一次。
+    pub fn asked(&mut self, now: f64, roll: f64) {
+        self.waiting_since = None;
+        self.gap_until = now + 30. + percentile(roll) * 15.;
+    }
+
+    /// 重来的那一轮完了。说了话、加了表情就接着留意，又没话说的话算它没话说。
+    pub fn answered(&mut self, p: &Policy<'_>, active: bool, now: f64, roll: f64) {
+        self.passes = if active { 0 } else { self.passes + 1 };
+        if self.following && self.passes >= FOLLOW_PASSES {
+            self.stop_following(p, now, roll);
+        }
+    }
+
     pub fn sent(&mut self, p: &Policy<'_>, mode: Mode, success: bool) -> Result<()> {
         if success {
             self.send_failures = 0;

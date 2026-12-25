@@ -432,6 +432,37 @@ async fn proactive_read_is_one_url_no_attachment_and_has_own_search_quota() -> T
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn nobody_called_so_a_search_still_runs_but_no_song_is_claimed_afterwards() -> Test {
+    let (cfg, db, http, parser) = (
+        AppConfig::default(),
+        Store::in_memory()?,
+        Mock::default(),
+        Parser::default(),
+    );
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?
+        .with_roll(|| 0.)
+        .with_tools(&svc);
+    e.settings.set(Scope::Guild(1), "proactive", &json!(true))?;
+    let mut m = msg(1, "最近流行什么歌");
+    m.mentions_bot = false;
+    e.handle_message(m, T)?;
+    let req = request(e.start(100, &info(), T + 60.)?);
+    let song = json!({"type":"music","op":"play","query":"晴天"});
+    let claim = json!({"type":"reply","messages":["放上了"]});
+    // 一起写了搜索，搜索照办。
+    let look = json!([{"type":"search","query":"流行歌"}, song, claim]);
+    let step = e.finish(req, Ok(completion(look)), T + 61.)?;
+    let ready = task(step).run(&svc, || T + 62.).await?;
+    let req = request(e.finish_tools(ready, T + 63.)?);
+    // 搜完也办不了点歌，不能说放上了。
+    let step = e.finish(req, Ok(completion(json!([song, claim]))), T + 64.)?;
+    assert!(matches!(step, Step::Idle));
+    assert!(e.pending(100).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn successful_reads_follow_history_and_edited_sources_are_read_again() -> Test {
     let (cfg, db, http, parser) = (
         AppConfig::default(),

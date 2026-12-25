@@ -10,7 +10,7 @@ use super::{
     sync::SyncContext,
 };
 use crate::{
-    actions::Action,
+    actions::{Action, MusicOp, ReminderOp},
     config::AppConfig,
     llm::{RequestOptions, Thinking, build_messages},
     models::{ChannelInfo, ChatMessage, Completion, IncomingMessage, Role},
@@ -29,10 +29,14 @@ pub(super) struct Round {
     pub tools: super::tools::RoundTools,
     pub lease: Lease,
     pub mode: Mode,
+    /// 正跟着这里的聊天，没人 @ 它。
+    pub following: bool,
     pub conv: Conversation,
     pub numbered: Vec<(i32, IncomingMessage)>,
     pub targets: Vec<i32>,
     pub messages: BTreeMap<i64, i64>,
+    /// 更早的几条是谁说的。只查动作里写到的。
+    pub older: BTreeMap<i32, u64>,
     pub stickers: Vec<String>,
     pub notes: Vec<i64>,
     pub reminder_notes: usize,
@@ -64,15 +68,82 @@ impl Round {
         self.lease.batch.current(id)
     }
 
-    /// 按模型看到的点名确定是谁要办的。
+    /// 这一批里别人说的话。
+    fn people(&self) -> impl DoubleEndedIterator<Item = &(i32, IncomingMessage)> {
+        self.numbered.iter().filter(|(_, m)| !m.is_bot)
+    }
+
+    /// to 写的是谁的话。写的是更早的消息，就看那个人这次有没有说话。认不出的编号当成没写。
+    fn named<'m>(
+        &'m self,
+        to: Option<i32>,
+        otherwise: Option<&'m IncomingMessage>,
+    ) -> Option<&'m IncomingMessage> {
+        let Some(sid) = to else {
+            return otherwise;
+        };
+        let here = self.people().find(|(n, _)| *n == sid);
+        match (here, self.older.get(&sid)) {
+            (Some((_, m)), _) => Some(m),
+            (None, Some(&uid)) => {
+                let mut theirs = self.people().filter(|(_, m)| m.author_id == uid);
+                theirs.next_back().map(|(_, m)| m)
+            }
+            (None, None) => otherwise,
+        }
+    }
+
+    /// 按模型看到的点名确定是谁要办的。没写、写错了就是最后叫它的人。
+    /// 那个人没 @ 它、是接着聊的时候让它办事的，就只办他自己那件：写明是旁人的，照旁人自己的身份来。
     fn asker(&self, to: Option<i32>) -> Option<&IncomingMessage> {
-        let sid = to
-            .filter(|n| self.targets.contains(n))
-            .or_else(|| self.targets.last().copied())?;
-        self.numbered
-            .iter()
-            .find(|(n, m)| *n == sid && m.trigger && !m.is_bot)
-            .map(|(_, m)| m)
+        let called = |sid: i32| {
+            let mut found = self.people().filter(|(n, m)| *n == sid && m.trigger);
+            found.next().map(|(_, m)| m)
+        };
+        if let Some(sid) = to.filter(|n| self.targets.contains(n)) {
+            return called(sid);
+        }
+        let last = called(*self.targets.last()?)?;
+        if from_chat(last) {
+            self.named(to, Some(last))
+        } else {
+            Some(last)
+        }
+    }
+
+    /// 替谁点歌。停歌、切歌要看他在不在那个语音频道里：接着聊的时候让它办的，旁边还有别人说话，就要写明是谁。
+    pub(super) fn listener(&self, to: Option<i32>, op: &MusicOp) -> Option<&IncomingMessage> {
+        let m = self.caller(to)?;
+        let sure = to.is_some()
+            || !from_chat(m)
+            || matches!(op, MusicOp::Play(_) | MusicOp::Queue)
+            || same_person(self.people().map(|(_, m)| m)).is_some();
+        sure.then_some(m)
+    }
+
+    /// 接着聊的时候让它办的那一轮里，写了旁人更早要的提醒，这次又没有他的话。
+    pub(super) fn lost_reminder(&self, actions: &[Action]) -> bool {
+        self.asked_mid_chat()
+            && actions
+                .iter()
+                .any(|a| matches!(a, Action::Remind { to, .. } if self.asker(*to).is_none()))
+    }
+
+    /// 核对过是谁要的提醒：编号换成他那条的。没真的叫它的人只能设新的，另外列出来。
+    pub(super) fn reminders(&self, actions: &mut [Action]) -> (Vec<i32>, Vec<i32>) {
+        let mut askers = Vec::new();
+        for a in actions {
+            if let Action::Remind { to, .. } = a
+                && let Some(m) = self.caller(*to)
+                && let Some((sid, _)) = self.people().find(|(_, x)| x.message_id == m.message_id)
+            {
+                *to = Some(*sid);
+                askers.push(*sid);
+            }
+        }
+        askers.extend(&self.targets);
+        let chat = self.people().filter(|(_, m)| from_chat(m));
+        (askers, chat.map(|(n, _)| *n).collect())
     }
 
     /// 先确定发起人，再检查原话。不能转由同轮的其他人授权。
@@ -110,6 +181,88 @@ impl Round {
                 .into_iter()
                 .flat_map(Action::texts)
                 .any(|text| self.lease.leaks(text))
+    }
+
+    /// 正跟着聊的那一轮里，它写了别人让它办、要被叫到才能办的动作：返回是哪几句话让它办的。
+    /// 只有点歌、设提醒、记长期记忆和看文件算。改人设、改人设卡、取消提醒、操作电脑要明确叫它。
+    /// 上网搜、找图、打开链接另有自己的开关，查卡和翻记录是它自己想查，也不算。
+    /// 分不清是谁要的就不办：放歌、提醒都照这个人的身份来，不能算到旁人头上。
+    pub(super) fn asked(&self, actions: &[Action]) -> Vec<u64> {
+        if !self.following || !self.steps.is_empty() {
+            return Vec::new();
+        }
+        let speaker = same_person(self.people().map(|(_, m)| m));
+        // 没写是谁要的：看它这次在回谁。只有一个人在说话就是他。
+        let answered = actions.iter().filter_map(|a| match a {
+            Action::Reply { target, .. } => self.named(target.to, None),
+            _ => None,
+        });
+        let likely = same_person(answered).or(speaker);
+        let file = |sid: i32| {
+            let mid = self.messages.get(&sid.into());
+            mid.is_some_and(|&mid| self.tools.has_file(mid as u64))
+        };
+        let mut out = Vec::new();
+        for a in actions {
+            let who = match a {
+                Action::Music {
+                    to,
+                    op: MusicOp::Play(_) | MusicOp::Queue,
+                } => self.named(*to, likely),
+                // 停歌、切歌要看他在不在那个语音频道里。它在回谁，不等于是谁要停。
+                Action::Music { to, .. } => self.named(*to, speaker),
+                Action::Remind {
+                    to,
+                    op: ReminderOp::Add { .. },
+                } => self.named(*to, likely),
+                Action::Memory(_) => likely,
+                // to 是带文件的那条，不一定是他说的。
+                Action::Read { to } if file(*to) => likely.or_else(|| self.named(Some(*to), None)),
+                _ => continue,
+            };
+            // 撤回了的不办。@ 过它的、已经按叫了它办过的，没办成也不再来一次。
+            if let Some(m) = who
+                && from_chat(m)
+                && !m.asked
+                && !self.lease.batch.gone(m.message_id)
+                && !out.contains(&m.message_id)
+            {
+                out.push(m.message_id);
+            }
+        }
+        out
+    }
+
+    /// 没人叫它的时候，写了办不了的事。话里多半说办了，其实没有。
+    /// 记东西不算：没人叫它时说过的话，定期整理也会记下来。
+    pub(super) fn beyond(&self, actions: &[Action]) -> bool {
+        self.mode != Mode::Mention
+            && actions.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::Music { .. }
+                        | Action::Remind { .. }
+                        | Action::Persona { .. }
+                        | Action::Desktop { .. }
+                )
+            })
+    }
+
+    /// 有人没 @ 它、接着聊的时候让它办事，按叫了它重来的这一轮。
+    pub(super) fn asked_mid_chat(&self) -> bool {
+        self.numbered.iter().any(|(_, m)| m.trigger && m.asked)
+    }
+
+    /// 动作里写到、又不在这一批里的编号。
+    pub(super) fn unknown(&self, actions: &[Action]) -> Vec<i64> {
+        let to = actions.iter().filter_map(|a| match a {
+            Action::Music { to, .. } | Action::Remind { to, .. } => *to,
+            Action::Reply { target, .. } => target.to,
+            Action::Read { to } => Some(*to),
+            _ => None,
+        });
+        let here = |sid: &i32| self.numbered.iter().any(|(n, _)| n == sid);
+        to.filter(|sid| !here(sid)).map(i64::from).collect()
     }
 
     /// 叫它的那几条，按先后。
@@ -159,6 +312,21 @@ impl Round {
         }
         options
     }
+}
+
+/// 没 @ 它，也不是私信：接着聊的时候说的。
+fn from_chat(m: &IncomingMessage) -> bool {
+    !m.addressed() && !m.private
+}
+
+/// 都是同一个人说的，就是他最后那句。
+fn same_person<'m>(
+    mut said: impl Iterator<Item = &'m IncomingMessage>,
+) -> Option<&'m IncomingMessage> {
+    let first = said.next()?;
+    said.try_fold(first, |last, m| {
+        (m.author_id == last.author_id).then_some(m)
+    })
 }
 
 fn prompt(
@@ -536,10 +704,12 @@ impl<'a> Engine<'a> {
             spent: 0.,
             thinking,
             mode,
+            following,
             conv,
             numbered,
             targets,
             messages,
+            older: BTreeMap::new(),
             owner,
             stickers: info.stickers.clone(),
             started: at,

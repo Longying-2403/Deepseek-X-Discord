@@ -375,7 +375,8 @@ impl MemoryRound {
         let mut done = HashSet::new();
         for (_, m) in numbered {
             let uid = m.author_id as i64;
-            if m.is_bot || !m.trigger || !done.insert(uid) {
+            // 说好了他叫它时才用上。没 @ 它、接着让它办事的不带。
+            if m.is_bot || !m.trigger || !m.addressed() || !done.insert(uid) {
                 continue;
             }
             let source = self.snapshot.public_memory(env, uid)?;

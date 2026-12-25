@@ -62,6 +62,7 @@ from .models import (
 )
 from .prompts import (
     REMIND_AMBIGUOUS,
+    REMIND_CALL,
     REMIND_CANCELLED,
     REMIND_CONFIRM,
     REMIND_DECLINED,
@@ -83,6 +84,7 @@ from .prompts import (
     REMIND_SET,
     REMIND_STALE,
     REMIND_WHICH,
+    REMIND_WHO,
     BUBBLE_GREET,
     REACH_FREE,
     REACH_NOTE,
@@ -262,6 +264,8 @@ def _queue_view(action: Action) -> bool:
 
 # 用完要再问一次模型的动作。read / search / recall / persona / who / music 只在被叫到时能用；image 主动聊天时也能用
 TOOL_KINDS = ("read", "search", "recall", "persona", "image", "who", "music", "desktop")
+# 没人叫它的时候写了这些，办不了，话里却多半说办了：连话一起不发。记东西不算，没人叫它时说过的话，定期整理也会记下来
+CALL_ONLY = ("music", "remind", "persona", "desktop")
 AUTO_SEARCH = "autosearch"  # usage 表里的 kind：没人叫它时它自己搜的（主动搜索），和被叫到时的 search 分开数
 MEMORY_KINDS = ("card", "memory", "dm_memory")  # 改人设卡、长期记忆、私信记忆：和回话放在一起，不用再问一次模型
 MAX_WHO = 2
@@ -613,6 +617,11 @@ def _ago(seconds: float) -> str:
 _SECRET_WORDS = ("保密", "秘密", "别告诉", "不要告诉", "别说出去", "不要说出去", "别跟别人说", "不要跟别人说", "别让别人知道", "不要让别人知道", "私下")
 
 
+def _same_person(said: list[IncomingMessage]) -> IncomingMessage | None:
+    """都是同一个人说的，就是他最后那句。"""
+    return said[-1] if len({m.author_id for m in said}) == 1 else None
+
+
 def _secret(lines: list[str]) -> bool:
     """私信里的这段对话提到了要保密：不带到服务器的频道里。"""
     return any(word in line for line in lines for word in _SECRET_WORDS)
@@ -792,6 +801,7 @@ class ChannelState:
     last_eval_at: float = 0.0
     last_speak_at: float = 0.0
     following: bool = False  # 正跟着这里的聊天（它开了口、或者被叫过）
+    noted: bool = False  # 这一轮真的记下了什么（加了 📝）
     passes: int = 0  # 跟着的时候连着几次决定不说
     next_check_at: float = 0.0  # 平时：下一次什么时候看一眼（0 = 还没看过，有人说话就看）
     gap_until: float = 0.0  # 这之前不主动判断（刚说过话、刚判断过）
@@ -1097,7 +1107,7 @@ class Engine:
                 m.trigger = True
                 st.mention_due = True
                 self._kick(st)
-        elif not m.addressed and m.trigger:
+        elif was_addressed and not m.addressed and m.trigger:
             m.trigger = False
             st.mention_due = any(x.trigger for x in st.pending)
         return True
@@ -1952,7 +1962,9 @@ class Engine:
         st.waiting_since = None
         st.next_check_at = now + self._check_interval(view)
 
-    def _after_round(self, st: ChannelState, view: View, kind: str, spoke: bool, reacted: bool, bubble: bool = False) -> None:
+    def _after_round(
+        self, st: ChannelState, view: View, kind: str, spoke: bool, reacted: bool, bubble: bool = False, asked: bool = False
+    ) -> None:
         """一轮问完模型以后：定下一次什么时候再主动判断、要不要（接着）跟着这场聊天。按模型的决定算，不按发没发成功算
         （没权限发言的频道也不会一直判断）。"""
         now = self.clock()
@@ -1961,6 +1973,10 @@ class Engine:
         # 冒泡以后有人接话，要能接着聊：这个频道没开主动发言也跟着（跟着的规矩一样）
         can_follow = not st.private and bool(view.follow) and (bool(view.proactive) or bubble)
         if kind == "mention":
+            if asked:  # 有人没 @ 它、接着让它办事，重来的那一轮：说了话、加了表情就接着留意，又没话说的话算它没话说
+                st.passes = 0 if spoke or reacted else st.passes + 1
+                if st.following and st.passes >= FOLLOW_PASSES:
+                    self._stop_following(st, view, now)
             if spoke:
                 st.gap_until = now + self.rng.uniform(*SPEAK_GAP)
                 if can_follow:  # 有人叫了它、它也回了：接下来留意这场聊天
@@ -2073,13 +2089,14 @@ class Engine:
         targets: list[int],
         kind: str,
     ) -> None:
-        """模型写的 remind：只在被叫到时办，算在叫它的那个人头上（to 写的不是这一轮叫它的消息就算最后叫它的那个人）。"""
+        """模型写的 remind：只在被叫到时办，算在叫它的那个人头上（见 _asker）。"""
         if kind != "mention" or not targets:
             return
-        by_sid = dict(numbered)
         for action in reminds:
-            sid = action.to if action.to in targets else targets[-1]
-            asker = by_sid.get(sid)
+            asker = self._asker(st, numbered, targets, action.to)
+            if asker is None and any(m.asked for sid, m in numbered if sid in targets):
+                await self._remind_card(st.channel_id, REMIND_WHO)  # 接着聊的那一轮里写了旁人更早要的，这次又没有他的话
+                continue
             if asker is None or asker.is_bot or asker.channel_id != st.channel_id or asker.message_id in st.deleted:
                 continue  # 连通的别的频道的人叫的：到那边去设
             name = one_line(asker.author_name or "某人", 32)
@@ -2087,6 +2104,8 @@ class Engine:
                 text: str | None = REMIND_FAILED.format(name=name, reason=REMIND_OFF)
             elif action.op == "add":
                 text = await self._remind_add(st, action, asker, name)
+            elif not (asker.addressed or asker.private):
+                text = REMIND_CALL.format(name=name)  # 没 @ 它、接着聊的时候说的：只能设新的
             elif action.op == "cancel":
                 text = self._remind_cancel(st, action, asker, name)
             else:
@@ -2783,6 +2802,7 @@ class Engine:
         thinking = view.mention_thinking if kind == "mention" else view.proactive_thinking
         base_tokens = self.ec.max_output_tokens if thinking == "off" else self.ec.max_thinking_tokens
         max_tokens = min(MAX_OUTPUT_CAP, base_tokens + OWNER_EXTRA_TOKENS) if any(m.from_owner for m in triggers) else None
+        following = kind == "proactive" and st.following
         started = self.clock()
         try:
             user_content, completion, cost, row = await self._ask_with_fallback(
@@ -2799,6 +2819,19 @@ class Engine:
             await self._on_error(st, kind, exc, now, batch, targets, conv, info)
             return
         self._vetted(st)
+
+        asked = self._asked_to_act(st, completion, numbered) if following and st.generation == generation else []
+        if asked:
+            # 它这时候只能说话，办不了：说了“歌点了”也是空话。这份不要，按他们叫了它马上重来一轮
+            log.info("频道 %s：有人接着让它办事，按叫了它来办 | $%.5f", st.channel_id, cost)
+            self.store.set_outcome(row, "discarded")
+            st.last_decision = "有人接着让它办事，按叫了它来办"
+            for m in asked:
+                m.trigger = m.asked = True
+            st.mention_due = True
+            st.waiting_since = None  # 隔一阵再看下一次；这次算不算没话说，等重来的那一轮完了再说（见 _after_round）
+            st.gap_until = self.clock() + self.rng.uniform(*SPEAK_GAP)
+            return
 
         # 主动聊天时也能上网找图（发图是群友的日常）；其他要查资料的动作只在被叫到时用。
         # 主动聊天时找不了（冷却中、次数用完）就当它没说要找图，不为它多问一次模型
@@ -2914,7 +2947,9 @@ class Engine:
         try:
             spoke, reacted, failed_media = await self._execute(st, actions, kind, targets, elapsed=self.clock() - started)
         finally:
-            self._after_round(st, view, kind, decided_reply, decided_react, bubble)
+            asked_here = any(m.asked for m in triggers)
+            did = decided_react or (asked_here and (st.noted or bool(reminds)))  # 记下了、发了确认提醒的按钮，也算办了
+            self._after_round(st, view, kind, decided_reply, did, bubble, asked_here)
             if bubble:
                 self._bubble_done(st, view, decided_reply, actions)
             self.store.set_outcome(row, "recited" if row in self._recited_rows else outcome)
@@ -3031,6 +3066,10 @@ class Engine:
                 actions = [Action("reply", targets[-1] if targets and not st.private else None, reply_messages([text]))]
             return actions, dump_actions(actions)
         tools = [a for a in actions if a.kind in TOOL_KINDS]
+        if kind != "mention" and any(a.kind in CALL_ONLY for a in actions) and not any(a.kind in extra_tools for a in tools):
+            # 没人叫它，这些事办不了：连同“办好了”之类的话一起不要，当成没话说
+            log.info("频道 %s：没人叫它，办不了 %s，不说话", st.channel_id, "、".join(sorted({a.kind for a in actions if a.kind in CALL_ONLY})))
+            return [], dump_actions([])
         if not tools:
             return actions, stored
         if not allow_tools:
@@ -3053,6 +3092,67 @@ class Engine:
             return picked, dump_actions(picked)
         actions = [a for a in actions if a.kind not in TOOL_KINDS]  # 没被叫到、或者已经查过一次了
         return actions, dump_actions(actions)
+
+    def _asked_to_act(self, st: ChannelState, completion: Completion, numbered: list[tuple[int, IncomingMessage]]) -> list[IncomingMessage]:
+        """正跟着聊的那一轮（没人 @ 它）里，它写了别人让它办、要被叫到才能办的动作：返回是哪几句话让它办的。
+        只有点歌、设提醒、记长期记忆和看文件算。改人设、改人设卡、取消提醒、操作电脑要明确叫它；上网搜、找图、打开链接另有
+        自己的开关，查卡和翻记录是它自己想查，也不算。
+        分不清是谁要的就不办：放歌、提醒都照这个人的身份来，不能算到旁人头上。"""
+        if completion.finish_reason == "length" and not complete_response(completion.content):
+            return []
+        actions = parse_response(completion.content)[0]
+        people = {sid: m for sid, m in numbered if not m.is_bot}
+        speaker = _same_person(list(people.values()))
+        # 没写是谁要的：看它这次在回谁；只有一个人在说话就是他
+        def named(to: int | None, otherwise: IncomingMessage | None) -> IncomingMessage | None:
+            return self._named(st, people, to, otherwise)
+
+        answered = [m for a in actions if a.kind == "reply" and (m := named(a.to, None)) is not None]
+        likely = _same_person(answered) or speaker
+        out: list[IncomingMessage] = []
+        for a in actions:
+            if a.kind == "music":
+                # 停歌、切歌要看他在不在那个语音频道里。它在回谁，不等于是谁要停
+                m = named(a.to, likely if a.op in (None, "play", "queue") else speaker)
+            elif a.kind == "remind" and a.op == "add":
+                m = named(a.to, likely)
+            elif a.kind == "memory":
+                m = likely
+            elif a.kind == "read" and st.msg_by_sid.get(a.to) in st.recent_files:
+                m = likely or named(a.to, None)  # to 是带文件的那条，不一定是他说的
+            else:
+                continue
+            # 撤回了的不办。@ 过它的、已经按叫了它办过的，没办成也不再来一次
+            if m is not None and not m.addressed and not m.asked and any(m is x for x in st.pending) and all(m is not x for x in out):
+                out.append(m)
+        return out
+
+    def _named(
+        self, st: ChannelState, people: dict[int, IncomingMessage], to: int | None, otherwise: IncomingMessage | None
+    ) -> IncomingMessage | None:
+        """动作里的 to 写的是谁的话（people：这一批里别人说的）。写的是更早的消息，就看那个人这次有没有说话；
+        没写、编号认不出来就是 otherwise。"""
+        if to is None or to in people:
+            return otherwise if to is None else people[to]
+        found = self.store.load_authors(st.conv.key, [to]).get(to)
+        if found is None:
+            return otherwise
+        return next((m for _, m in sorted(people.items(), reverse=True) if m.author_id == found[0]), None)
+
+    def _asker(
+        self, st: ChannelState, numbered: list[tuple[int, IncomingMessage]], targets: list[int], to: int | None
+    ) -> IncomingMessage | None:
+        """这件事是替谁办的：to 写的是叫它的那条就是那个人，没写、写错了就是最后叫它的人。
+        最后那个人没 @ 它、是接着聊的时候让它办事的，就只办他自己那件：写明是旁人的，照旁人自己的身份来。"""
+        if not targets:
+            return None
+        by_sid = dict(numbered)
+        if to in targets:
+            return by_sid.get(to)
+        last = by_sid.get(targets[-1])
+        if last is None or last.addressed or last.private:
+            return last
+        return self._named(st, {sid: m for sid, m in numbered if not m.is_bot}, to, last)
 
     async def _tool_step(
         self,
@@ -3116,7 +3216,7 @@ class Engine:
                             and i < len(ordered)
                             and ordered[i].kind == "music"
                             and ordered[i].op == "remove"
-                            and self._music_to(ordered[i], targets) == self._music_to(action, targets)
+                            and self._music_who(st, ordered[i], numbered, targets) is self._music_who(st, action, numbered, targets)
                         ):
                             also.append(ordered[i])
                             i += 1
@@ -3391,18 +3491,17 @@ class Engine:
 
     # ------------------------------------------------------------------ 点歌
 
-    @staticmethod
-    def _music_to(action: Action, targets: list[int]) -> int | None:
-        """music 动作替谁办：写了 to（而且那条消息在叫它）就是那条消息的人，没写就是最后一个叫它的。"""
-        return action.to if action.to in targets else (targets[-1] if targets else None)
-
     def _music_who(
         self, st: ChannelState, action: Action, numbered: list[tuple[int, IncomingMessage]], targets: list[int]
     ) -> IncomingMessage | None:
-        """替谁点歌（那条消息被删了、是 bot 发的就是 None）。"""
-        to = self._music_to(action, targets)
-        m = dict(numbered).get(to) if to is not None else None
-        return None if m is None or m.is_bot or m.message_id in st.deleted else m
+        """替谁点歌（那条消息被删了、是 bot 发的就是 None）。
+        停歌、切歌要看他在不在那个语音频道里：接着聊的时候让它办的，旁边还有别人说话，就要写明是谁。"""
+        m = self._asker(st, numbered, targets, action.to)
+        if m is None or m.is_bot or m.message_id in st.deleted:
+            return None
+        if action.to is None and action.op not in (None, "play", "queue") and not (m.addressed or m.private):
+            return m if _same_person([x for _, x in numbered if not x.is_bot]) is not None else None
+        return m
 
     async def _music_section(
         self,
@@ -4272,6 +4371,7 @@ class Engine:
         """改人设卡、长期记忆、私信记忆（只是写进数据库）。改成了就在要求的那条消息上加 📝。返回剩下要执行的动作。
         seen：这次请求里它看得到的人设卡（不含它这次自己写的）。history：这一轮之前的记录。
         trusted：这一轮只有群友说的话（没有文件、链接、搜索结果之类外来的内容），私信记忆的敏感标记才能往下调。"""
+        st.noted = False
         mine = [a for a in actions if a.kind in MEMORY_KINDS]
         if not mine:
             return actions
@@ -4315,6 +4415,7 @@ class Engine:
             if mid is not None and mid not in marked:
                 marked.add(mid)
                 await self._safe_react(st, mid, "📝")
+        st.noted = bool(marked)
         if refused:
             self._drop_from_record(st, refused)
         return [a for a in actions if a.kind not in MEMORY_KINDS]
@@ -4374,7 +4475,7 @@ class Engine:
             return None
         assert self.cards is not None
         m = by_sid.get(action.to) if action.to is not None else None
-        if m is None or m.is_bot or not m.addressed:
+        if m is None or m.is_bot or not m.addressed:  # 没 @ 它、接着聊的时候说的也不算，免得旁人一句话就改了他的卡
             log.info("频道 %s：#%s 不是本人这一轮叫它的消息，没改人设卡", st.channel_id, action.to)
             return None
         if m.message_id in st.deleted:
@@ -4679,8 +4780,8 @@ class Engine:
         marks: list[tuple[int, str | None, str]] = []
         done: set[int] = set()
         for m in triggers:
-            if m.is_bot or m.author_id in done:
-                continue
+            if m.is_bot or m.author_id in done or not m.addressed:
+                continue  # 说好了他叫它时才带：没 @ 它、接着让它办事的不带
             done.add(m.author_id)
             entries = self._dm_memory_texts(st, view, m.author_id)
             if entries is None:
@@ -5997,8 +6098,8 @@ class Engine:
             cross = all(self.settings.view(g).cross_server for g in self._sync_guilds(st.channel_id))
         crossed: set[int] = set()  # 只是因为“跨服务器”才带得上的频道：说了要保密的那段不带（组里的服务器也一样）
         for m in triggers:
-            if m.is_bot or m.author_id in marks:
-                continue
+            if m.is_bot or m.author_id in marks or not (m.addressed or m.private):
+                continue  # 说好了他叫它时才带：没 @ 它、接着让它办事的不带，也不算带过
             since = st.digest_seen.get(m.author_id, 0)
             pool = [item for g in here for item in self.interactions.get((g, m.author_id), ())]
             if cross:

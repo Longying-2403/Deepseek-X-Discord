@@ -121,6 +121,7 @@ class IncomingMessage:
     links: list[LinkRef] = field(default_factory=list)  # 能打开的网页链接（图片、GIF、Discord 自己的链接不算）
     received_at: float = 0.0
     trigger: bool = False  # 引擎设置：这条点名通过了限速，需要立刻回应
+    asked: bool = False  # 引擎设置：没 @ 它、接着聊的时候让它办事，已经按叫了它办过（只算一次）
     awaiting_embeds: bool = False  # 带链接但预览还没到（Discord 会稍后补上）
     from_owner: bool = False  # 引擎设置：发言的是 OWNER_ID（dsowner）本人
     mentioned: list[tuple[int, str]] = field(default_factory=list)  # 这条消息 @ 到的人（不含 bot）：(用户 ID, 显示的名字)

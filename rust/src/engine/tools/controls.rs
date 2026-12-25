@@ -211,7 +211,7 @@ pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<St
     let mut unknown = false;
     for action in actions {
         if let Action::Music { to, op } = action {
-            if let Some(m) = r.caller(*to) {
+            if let Some(m) = r.listener(*to, op) {
                 if !matches!(op, MusicOp::Queue) {
                     orders.insert(m.message_id);
                 }

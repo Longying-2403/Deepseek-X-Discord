@@ -43,6 +43,8 @@ pub struct ReminderRound<'a> {
     pub now: f64,
     pub numbered: &'a [(i32, IncomingMessage)],
     pub targets: &'a [i32],
+    /// 没 @ 它、接着聊的时候说的那几条。这样只能设新的，查看和取消要明确叫它。
+    pub chat: &'a [i32],
     pub deleted: &'a [u64],
     pub people: &'a [(u64, String)],
 }
@@ -56,7 +58,7 @@ pub struct Card {
 }
 
 impl Card {
-    fn plain(asker: &IncomingMessage, text: String) -> Self {
+    pub(super) fn plain(asker: &IncomingMessage, text: String) -> Self {
         Self {
             text,
             confirm: None,
@@ -324,6 +326,9 @@ impl<'a> Reminders<'a> {
                 ));
             } else if matches!(op, ReminderOp::Add { .. }) {
                 cards.push(self.add(ctx, asker, &name, op)?);
+            } else if ctx.chat.contains(&sid) {
+                let text = fmt(p::REMIND_CALL, &[("name", &name)]);
+                cards.push(Card::plain(asker, text));
             } else {
                 cards.push(Card::plain(
                     asker,
