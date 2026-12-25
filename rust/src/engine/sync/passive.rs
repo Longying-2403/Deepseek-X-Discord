@@ -35,7 +35,7 @@ impl Engine<'_> {
             || room.parent.is_some()
         {
             if shared.is_none() {
-                self.channels.get_mut(&id).unwrap().clear();
+                self.shut(id)?;
             }
             return Ok(());
         }
@@ -100,7 +100,7 @@ impl Engine<'_> {
                 st.queue.omitted + skipped
             },
             max_chars: ec.max_chars_per_message,
-            context: st.edit_notes.values().cloned().collect(),
+            context: st.edit_notes.values().map(|n| n.text.clone()).collect(),
             ..Default::default()
         };
         if shared.is_some() {

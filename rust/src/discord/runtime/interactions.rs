@@ -14,9 +14,9 @@ use serde_json::json;
 
 #[derive(Default)]
 pub(super) struct Notices {
-    current: Option<Notice>,
+    pub(super) current: Option<Notice>,
 }
-struct Notice {
+pub(super) struct Notice {
     token: String,
     guild: Option<u64>,
     channel: u64,
@@ -41,11 +41,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         body: Value,
     ) -> bool {
         let api = self.api.clone();
-        self.write_now(
-            async move { Ok(api.call(method, &path, Some(body)).await.ok().map(|_| iid)) },
-        )
-        .await
-        .is_ok_and(|id| id.is_some())
+        let done = self
+            .write_now(
+                async move { Ok(api.call(method, &path, Some(body)).await.ok().map(|_| iid)) },
+            )
+            .await;
+        matches!(done, Ok(Written::Done(Some(_)) | Written::Pending))
     }
     async fn callback(&mut self, iid: u64, token: &str, body: Value) -> bool {
         let path = format!("/interactions/{iid}/{token}/callback");
@@ -118,7 +119,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             }
             let mut response = reply(plan.preview());
             response["data"]["embeds"] =
-                json!([{"description":announce::compose(title,body,false)}]);
+                json!([{"description":announce::compose(title,body,notice.scope == "dm")}]);
             response["data"]["components"] = json!([{"type":1,"components":[
                 {"type":2,"style":4,"label":"确认发送","custom_id":format!("news:send:{key}")},
                 {"type":2,"style":2,"label":"取消","custom_id":format!("news:cancel:{key}")}
@@ -148,18 +149,14 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if plan != self.plan(&notice.scope, at)? {
             return Ok(Some(reply("收件范围已改变，请重新预览公告。")));
         }
-        if !self
-            .callback(
-                i.id,
-                token,
-                json!({"type":7,"data":{"content":"正在发送公告…","components":[],"embeds":[]}}),
-            )
-            .await
-        {
-            return Ok(None);
-        }
         self.announcing = true;
         let (db, api) = (self.db, self.api.clone());
+        let back = Box::new(Notice {
+            content: Some((title.clone(), body.clone(), plan.clone())),
+            ..notice
+        });
+        let callback = format!("/interactions/{}/{token}/callback", i.id);
+        let ack = json!({"type":7,"data":{"content":"正在发送公告…","components":[],"embeds":[]}});
         let path = format!(
             "/webhooks/{}/{token}/messages/@original",
             self.policy.application
@@ -167,19 +164,29 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let stop = self.stopping.subscribe();
         self.jobs.push(Box::pin(async move {
             if *stop.borrow() {
-                return Ok(Done::Announced);
+                return Ok(Done::Announced(None));
+            }
+            // 确实收下了这次点击才发。没收下的话按钮还在，主人会再点一次，不能发两遍。
+            if api.call("POST", &callback, Some(ack)).await.is_err() {
+                crate::warning!("Discord 没收下发公告的确认，公告没有发");
+                // 也可能收下了，只是回话丢了：那边的按钮已经没了，说一声要重新来。
+                let lost = "没能确认这次点击，公告没有发。请重新使用 /dsowner 公告。";
+                let _ = api
+                    .call("PATCH", &path, Some(json!({"content":lost})))
+                    .await;
+                return Ok(Done::Announced(Some(back)));
             }
             let text = plan
                 .send_until(&title, &body, db, &api, at, || *stop.borrow())
                 .await
                 .unwrap_or_else(|_| "公告未全部完成，请先核对已发送的内容。".into());
             if *stop.borrow() {
-                return Ok(Done::Announced);
+                return Ok(Done::Announced(None));
             }
             let mut body = reply(text)["data"].take();
             body.as_object_mut().unwrap().remove("flags");
             let _ = api.call("PATCH", &path, Some(body)).await;
-            Ok(Done::Announced)
+            Ok(Done::Announced(None))
         }));
         Ok(None)
     }
@@ -329,6 +336,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         i: &Interaction,
         at: f64,
     ) -> Result<Option<Vec<(u64, String)>>> {
+        let card =
+            i.guild.is_none() && (i.command == "ds-rp" || i.custom_id.starts_with("ds:card:"));
         // 只验证本次操作依赖的服务器。列候选和按名称消歧时才需要查多服。
         let query = if i.command == "ds-dm" && i.path == "服务器" {
             let name = i.options["服务器"].as_str().unwrap_or_default().trim();
@@ -347,9 +356,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             } else {
                 GuildQuery::ByName(name)
             }
-        } else if (i.command == "ds-dm" && matches!(i.path.as_str(), "状态" | "个人提示词"))
+        } else if card
+            || (i.command == "ds-dm" && matches!(i.path.as_str(), "状态" | "个人提示词"))
             || i.custom_id.starts_with("ds:prompt:")
-            || (i.guild.is_none() && (i.command == "ds-rp" || i.custom_id.starts_with("ds:card:")))
         {
             let Some((gid, _)) = self.db.dm_home(i.user as i64)? else {
                 return Ok(Some(Vec::new()));
@@ -357,7 +366,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             if self.state.unavailable.contains(&(gid as u64)) {
                 return Ok(None);
             }
-            GuildQuery::ById(gid as u64)
+            if card {
+                GuildQuery::Card(gid as u64)
+            } else {
+                GuildQuery::ById(gid as u64)
+            }
         } else {
             return Ok(Some(Vec::new()));
         };
@@ -366,16 +379,14 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             _ => None,
         };
         let state = &mut self.state;
-        let found = state
-            .candidates(&self.api, &mut self.engine, i.user, at, query)
-            .await;
+        let ask = state.candidates(&self.api, &mut self.engine, i.user, at, query);
+        let found = self.jobs.wait(ask).await;
         if let Some(old) = fallback
             && found.as_ref().is_some_and(Vec::is_empty)
         {
             let others = GuildQuery::NextAfter(old);
-            return Ok(state
-                .candidates(&self.api, &mut self.engine, i.user, at, others)
-                .await);
+            let ask = state.candidates(&self.api, &mut self.engine, i.user, at, others);
+            return Ok(self.jobs.wait(ask).await);
         }
         Ok(found)
     }

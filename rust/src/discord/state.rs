@@ -26,9 +26,30 @@ const MEMBER_PARALLELISM: usize = 4;
 
 pub(super) enum GuildQuery<'a> {
     ById(u64),
+    /// 改自己的人设卡，不看那里开没开私信。
+    Card(u64),
     ByName(&'a str),
-    Suggest { words: &'a str, home: Option<u64> },
+    Suggest {
+        words: &'a str,
+        home: Option<u64>,
+    },
     NextAfter(u64),
+}
+
+/// 快照里没有的频道，该不该去问 Discord。
+#[derive(PartialEq, Eq)]
+pub(super) enum Ask {
+    Go,
+    /// 后台正在问，等它的结果。
+    Waiting,
+    /// 刚问过，没有这个频道或者不让看。
+    Refused,
+}
+
+#[derive(Clone, Copy)]
+struct Asked {
+    at: f64,
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -119,8 +140,8 @@ pub(super) struct State {
     probes: HashMap<(u64, u64), f64>,
     recent: HashMap<(u64, u64), f64>,
     notices: HashMap<u64, f64>,
-    // 不在快照里的频道（多半是归档了的帖子）上次去问 Discord 的时间。
-    asked: HashMap<u64, f64>,
+    // 不在快照里的频道（多半是归档了的帖子）上次去问 Discord 的时间和结果。
+    asked: HashMap<u64, Asked>,
 }
 
 fn rows(v: &Value) -> impl Iterator<Item = &Value> {
@@ -250,17 +271,28 @@ impl State {
         self.recent.retain(|_, t| *t > now - 86400.);
         self.members.retain(|_, (_, t)| *t > now - 600.);
         self.notices.retain(|_, t| *t > now - 3600.);
-        self.asked.retain(|_, t| *t > now - ASK_AGAIN_SECONDS);
+        self.asked.retain(|_, a| a.at > now - ASK_AGAIN_SECONDS);
     }
-    /// 要不要去问 Discord 这是哪个频道。问过的隔一阵再问。
-    pub fn should_ask(&mut self, cid: u64, now: f64) -> bool {
-        if self.location(cid).is_some()
-            || (self.asked.get(&cid)).is_some_and(|t| t + ASK_AGAIN_SECONDS > now)
-        {
-            return false;
+    /// 要不要去问 Discord 这是哪个频道。返回 Go 就由调用方去问，再用下面两个记下结果。
+    pub fn ask(&mut self, cid: u64, now: f64) -> Ask {
+        match self.asked.get(&cid) {
+            Some(a) if a.refused && a.at + ASK_AGAIN_SECONDS > now => return Ask::Refused,
+            // 后台的查询早该有结果了，就当没问过。
+            Some(a) if !a.refused && a.at + 60. > now => return Ask::Waiting,
+            _ => {}
         }
-        self.asked.insert(cid, now);
-        true
+        let refused = false;
+        self.asked.insert(cid, Asked { at: now, refused });
+        Ask::Go
+    }
+    /// 没有这个频道，或者查到了也用不上：隔一阵再问。
+    pub fn refused(&mut self, cid: u64, now: f64) {
+        let refused = true;
+        self.asked.insert(cid, Asked { at: now, refused });
+    }
+    /// 刚才没问到，不用等上十分钟。
+    pub fn ask_again(&mut self, cid: u64) {
+        self.asked.remove(&cid);
     }
     /// 补上快照里没有的频道或帖子。
     pub fn adopt(&mut self, gid: u64, channel: Value, e: &mut Engine<'_>) -> Result<()> {
@@ -393,8 +425,9 @@ impl State {
     ) -> Option<Vec<(u64, String)>> {
         let mut unchecked = false;
         let guilds = match query {
-            GuildQuery::ById(gid) => {
-                let Some(g) = self.guilds.get(&gid).filter(|_| dm_open(e, gid)) else {
+            GuildQuery::ById(gid) | GuildQuery::Card(gid) => {
+                let open = matches!(query, GuildQuery::Card(_)) || dm_open(e, gid);
+                let Some(g) = self.guilds.get(&gid).filter(|_| open) else {
                     return Some(Vec::new());
                 };
                 vec![(gid, name(g).to_owned())]
@@ -499,13 +532,20 @@ impl State {
         retry_in: Option<u64>,
         now: f64,
     ) -> Result<Home> {
-        let prev = db.dm_home(user as i64)?;
+        let mut prev = db.dm_home(user as i64)?;
         let old = prev.map(|(g, _)| g as u64);
         if retry_in.is_some() && retry_in != old
-            || prev.is_some_and(|(_, ch)| ch.is_some_and(|c| c != cid as i64))
             || self.homes.get(&cid).is_some_and(|(u, _)| *u != user)
         {
             return Ok(Home::Nowhere(None));
+        }
+        // 数据搬给另一个 Bot 用以后，和同一个人的私信频道号会变。照旧挂在原来的服务器。
+        if let Some((gid, Some(channel))) = &mut prev
+            && *channel != cid as i64
+        {
+            *channel = cid as i64;
+            db.set_dm_home(user as i64, *gid, Some(*channel))?;
+            self.refresh_homes(db)?;
         }
         let mut chosen = None;
         if let Some(gid) = old
@@ -688,6 +728,8 @@ impl State {
             return Ok(());
         }
         if kind == "READY" {
+            // 后面清理旧位置时出了错，也已经连上了。
+            self.online = true;
             self.notice_windows.clear();
             self.bot = data["user"].take();
             // 新会话会重新发来每个服务器的快照。到之前先记着频道的位置，等快照到了再对照，

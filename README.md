@@ -92,7 +92,7 @@ rust_bot up -d --no-build dsbot
 rust_bot logs --tail 50 -f dsbot
 ```
 
-看到 `Discord 网关与服务器已就绪` 后，按 Ctrl+C 退出日志查看，容器会继续运行。到目标频道执行 `/dsadmin 状态` 检查设置。最后 @ 它问一句「今天想聊点什么？」这会实际调用模型。
+看到 `已登录：…，在 N 个服务器里` 后，按 Ctrl+C 退出日志查看，容器会继续运行。到目标频道执行 `/dsadmin 状态` 检查设置。最后 @ 它问一句「今天想聊点什么？」这会实际调用模型。
 
 想确认搜索、读链接和找图的密钥真的能用，可以各试一次，会花一点点钱。
 
@@ -171,7 +171,7 @@ rust_bot exec dsbot python -m dsbot --test-image "水豚"
 <details>
 <summary>为什么自检通过了，Bot 还是不说话？</summary>
 
-先看 `rust_bot logs --tail 50 dsbot`。如果没看到网关就绪，检查 Token 和应用 ID 是否属于同一应用，以及 `DISCORD_PROXY` 是否留空。已经上线就用 `/dsadmin 区域 查看` 和 `/dsadmin 状态` 检查频道范围、设置来源和用量，再确认 Bot 有权查看频道和发送消息。只有点名能触发时，检查主动发言开关和 Message Content Intent。
+先看 `rust_bot logs --tail 50 dsbot`。如果没看到 `已登录`，检查 Token 和应用 ID 是否属于同一应用，以及 `DISCORD_PROXY` 是否留空。已经上线就用 `/dsadmin 区域 查看` 和 `/dsadmin 状态` 检查频道范围、设置来源和用量，再确认 Bot 有权查看频道和发送消息。只有点名能触发时，检查主动发言开关和 Message Content Intent。
 
 </details>
 
@@ -196,7 +196,7 @@ rust_bot exec dsbot python -m dsbot --test-image "水豚"
 <details>
 <summary>怎么点歌？怎么启用桌面操作？</summary>
 
-点歌默认开着，只能放 B 站的视频。先进一个语音频道，再对它说「放首晴天」，或者发视频链接、BV 号。也可以用 `/ds-music`。按歌名找歌算一次联网搜索，和搜索共用每日次数。Bot 在那个语音频道需要「连接」和「说话」权限。`/dsadmin 状态` 会写点歌能不能用，用不了时写明原因。突然所有歌都放不了，多半是 B 站改版了，用 `rust_bot build --no-cache dsbot` 重新构建来更新 yt-dlp。不想要点歌就把 `config.toml` 里 `[bot]` 的 `music` 改成 `false`。
+点歌默认开着，只能放 B 站的视频。先进一个语音频道，再对它说「放首晴天」，或者发视频链接、BV 号。也可以用 `/ds-music`。按歌名找歌算一次联网搜索，和搜索共用每日次数。Bot 在那个语音频道需要「连接」和「说话」权限。`/dsadmin 状态` 会写点歌能不能用，用不了时写明原因。突然所有歌都放不了，多半是 B 站改版了，用 `rust_bot build --no-cache dsbot` 重新构建来更新 yt-dlp，再用 `rust_bot up -d dsbot` 换上新镜像。不想要点歌就把 `config.toml` 里 `[bot]` 的 `music` 改成 `false`。
 
 桌面操作需要在自己的电脑上运行 [desktop_agent](desktop_agent/)，配置[应用白名单](desktop_agent/agent.example.toml)和相同的 `DESKTOP_TOKEN`，只在可信网络开放端口。Bot 只接受主人在当前这轮私信里明确提出的请求。
 

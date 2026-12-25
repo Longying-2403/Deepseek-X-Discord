@@ -452,6 +452,16 @@ pub fn parse_actions(content: &str) -> (Vec<Action>, bool) {
     }
 }
 
+/// 明确写了不说话：动作是空的，或者只写了跳过。写了别的、只是认不出来的不算。
+pub fn chose_silence(content: &str) -> bool {
+    let pass = |item: &Value| {
+        let kind = item["type"].as_str().unwrap_or_default();
+        matches!(kind, "pass" | "skip" | "none" | "silence" | "ignore")
+    };
+    let data = load(content);
+    (data.as_ref().and_then(items)).is_some_and(|all| all.iter().all(pass))
+}
+
 /// 没有历史文本表示解析失败。未分段、未裁剪时直接借用原文以保留缓存前缀。
 pub fn parse_response(content: &str) -> (Vec<Action>, Option<Cow<'_, str>>) {
     let Some(round) = parse(content) else {

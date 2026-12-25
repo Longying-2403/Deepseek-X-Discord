@@ -629,10 +629,137 @@ fn audit_truncated_scope() -> Test {
         let _ = e.finish(again, Ok(cut()), T + 2.)?;
         assert!(persona(&e, Scope::Guild(1)).is_none());
         assert!(persona(&e, Scope::Channel(100)).is_none());
-        assert!(
-            f.history()?.is_empty() && e.take_marks().is_empty(),
-            "{raw}"
-        );
+        // 两次都没写完：没改成，也不能一声不吭。
+        assert!(f.history()?.is_empty(), "{raw}");
+        assert_eq!(e.take_marks(), [(100, 501, "⚠️")], "{raw}");
+    }
+    Ok(())
+}
+
+/// 主人在私信里说“这里换个人设”，改的就是这段私信。改完要真的用上，别处不受影响。
+#[test]
+fn a_persona_for_this_private_chat_is_really_used_there() -> Test {
+    let f = Fixture::new()?;
+    f.db.switch_dm(900, OWNER as i64, 1)?;
+    let mut e = f.engine()?;
+    let private = |mid, text: &str| IncomingMessage {
+        channel_id: 900,
+        private: true,
+        ..msg(mid, OWNER, text)
+    };
+    let here = ChannelInfo {
+        dm_user: Some(OWNER),
+        dm_with: Some("阿凯".into()),
+        ..info()
+    };
+    e.handle_message(private(501, "这里换个人设"), T)?;
+    let r = req(e.start(900, &here, T + 9.)?);
+    let wanted = json!([{"type":"persona","to":1,"text":NEW,"scope":"channel"}]);
+    let again = req(e.finish(r, Ok(done(wanted)), T + 10.)?);
+    let step = e.finish(again, Ok(done(say("换好了"))), T + 11.)?;
+    assert_eq!(sent(&mut e, step)?, ["换好了"]);
+    assert_eq!(persona(&e, Scope::Channel(900)).as_deref(), Some(NEW));
+    // 改人设的那一步也留在记录里，所以只看开头的人设。
+    let system = |r: &Request<'_>| json!(r.payload())["messages"][0]["content"].to_string();
+    e.handle_message(private(502, "说句话"), T + 60.)?;
+    let r = req(e.start(900, &here, T + 69.)?);
+    assert!(system(&r).contains(NEW));
+    e.handle_message(msg(503, 11, "说句话"), T + 80.)?;
+    let r = req(e.start(100, &info(), T + 80.)?);
+    assert!(!system(&r).contains(NEW));
+    Ok(())
+}
+
+/// 人设已经改了，正要回话时清空了记忆：照旧记录写的回话不要，也不再改一次，加个 ⚠️。
+#[test]
+fn clearing_memory_after_a_change_does_not_bring_the_old_record_back() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(501, OWNER, "换个人设"), T)?;
+    let r = req(e.start(100, &info(), T)?);
+    let again = req(e.finish(r, Ok(done(change(1, NEW))), T + 1.)?);
+    e.reset_linked(100)?;
+    let Step::Send(mut out) = e.finish(again, Ok(done(say("换好了"))), T + 2.)? else {
+        panic!("没有下文")
+    };
+    let Some(Outgoing::React { message_id, emoji }) = e.next_send(&mut out)? else {
+        panic!("旧的回话还是发了")
+    };
+    assert_eq!((message_id, emoji.as_str()), (501, "⚠️"));
+    e.acknowledge(&mut out, true)?;
+    assert!(e.next_send(&mut out)?.is_none());
+    drop(out);
+    assert!(f.db.record_turns(100)?.is_empty());
+    assert_eq!(f.history()?.len(), 1);
+    assert!(matches!(e.start(100, &info(), T + 3.)?, Step::Idle));
+    Ok(())
+}
+
+/// 事办了、话没说成：这几条不留在队列里，免得下一轮看成还没办，又办一次。
+#[test]
+fn a_change_already_made_is_not_offered_again_when_the_round_is_dropped() -> Test {
+    for edited in [false, true] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.handle_message(msg(501, OWNER, "换个人设"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let again = req(e.finish(r, Ok(done(change(1, NEW))), T + 1.)?);
+        let answer = if edited {
+            e.handle_edit(msg(501, OWNER, "换个人设，再提醒我吃药"), true, T + 2.)?;
+            json!([{"type":"remind","to":1,"minutes":30,"text":"吃药"}])
+        } else {
+            e.settings
+                .set(Scope::Channel(100), "vision", &json!(false))?;
+            say("换好了")
+        };
+        let Step::Send(mut out) = e.finish(again, Ok(done(answer)), T + 3.)? else {
+            panic!("没有下文")
+        };
+        assert!(matches!(
+            e.next_send(&mut out)?,
+            Some(Outgoing::React {
+                message_id: 501,
+                ..
+            })
+        ));
+        e.acknowledge(&mut out, true)?;
+        drop(out);
+        e.handle_message(msg(502, 11, "在吗"), T + 60.)?;
+        let r = req(e.start(100, &info(), T + 60.)?);
+        // 原话改过的，办过什么写在记录里。设置变了的，这一段不再提。
+        assert_eq!(body(&r).contains("换个人设"), edited);
+        assert_eq!(body(&r).contains("下面的事已经办了"), edited);
+        assert_eq!(f.history()?.len(), 1);
+    }
+    Ok(())
+}
+
+/// 办过的只是其中一条。同一轮里别人说的话还没记下来，不能跟着一起丢掉。
+#[test]
+fn chatter_next_to_a_finished_order_is_kept() -> Test {
+    for deleted in [false, true] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        let chat = IncomingMessage {
+            mentions_bot: false,
+            ..msg(500, 11, "今晚八点开会")
+        };
+        e.handle_message(chat, T - 1.)?;
+        e.handle_message(msg(501, OWNER, "换个人设"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let again = req(e.finish(r, Ok(done(change(2, NEW))), T + 1.)?);
+        if deleted {
+            e.handle_delete(100, &[501])?;
+        } else {
+            e.settings
+                .set(Scope::Channel(100), "vision", &json!(false))?;
+        }
+        drop(e.finish(again, Ok(done(say("换好了"))), T + 2.)?);
+        e.handle_message(msg(502, 11, "刚才说几点"), T + 60.)?;
+        let r = req(e.start(100, &info(), T + 60.)?);
+        assert!(body(&r).contains("今晚八点开会"), "{deleted}");
+        assert!(!body(&r).contains("换个人设"), "{deleted}");
+        assert_eq!(f.history()?.len(), 1);
     }
     Ok(())
 }

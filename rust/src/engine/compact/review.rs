@@ -301,14 +301,14 @@ impl Snapshot {
     pub(super) fn current(&self, engine: &Engine<'_>, chunk: &Chunk) -> Result<bool> {
         let room = chunk.source.room;
         let guild = room.guild as i64;
-        // 复查期间本人可能已清空旧私信。旧结果连同公开卡片和长期记忆操作都作废。
-        if let (Some(uid), Some(shown), Some(db)) = (room.dm, &self.private, engine.memory)
-            && (db
-                .dm_cleared_at(uid as i64)?
-                .is_some_and(|t| t >= chunk.start)
-                || *shown != db.dm_entries(uid as i64)?)
-        {
-            return Ok(false);
+        // 复查期间本人可能已清空旧私信，或者改了、删了给它看过的几条。照旧的样子合并会把删掉的带回来，
+        // 只挑一部分照办又会丢掉没动过的，所以旧结果整份作废，之后重新整理。这期间新记的不影响。
+        if let (Some(uid), Some(shown), Some(db)) = (room.dm, &self.private, engine.memory) {
+            let now = db.dm_entries(uid as i64)?;
+            let cleared = db.dm_cleared_at(uid as i64)?;
+            if cleared.is_some_and(|t| t >= chunk.start) || shown.iter().any(|e| !now.contains(e)) {
+                return Ok(false);
+            }
         }
         Ok(self.scope == engine.store.memory_scope(guild)?
             && self.group_epoch == engine.store.group_epoch(guild)

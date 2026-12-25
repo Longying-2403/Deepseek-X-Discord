@@ -58,6 +58,15 @@ pub trait Http {
         allowed_hosts: Option<&[&str]>,
     ) -> Result<(Vec<u8>, String), FetchError>;
     async fn redirect_target(&self, url: &str) -> Result<Option<String>, FetchError>;
+    /// 用户特意传上来的文件，慢一点也等。
+    async fn fetch_patiently(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        allowed_hosts: Option<&[&str]>,
+    ) -> Result<(Vec<u8>, String), FetchError> {
+        self.fetch(url, max_bytes, allowed_hosts).await
+    }
 }
 
 const API_MAX_BYTES: usize = 10_000_000;
@@ -310,6 +319,14 @@ async fn download(
 }
 
 impl Http for HttpClient {
+    async fn fetch_patiently(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        allowed_hosts: Option<&[&str]>,
+    ) -> Result<(Vec<u8>, String), FetchError> {
+        self.patient().fetch(url, max_bytes, allowed_hosts).await
+    }
     async fn api(
         &self,
         method: &str,

@@ -133,6 +133,8 @@ pub struct MemoryRound {
     pub context: Vec<String>,
     snapshot: Snapshot,
     card_marks: BTreeMap<i64, Option<f64>>,
+    /// 办最近一步之前附过哪些人设卡。
+    earlier_marks: BTreeMap<i64, Option<f64>>,
     dm_marks: BTreeMap<i64, (Option<String>, String)>,
     versions: BTreeMap<i64, f64>,
     entries: Vec<Memory>,
@@ -297,6 +299,15 @@ impl MemoryRound {
             seen.zip(now.as_ref())
                 .is_some_and(|(a, b)| a.text == b.text)
         })
+    }
+
+    pub fn begin_step(&mut self) {
+        self.earlier_marks.clone_from(&self.card_marks);
+    }
+
+    /// 这一步没能答上来，查到的人设卡不算给它看过。
+    pub fn undo_step(&mut self) {
+        self.card_marks = std::mem::take(&mut self.earlier_marks);
     }
 
     /// 调用方在保存用户消息的同一事务内记录撤回索引。

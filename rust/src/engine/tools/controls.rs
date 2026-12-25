@@ -183,9 +183,14 @@ async fn desktop(
     }
     let (ok, text) = h
         .run_if(verb, &key, || {
-            r.lease.guard().live()
+            let go = r.lease.guard().live()
                 && r.tools.controls.grant.upgrade().is_some()
-                && r.source_current(m.message_id)
+                && r.source_current(m.message_id);
+            if go {
+                r.lease.batch.settled.set(true);
+                r.lease.batch.handled.borrow_mut().insert(m.message_id);
+            }
+            go
         })
         .await;
     let result = if ok {
@@ -196,17 +201,20 @@ async fn desktop(
     p::DESKTOP_RESULT.replace("{text}", &neutralize(&one_line(&result, 300)))
 }
 
-pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<String>) -> bool {
-    let mut acted = false;
+pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<String>) {
     if r.mode != Mode::Mention {
-        return acted;
+        return;
     }
     let room = r.lease.room;
     let mut music = Vec::new();
+    let mut orders = HashSet::new();
     let mut unknown = false;
     for action in actions {
         if let Action::Music { to, op } = action {
             if let Some(m) = r.caller(*to) {
+                if !matches!(op, MusicOp::Queue) {
+                    orders.insert(m.message_id);
+                }
                 music.push(Ask {
                     user: m.author_id,
                     name: m.author_name.clone(),
@@ -220,7 +228,7 @@ pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<St
     }
     let guard = r.lease.guard();
     if !guard.live() || r.tools.controls.grant.upgrade().is_none() {
-        return acted;
+        return;
     }
     let result = |text: &str| p::MUSIC_RESULT.replace("{text}", &neutralize(&one_line(text, 800)));
     if unknown {
@@ -230,7 +238,10 @@ pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<St
         // 看队列放在最后，“放 X，再看看队列”看到的是放好以后的。
         music.sort_by_key(|ask| matches!(ask.op, MusicOp::Queue));
         if let Some(v) = &r.tools.controls.voice {
-            acted |= music.iter().any(|ask| !matches!(ask.op, MusicOp::Queue));
+            if !orders.is_empty() {
+                r.lease.batch.settled.set(true);
+                r.lease.batch.handled.borrow_mut().extend(orders);
+            }
             let (texts, _) = v.request(room.guild, room.id, &music, true).await;
             sections.extend(texts.iter().map(|text| result(text)));
         } else {
@@ -246,5 +257,4 @@ pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<St
             sections.push(desktop(r, *to, *op, target, &mut attempted).await);
         }
     }
-    acted || !attempted.is_empty()
 }

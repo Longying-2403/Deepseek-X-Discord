@@ -62,21 +62,29 @@ impl Engine<'_> {
         let moved = old.is_some_and(|p| Room::from_place(id, p) != room);
         let tracked = self.channels.get(&id).map(|st| st.room);
         let stale = tracked.is_some_and(|previous| previous != room);
-        // 只是改了名字的不影响任何正在进行的回复。
+        // 只是改了名字的不影响任何正在进行的回复。换了分类的，让不让看由那边的设置决定。
+        let place_of = |r: Room| (r.guild, r.dm, r.parent);
         let exposure = |p: &ChannelPlace| (p.dm, p.public, p.private_thread);
-        let exposed = old.is_some_and(|p| exposure(p) != exposure(&place));
+        let exposed = old.is_some_and(|p| {
+            exposure(p) != exposure(&place) || place_of(Room::from_place(id, p)) != place_of(room)
+        }) || tracked.is_some_and(|previous| place_of(previous) != place_of(room));
         if old == Some(&place) && !stale {
             self.places.insert(id, (place, guild_name.into()));
             return Ok(());
         }
+        self.places.insert(id, (place, guild_name.into()));
         if moved || stale || exposed {
-            self.sources.invalidate(id);
             self.checked_privacy = None;
-            if let Some(key) = self.store.sync_of(cid)? {
-                self.invalidate_members(&self.store.sync_members(key)?);
+            if exposed || !self.allowed(room)? {
+                self.sources.invalidate(id);
+                if let Some(key) = self.store.sync_of(cid)? {
+                    self.invalidate_members(&self.store.sync_members(key)?);
+                }
+            } else {
+                self.sources.relocate(id, room.context());
+                self.refresh_sources();
             }
         }
-        self.places.insert(id, (place, guild_name.into()));
         let Some(previous) = tracked else {
             return Ok(());
         };
@@ -185,7 +193,7 @@ impl Engine<'_> {
     fn invalidate_members(&mut self, members: &[i64]) {
         for &member in members {
             self.sources.invalidate(member as u64);
-            self.maintenance.invalidate(member as u64);
+            self.maintenance.pause(member as u64);
             if let Some(st) = self.channels.get_mut(&(member as u64)) {
                 st.invalidate();
                 st.forget_context();
@@ -319,8 +327,14 @@ impl Engine<'_> {
         let members = self.store.sync_members(key)?;
         self.ensure_idle(&members)?;
         self.scrub_syncs()?;
+        // 很早的消息改过、还没来得及告诉它的，趁还连着写进共用的记录。
+        self.settle_edit_notes(id)?;
         let result = self.store.unlink_channel(cid, at)?;
         self.invalidate_members(&members);
+        // 组散了的话，剩下的那个频道也一起离开。
+        for &left in &result.1 {
+            self.maintenance.hand_over(key, left as u64);
+        }
         Ok(result)
     }
 
@@ -340,6 +354,7 @@ impl Engine<'_> {
     pub fn reset_linked(&mut self, channel: u64) -> Result<()> {
         let cid = sql_id(channel)?;
         let current = self.store.sync_of(cid)?;
+        self.maintenance.invalidate(channel);
         self.recent.remove_channel(channel);
         let mut keys = self
             .store
@@ -354,7 +369,7 @@ impl Engine<'_> {
         }
         self.store.reset_conversation(cid)?;
         if let Some(st) = self.channels.get_mut(&channel) {
-            st.clear();
+            st.renew();
         }
         Ok(())
     }

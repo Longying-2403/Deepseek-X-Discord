@@ -96,9 +96,21 @@ fn server(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Result<Valu
     }
     let user = i.user as i64;
     let old = ctx.db.dm_home(user)?;
-    let bound = old.and_then(|(_, c)| c).map(|c| c as u64);
-    if i.guild.is_none() && bound.is_some_and(|c| c != i.channel) {
-        return Ok(reply("私信频道已变化，请重新发起命令。"));
+    let mut bound = old.and_then(|(_, c)| c).map(|c| c as u64);
+    if i.guild.is_none()
+        && bound.is_some_and(|c| c != i.channel)
+        && let Some((home, _)) = old
+    {
+        // 数据搬给另一个 Bot 用以后，和同一个人的私信频道号会变。
+        let taken = ctx.db.dm_homes()?.get(&(i.channel as i64)).copied();
+        if taken.is_some_and(|(other, _)| other != user) {
+            return Ok(reply("私信频道已变化，请重新发起命令。"));
+        }
+        if let Some(before) = bound.filter(|_| home != gid as i64) {
+            e.reset_channel(before)?;
+        }
+        ctx.db.set_dm_home(user, home, Some(i.channel as i64))?;
+        bound = Some(i.channel);
     }
     let changed = old.is_none_or(|(id, _)| id != gid as i64);
     if changed || bound.is_none() {

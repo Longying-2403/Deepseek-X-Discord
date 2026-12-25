@@ -54,24 +54,31 @@ some see know think good morning night today tomorrow tonight yes yeah thanks th
 been being because want need make made time day people thing things something anything everyone someone please sorry right \
 okay sure also only even still well let its did does done doing say said tell back over into after before again never always ";
 
-/// 一个词有多好认。常用字词 1 分，别的汉字 2 分，英文按长短，编号单独拿出来就认得。
-fn token_weight(token: &str) -> usize {
+/// 型号的样子：只有一段数字，最多四位，前后可以有字母。1080p、4090、win11、iphone15pro 到处都有。
+/// 4k60fps 这样的画质也算。数字和字母来回穿插的才像密码。
+static MODEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[a-z]*[0-9]{1,4}[a-z]*|[0-9]{1,4}[kp][0-9]{2,3}(?:fps|hz)?)$").unwrap()
+});
+
+/// 一个词有多好认。常用字词 1 分，别的汉字 2 分，英文按长短，号码和密码单独拿出来就认得。
+/// secret 是这条消息在说密码、暗号之类，里面的数字再短也认得。
+fn token_weight(token: &str, secret: bool) -> usize {
     let n = token.chars().count();
-    if token.chars().any(|c| c.is_ascii_digit()) {
-        // 年份和整百整千到处都有。
+    if token.contains(|c: char| c.is_ascii_digit()) {
         let plain = n == 4 && (token.starts_with("19") || token.starts_with("20"));
         return match n {
             1 => 1,
+            _ if secret && n >= 3 => 8,
             2..=3 => 2,
             _ if plain || token.ends_with("00") => 2,
+            _ if MODEL.is_match(token) => 5,
             _ => 8,
         };
     }
     let first = token.chars().next().unwrap_or_default();
     if n == 1 && !first.is_ascii() {
-        let simple = T2S.get(&first).copied().unwrap_or(first);
         // 平假名多半是语法成分。
-        let common = COMMON.contains(simple) || matches!(first, '\u{3040}'..='\u{309f}');
+        let common = COMMON.contains(first) || matches!(first, '\u{3040}'..='\u{309f}');
         return if common { 1 } else { 2 };
     }
     match n {
@@ -83,14 +90,32 @@ fn token_weight(token: &str) -> usize {
 }
 
 /// 一串词合起来有多好认。重复的只算一次，“哈哈哈哈”再长也不算。
-pub(crate) fn recognizable<'a>(tokens: impl IntoIterator<Item = &'a String>) -> usize {
+pub(crate) fn recognizable<'a>(
+    tokens: impl IntoIterator<Item = &'a String>,
+    secret: bool,
+) -> usize {
     let seen: HashSet<_> = tokens.into_iter().collect();
-    seen.into_iter().map(|t| token_weight(t)).sum()
+    seen.into_iter().map(|t| token_weight(t, secret)).sum()
 }
 
-/// 消息撤回保留原来的人称，避免把提问中的“我”当成引文里的“你”。
+/// 这句话是不是在说密码、暗号之类。
+pub(crate) fn names_secret(words: &[String]) -> bool {
+    let text = words.concat();
+    let marks = ["密码", "口令", "暗号", "验证码", "密钥", "门禁"];
+    // pin 和 code 平时也这么说，后面紧跟着四位以上的数字才算。
+    let number = |w: &String| w.len() >= 4 && w.bytes().all(|b| b.is_ascii_digit());
+    marks.iter().any(|s| text.contains(s))
+        || words.iter().enumerate().any(|(i, w)| match w.as_str() {
+            "password" | "passcode" | "pwd" => true,
+            "pin" | "code" => words[i + 1..].iter().take(3).any(number),
+            _ => false,
+        })
+}
+
+/// 消息撤回保留原来的人称，避免把提问中的“我”当成引文里的“你”。繁体和简体算同一个字。
 pub(crate) fn message_tokens(text: &str) -> Vec<String> {
-    let normalized: String = text.nfkc().default_case_fold().collect();
+    let simple = |c| T2S.get(&c).copied().unwrap_or(c);
+    let normalized: String = text.nfkc().default_case_fold().map(simple).collect();
     TOKEN
         .find_iter(&normalized)
         .map(|m| m.as_str().to_owned())

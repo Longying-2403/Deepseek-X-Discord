@@ -2,7 +2,7 @@
 use super::{
     Engine, Outbox, Request, Step,
     budget::{Call, Limits},
-    channel::{Lease, Room, same_home, sql_id},
+    channel::{Callers, Lease, Room, same_home, sql_id},
     memory::{self, MemoryRound},
     privacy::Quote,
     proactive::{Mode, Policy},
@@ -13,7 +13,7 @@ use crate::{
     actions::Action,
     config::AppConfig,
     llm::{RequestOptions, Thinking, build_messages},
-    models::{ChannelInfo, ChatMessage, IncomingMessage, Role},
+    models::{ChannelInfo, ChatMessage, Completion, IncomingMessage, Role},
     prompts::{DM_PROMPT_MAX_CHARS, SystemPrompt, build_system_prompt},
     render::{RoundOptions, neutralize, neutralize_record, render_round},
     store::{Store, chat::Conversation},
@@ -48,10 +48,10 @@ pub(super) struct Round {
     pub rewrite: Option<(Vec<Action>, i64)>,
     /// 先去办的每一步：问了什么、它要办什么。最后和回话一起写进记录。
     pub steps: Vec<(Value, String)>,
+    /// 最近一步实际去办的动作。写进记录的那份不含操作电脑的内容。
+    pub wanted: Vec<Action>,
     /// 看完主人指的文件以后，还能照着改一次人设。
     pub persona_next: bool,
-    /// 已经点了歌、操作了电脑、改了人设：这一轮作废时不从头再来，免得办两次。
-    pub acted: bool,
     /// 已经问过模型，或者读过资料、花过钱。
     pub begun: bool,
     /// 这一轮已经花了多少，写进日志。
@@ -110,6 +110,18 @@ impl Round {
                 .into_iter()
                 .flat_map(Action::texts)
                 .any(|text| self.lease.leaks(text))
+    }
+
+    /// 叫它的那几条，按先后。
+    pub fn calls(&self) -> Vec<u64> {
+        let calls = self.numbered.iter().filter(|(_, m)| m.trigger);
+        calls.map(|(_, m)| m.message_id).collect()
+    }
+    pub fn callers(&self) -> Callers {
+        Callers {
+            ids: self.calls(),
+            handled: Rc::clone(&self.lease.batch.handled),
+        }
     }
 
     /// 第一次问之前，重做没有代价。问过、办过事以后，别处的变化不再打断它。
@@ -238,7 +250,7 @@ impl<'a> Engine<'a> {
             || !same_home(self.store, room)?
             || (info.dm_user.is_some() && info.dm_user != room.dm)
         {
-            self.channels.get_mut(&channel).unwrap().clear();
+            self.shut(channel)?;
             return Ok(Step::Idle);
         }
         let cid = sql_id(channel)?;
@@ -296,7 +308,9 @@ impl<'a> Engine<'a> {
             || (private && !owner && (over || self.budget.dm_over(cid, limits, at)?))
         {
             let lease = st.reserve(access);
-            return self.blocked(lease, mode, owner, at, hard || at < self.paused_until);
+            let targets = st.queue.take_triggers(&lease.batch.ids);
+            let hard = hard || at < self.paused_until;
+            return self.blocked(lease, mode, owner, targets, at, hard);
         }
 
         let mut sync = self.sync_context(room)?;
@@ -350,7 +364,7 @@ impl<'a> Engine<'a> {
             .notes_for(cid, gid, room.dm.map(sql_id).transpose()?);
         let reminder_notes = context.len();
         context.extend(notes.iter().map(|(_, note)| note.clone()));
-        context.extend(st.edit_notes.values().cloned());
+        context.extend(st.edit_notes.values().map(|n| n.text.clone()));
         let mut shared = if mode == Mode::Mention && !sync.foreign {
             self.shared_context(st, &sync, &numbered, at)?
         } else {
@@ -516,8 +530,8 @@ impl<'a> Engine<'a> {
             bot_name: info.bot_name.clone(),
             rewrite: None,
             steps: Vec::new(),
+            wanted: Vec::new(),
             persona_next: false,
-            acted: false,
             begun: false,
             spent: 0.,
             thinking,
@@ -535,7 +549,7 @@ impl<'a> Engine<'a> {
             edits: st
                 .edit_notes
                 .iter()
-                .map(|(&mid, s)| (mid, s.clone()))
+                .map(|(&mid, n)| (mid, n.text.clone()))
                 .collect(),
         };
         if news {
@@ -575,7 +589,7 @@ impl<'a> Engine<'a> {
             .budget
             .reserve(call, limits, &input, options.max_tokens, at)?
         else {
-            return self.blocked(round.lease, round.mode, round.owner, at, false);
+            return self.refused(round, input, at);
         };
         Ok(Step::Request(Box::new(Request {
             model: &self.cfg.deepseek.model,
@@ -586,11 +600,32 @@ impl<'a> Engine<'a> {
         })))
     }
 
+    /// 剩下的额度不够再问一次。已经有的结果照样用：重说没成就只办事，查过的、点过的记下来。
+    fn refused(
+        &mut self,
+        mut round: Round,
+        mut input: Vec<ChatMessage>,
+        at: f64,
+    ) -> Result<Step<'a>> {
+        if let Some((first, row)) = &round.rewrite
+            && !round.leaks(first)
+        {
+            let row = *row;
+            input.truncate(input.len().saturating_sub(2));
+            return self.close(round, input, Completion::default(), row, at);
+        }
+        let st = self.channels.get_mut(&round.lease.room.id).unwrap();
+        let targets = st.queue.take_triggers(&round.lease.batch.ids);
+        self.leave_trace(&mut round, &input, false, at)?;
+        self.blocked(round.lease, round.mode, round.owner, targets, at, false)
+    }
+
     fn blocked(
         &mut self,
         lease: Lease,
         mode: Mode,
         owner: bool,
+        targets: Vec<u64>,
         at: f64,
         hard: bool,
     ) -> Result<Step<'a>> {
@@ -605,7 +640,6 @@ impl<'a> Engine<'a> {
         )?;
         let st = self.channels.get_mut(&room.id).unwrap();
         st.schedule.defer(&policy, mode, at, (self.roll)());
-        let targets = st.queue.take_triggers(&lease.batch.ids);
         st.decision = if at < self.paused_until {
             "DeepSeek 暂停中"
         } else {

@@ -35,6 +35,17 @@ impl DiscordError {
         matches!(self.status, Some(400 | 401 | 403 | 404 | 413 | 429))
     }
 
+    /// 没有这个东西，或者不让它看。再问也是一样。
+    pub(super) fn hidden(self) -> bool {
+        matches!(self.status, Some(403 | 404))
+    }
+
+    /// 只是发得太快，等一会儿再来就行。
+    pub(super) fn limited(self) -> bool {
+        // 40003 是开私信开得太快。
+        self.status == Some(429) || self.code == Some(40003)
+    }
+
     pub(super) fn invalid() -> Self {
         Self {
             status: Some(400),

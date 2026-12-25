@@ -378,6 +378,52 @@ async fn an_archived_thread_can_be_answered_commanded_and_cleaned() -> Test {
     Ok(())
 }
 
+/// 第一次没查到这是哪个频道：消息先留着，过几秒再查，不能当没看见。
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_thread_lookup_keeps_the_messages_and_tries_again() -> Test {
+    for status in [503, 404] {
+        let app = App::new()?;
+        (app.mock.rooms.borrow_mut()).insert("/channels/150".into(), thread());
+        app.mock.refuse("/channels/150", &[status]);
+        let svc = app.services();
+        let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+        let at = now();
+        for (mid, text) in [(732, "说的是上周那本书"), (733, "算了不说了")] {
+            let mut chat = in_thread(mid, text);
+            chat["mentions"] = json!([]);
+            bot.event(event("MESSAGE_CREATE", chat), at).await?;
+        }
+        let call = in_thread(734, "<@999> 还记得吗");
+        bot.event(event("MESSAGE_CREATE", call), at).await?;
+        let gone = json!({"id":"733","channel_id":"150","guild_id":"1"});
+        bot.event(event("MESSAGE_DELETE", gone), at).await?;
+        bot.drain().await?;
+        assert!(app.mock.prompts.borrow().is_empty());
+        for later in [3., 6.] {
+            bot.tick(at + later).await?;
+            bot.drain().await?;
+        }
+        let asked = |app: &App| {
+            let calls = app.mock.calls.borrow();
+            calls.iter().filter(|c| c[1] == "/channels/150").count()
+        };
+        if status == 404 {
+            // 真的没有这个频道，或者看不到：不再问，也不回。
+            assert_eq!((asked(&app), app.mock.prompts.borrow().len()), (1, 0));
+            continue;
+        }
+        assert_eq!(asked(&app), 2);
+        assert_eq!(
+            contents(&app.mock.sent("/channels/150/messages")),
+            ["收到啦"]
+        );
+        let prompt = app.mock.prompts.borrow()[0].to_string();
+        assert!(prompt.contains("还记得吗") && prompt.contains("上周那本书"));
+        assert!(!prompt.contains("算了不说了"));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_reminder_set_in_an_archived_thread_still_arrives() -> Test {
     let app = App::new()?;
@@ -660,4 +706,90 @@ async fn a_channel_moved_during_a_retry_does_not_lose_the_question() -> Test {
 #[tokio::test(flavor = "current_thread")]
 async fn a_message_deleted_during_a_retry_is_left_out_of_the_question() -> Test {
     change_during_a_retry("删消息").await
+}
+
+/// 帖子里的提醒到点了，后台正查着这是哪个频道，这时有人在里面叫它：等查到了再回，不能当没看见。
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_waits_for_a_lookup_that_is_already_running() -> Test {
+    let app = App::new()?;
+    (app.mock.rooms.borrow_mut()).insert("/channels/150".into(), thread());
+    let at = now();
+    let id = app.db.add_reminder(&Reminder {
+        channel_id: 150,
+        ..due(at - 1.)
+    })?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+    bot.tick(at).await?;
+    app.mock
+        .paused
+        .interrupt("/channels/150", bot.drain())
+        .await?;
+    let call = in_thread(751, "<@999> 还记得吗");
+    bot.event(event("MESSAGE_CREATE", call), at).await?;
+    app.mock.paused.release.notify_one();
+    for later in [0., 3., 6.] {
+        bot.drain().await?;
+        bot.tick(at + later).await?;
+    }
+    bot.drain().await?;
+    assert_eq!(app.db.reminder(id)?.unwrap().status, "done");
+    let sent = app.mock.sent("/channels/150/messages");
+    assert!(contents(&sent).contains(&"收到啦"), "{sent:?}");
+    let calls = app.mock.calls.borrow();
+    assert_eq!(calls.iter().filter(|c| c[1] == "/channels/150").count(), 1);
+    Ok(())
+}
+
+/// 重新登录后、服务器的快照到之前就检查了一次提醒：快照到了马上能发，不用等十分钟。
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_reminder_is_not_put_off_by_an_early_check_after_logging_in() -> Test {
+    let app = App::new()?;
+    (app.mock.rooms.borrow_mut()).insert("/channels/150".into(), thread());
+    let at = now();
+    let id = app.db.add_reminder(&Reminder {
+        channel_id: 150,
+        ..due(at - 1.)
+    })?;
+    let svc = app.services();
+    let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+    bot.event(event("DISCONNECTED", Value::Null), at).await?;
+    let ready = json!({"user":{"id":"999","username":"小D","bot":true},"guilds":[{"id":"1"}]});
+    bot.event(event("READY", ready), at).await?;
+    bot.tick(at).await?;
+    bot.drain().await?;
+    bot.event(event("GUILD_CREATE", guild(1)), at + 1.).await?;
+    for later in [2., 5.] {
+        bot.tick(at + later).await?;
+        bot.drain().await?;
+    }
+    assert_eq!(app.db.reminder(id)?.unwrap().status, "done");
+    Ok(())
+}
+
+/// 怎么都查不到是哪个频道，只好放弃：叫它的人至少看得到 ⚠️。
+#[tokio::test(flavor = "current_thread")]
+async fn giving_up_on_a_thread_leaves_a_warning() -> Test {
+    let app = App::new()?;
+    app.mock.refuse("/channels/150", &[503; 8]);
+    let svc = app.services();
+    let mut bot = app.online(&svc, everywhere()).await?.with_joined_guilds();
+    let at = now();
+    for (mid, text) in [(761, "<@999> 还记得吗"), (762, "<@999> 人呢")] {
+        bot.event(event("MESSAGE_CREATE", in_thread(mid, text)), at)
+            .await?;
+    }
+    for later in [3., 9., 25., 90., 95.] {
+        bot.tick(at + later).await?;
+        bot.drain().await?;
+    }
+    let calls = app.mock.calls.borrow();
+    let warned = (calls.iter())
+        .filter_map(|c| c[1].as_str())
+        .filter(|path| path.contains("/reactions/"))
+        .collect::<Vec<_>>();
+    assert_eq!(warned.len(), 1);
+    assert!(warned[0].starts_with("/channels/150/messages/762/"));
+    assert!(app.mock.prompts.borrow().is_empty());
+    Ok(())
 }

@@ -271,7 +271,7 @@ async fn ambiguous_failure_does_not_retry_or_disclose_dm_in_original_channel() {
         (Some(500), Outcome::Uncertain),
         (Some(503), Outcome::Uncertain),
         (Some(403), Outcome::Rejected),
-        (Some(429), Outcome::Rejected),
+        (Some(429), Outcome::Later),
     ] {
         let api = Fake {
             fail: Some(DiscordError { status, code: None }),

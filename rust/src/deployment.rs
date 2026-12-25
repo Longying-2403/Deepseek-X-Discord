@@ -112,6 +112,21 @@ fn safe_path(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(checked)
 }
 
+/// 数据目录写不进去时说明白该查什么。SQLite 就算只是读，也要能在旁边建日志文件。
+fn explain(path: &Path, err: rusqlite::Error) -> String {
+    use rusqlite::ErrorCode::{CannotOpen, ReadOnly};
+    let blocked = matches!(err, rusqlite::Error::InvalidPath(_))
+        || matches!(err.sqlite_error_code(), Some(CannotOpen | ReadOnly));
+    if blocked {
+        format!(
+            "打不开 {}。请核对数据目录的属主和权限，Compose 里要保留 DAC_OVERRIDE",
+            path.display()
+        )
+    } else {
+        err.to_string()
+    }
+}
+
 fn integrity(db: &Connection) -> Result<()> {
     let ok: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if ok != "ok" {
@@ -168,12 +183,16 @@ impl Data {
                         "现有三库不完整，请检查挂载和配置。首次建库请使用 --init-data".into(),
                     );
                 }
-                let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                let found: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [table],
-                    |r| r.get(0),
-                )?;
+                let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+                let db =
+                    Connection::open_with_flags(path, read_only).map_err(|e| explain(path, e))?;
+                let found: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        [table],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| explain(path, e))?;
                 if !found {
                     return Err("数据库类型与配置不符，已停止升级".into());
                 }
@@ -181,9 +200,9 @@ impl Data {
             }
         }
         Ok(Self {
-            db: Store::open(&paths[0])?,
-            cards: CardStore::open(&paths[1])?,
-            memory: MemoryStore::open(&paths[2])?,
+            db: Store::open(&paths[0]).map_err(|e| explain(&paths[0], e))?,
+            cards: CardStore::open(&paths[1]).map_err(|e| explain(&paths[1], e))?,
+            memory: MemoryStore::open(&paths[2]).map_err(|e| explain(&paths[2], e))?,
             _lock: lock,
         })
     }

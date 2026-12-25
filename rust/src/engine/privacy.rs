@@ -157,11 +157,15 @@ impl Quote {
     }
 }
 
+/// 一个频道的内容让不让别处看，只取决于这几项。那边开不开看图、搜索都无关。
+const READS: [&str; 5] = ["enabled", "dm", "dm_memory", "cross_server", "share_memory"];
+type Reads = [Option<bool>; READS.len()];
+
 #[derive(Default)]
 struct Watch {
     all: Rc<()>,
     context: Context,
-    granted: Rights,
+    granted: Reads,
     shares: bool,
     messages: HashMap<u64, Rc<()>>,
 }
@@ -218,7 +222,7 @@ impl Sources {
         out
     }
 
-    fn watch(&self, channel: u64, context: Context, granted: Rights, shares: bool) -> Revision {
+    fn watch(&self, channel: u64, context: Context, granted: Reads, shares: bool) -> Revision {
         let mut all = self.channels.borrow_mut();
         let entry = all.entry(channel).or_default();
         entry.context = context;
@@ -241,7 +245,22 @@ impl Sources {
         ))
     }
 
+    /// 这个频道的内容不再让别处看。它的消息并没有删，不能当成撤回。
     pub fn invalidate(&mut self, channel: u64) {
+        if let Some(watch) = self.channels.get_mut().get_mut(&channel) {
+            watch.all = Rc::default();
+        }
+    }
+
+    /// 换了分类：之后按那边的设置判断让不让看。
+    pub fn relocate(&mut self, channel: u64, context: Context) {
+        if let Some(watch) = self.channels.get_mut().get_mut(&channel) {
+            watch.context = context;
+        }
+    }
+
+    /// 私信里说过的话全部收回：本人要求保密，或者换了服务器。
+    pub fn forget(&mut self, channel: u64) {
         self.channels.get_mut().remove(&channel);
     }
 
@@ -314,13 +333,17 @@ impl<'a> Engine<'a> {
         self.sources.watch(
             channel,
             context,
-            self.settings.rights(context),
+            self.reads(context),
             self.shares_out(channel),
         )
     }
 
+    fn reads(&self, context: Context) -> Reads {
+        READS.map(|key| self.settings.get(key, context).and_then(|v| v.as_bool()))
+    }
+
     /// 设置改过以后，只让实际生效的值变了的来源频道作废。
-    fn refresh_sources(&mut self) {
+    pub(super) fn refresh_sources(&mut self) {
         let stale = self
             .sources
             .channels
@@ -329,7 +352,7 @@ impl<'a> Engine<'a> {
             .filter(|&(&id, watch)| {
                 // 仅监听连通历史中的消息时没有登记额外的频道共享权限。
                 Rc::weak_count(&watch.all) != 0
-                    && (watch.granted != self.settings.rights(watch.context)
+                    && (watch.granted != self.reads(watch.context)
                         || watch.shares != self.shares_out(id))
             })
             .map(|(&id, _)| id)
@@ -346,7 +369,7 @@ impl<'a> Engine<'a> {
             .filter(|st| st.room.dm == Some(user))
         {
             st.invalidate();
-            self.maintenance.invalidate(st.room.id);
+            self.maintenance.pause(st.room.id);
         }
     }
 
@@ -390,7 +413,7 @@ impl<'a> Engine<'a> {
             if guilds.contains(&(st.room.guild as i64)) {
                 st.invalidate();
                 st.forget_context();
-                self.maintenance.invalidate(st.room.id);
+                self.maintenance.pause(st.room.id);
             }
         }
     }

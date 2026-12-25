@@ -17,6 +17,57 @@ pub struct Recovery {
     pub scrubbed: usize,
 }
 
+impl Recovery {
+    /// 启动时改动过已有数据的，写进日志。
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (guild, group) in &self.groups.recovered {
+            lines.push(format!(
+                "接着做完了上次没做完的退组：服务器 {guild} 退出组 {}",
+                group.abs()
+            ));
+        }
+        for (group, (cards, memories)) in &self.groups.leftovers {
+            lines.push(format!(
+                "已经散掉的组 {} 还留着 {cards} 张人设卡、{memories} 条长期记忆，没有动它们",
+                group.abs()
+            ));
+        }
+        if let Some(change) = &self.groups.change {
+            lines.push(if change.shared {
+                format!(
+                    "人设卡改成所有服务器共用：{} 个人的卡，其中 {} 个人的几张合成了一张",
+                    change.people, change.merged
+                )
+            } else {
+                format!(
+                    "人设卡改成各服务器各用各的：{} 个人的卡搬到了各自的服务器，{} 个人的不知道该放哪，留在原处",
+                    change.people, change.stayed
+                )
+            });
+        }
+        if !self.stale_channels.is_empty() {
+            lines.push(format!(
+                "有 {} 个频道在连通期间又往自己原来的记录里写过，多半是中间退回过旧版",
+                self.stale_channels.len()
+            ));
+        }
+        if self.withdrawn + self.scrubbed > 0 {
+            lines.push(format!(
+                "从聊天记录里清掉了 {} 处不该再看到的内容",
+                self.withdrawn + self.scrubbed
+            ));
+        }
+        lines
+    }
+
+    pub(crate) fn report(&self) {
+        for line in self.lines() {
+            crate::info!("{line}");
+        }
+    }
+}
+
 fn without_local_actions(
     content: &Value,
     keep_cards: bool,

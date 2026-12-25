@@ -1,7 +1,7 @@
 use super::*;
 use crate::discord::rest::Submission;
 use crate::engine::{
-    DispatchGuard, Failure, Outbox, Request, compact, proactive::Mode, reminders::Outcome,
+    Callers, DispatchGuard, Failure, Outbox, Request, compact, proactive::Mode, reminders::Outcome,
     tools::Prepared,
 };
 use crate::models::Completion;
@@ -9,6 +9,16 @@ use std::result::Result as StdResult;
 
 // 消息积压的默认保留时间可达数小时，已生成的回复只等短暂的网关重连。
 const MAX_RESUME_SECONDS: f64 = 120.;
+
+/// 一个事件里最多为一次提交等这么久。没办完的转到后台接着办，不让一个请求拖住所有频道。
+const WRITE_WAIT: Duration = Duration::from_secs(3);
+
+/// 一次提交的结果。
+pub(super) enum Written {
+    Done(Option<u64>),
+    /// 还没等到回话，转到后台接着办了。多半已经送到，不能当成失败。
+    Pending,
+}
 
 // 只取消尚未产生 Discord 投递的工作。已提交的请求必须等到收到回执或外层关停超时。
 async fn until_stop<T>(
@@ -55,7 +65,7 @@ pub(super) enum Deferred<'a> {
 
 pub(super) enum Done<'a> {
     Cancelled,
-    Channel(u64, Option<Value>),
+    Channel(u64, StdResult<Value, DiscordError>),
     Voice(StdResult<mpsc::Sender<Value>, String>),
     Told(Vec<u64>),
     Upload(uploads::Progress),
@@ -64,12 +74,15 @@ pub(super) enum Done<'a> {
     Denied(DispatchGuard, Option<bool>, Option<Box<Done<'a>>>),
     Chat(Box<Request<'a>>, StdResult<Completion, Failure>),
     Tools(Prepared<'a>),
+    /// 去办事的时候出了内部错误：哪个频道，这一轮叫它的是哪几条。
+    Failed(u64, Callers, Error),
     Maintenance(Box<compact::Task<'a>>, StdResult<Completion, Failure>),
     Ready(Box<Outbox>),
     DeliveryChecked(Box<Outbox>, Option<bool>),
     Ack(Box<Outbox>, StdResult<Option<u64>, DiscordError>),
     Sent(Option<u64>),
-    Announced,
+    /// Discord 没收下那次确认的，把公告还回来，可以再点一次。
+    Announced(Option<Box<interactions::Notice>>),
     Member(u64, u64, f64, Option<bool>),
 }
 
@@ -77,11 +90,21 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     pub(super) async fn write_now(
         &mut self,
         write: impl Future<Output = Result<Option<u64>>> + 'a,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Written> {
         self.immediate = Some(Box::pin(write));
-        let result = self.immediate.as_mut().unwrap().await;
-        self.immediate = None;
-        result
+        let write = self.immediate.as_mut().unwrap();
+        let done = (self.jobs)
+            .wait(tokio::time::timeout(WRITE_WAIT, write))
+            .await;
+        let write = self.immediate.take();
+        if let Ok(result) = done {
+            return result.map(Written::Done);
+        }
+        if let Some(write) = write {
+            self.jobs
+                .push(Box::pin(async move { Ok(Done::Sent(write.await?)) }));
+        }
+        Ok(Written::Pending)
     }
 
     pub(super) fn background(&self, work: impl Future<Output = Result<Done<'a>>> + 'a) {
@@ -316,8 +339,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 self.protected(guard.clone(), async move {
                     let on = task.mode() == Mode::Mention;
                     let live = || guard.live();
+                    let calls = task.callers();
                     let ready = while_typing(&api, cid, on, live, task.run(svc, now)).await;
-                    Ok(Done::Tools(ready?))
+                    Ok(match ready {
+                        Ok(ready) => Done::Tools(ready),
+                        Err(err) => Done::Failed(cid, calls, err),
+                    })
                 });
             }
             Step::Request(req) => {
@@ -379,14 +406,28 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     voice.restarted(result, at);
                 }
             }
-            Done::Channel(cid, found) => {
-                if let Some(channel) = found
-                    && id(&channel["id"]) == Some(cid)
-                    && let Some(gid) = id(&channel["guild_id"])
+            Done::Channel(cid, Err(err)) => {
+                if err.hidden() {
+                    self.state.refused(cid, at);
+                } else {
+                    self.state.ask_again(cid);
+                }
+            }
+            Done::Channel(cid, Ok(channel)) => {
+                let gid = id(&channel["guild_id"]).filter(|_| id(&channel["id"]) == Some(cid));
+                if let Some(gid) = gid
                     && self.accepts_guild(gid)
                     && self.accepts_channel(cid)
                 {
                     self.state.adopt(gid, channel, &mut self.engine)?;
+                }
+                if self.state.location(cid).is_none() {
+                    if gid.is_some_and(|g| self.state.unavailable.contains(&g)) {
+                        // 那个服务器的快照还没到，到了再查。
+                        self.state.ask_again(cid);
+                    } else {
+                        self.state.refused(cid, at);
+                    }
                 }
             }
             Done::Verify(guard, done) => self.verify_receipt(guard, done, at)?,
@@ -396,35 +437,37 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     self.completed(*done, at)?;
                 }
             }
-            Done::Announced => self.announcing = false,
+            Done::Announced(back) => {
+                self.announcing = false;
+                if self.notices.current.is_none() {
+                    self.notices.current = back.map(|notice| *notice);
+                }
+            }
             Done::Member(gid, user, start, ok) => {
                 self.state
                     .finish_probe(&mut self.engine, gid, user, start, ok)
             }
             Done::Chat(req, res) => {
-                let (cid, last) = (req.channel(), req.last_call());
+                let (cid, calls) = (req.channel(), req.callers());
                 match self.engine.finish(req, res, at) {
                     Ok(step) => self.proceed(cid, step, at)?,
-                    Err(err) => {
-                        // 出错了也要让叫它的人知道。
-                        if let Some(message_id) = last {
-                            let emoji = "⚠️".into();
-                            self.aside(cid, Outgoing::React { message_id, emoji });
-                        }
-                        return Err(err);
-                    }
+                    Err(err) => return self.stumble(cid, &calls, err, at),
                 }
             }
             Done::Tools(ready) => {
-                let cid = ready.channel();
-                let step = self.engine.finish_tools(ready, at)?;
-                self.proceed(cid, step, at)?;
+                let (cid, calls) = (ready.channel(), ready.callers());
+                match self.engine.finish_tools(ready, at) {
+                    Ok(step) => self.proceed(cid, step, at)?,
+                    Err(err) => return self.stumble(cid, &calls, err, at),
+                }
             }
+            Done::Failed(cid, calls, err) => return self.stumble(cid, &calls, err, at),
             Done::Maintenance(task, res) => {
-                if let Some(next) = self.engine.finish_maintenance(*task, res, at)?
-                    && self.permitted(next.channel())
-                {
-                    self.maintain(next);
+                let cid = task.channel();
+                match self.engine.finish_maintenance(*task, res, at) {
+                    Ok(Some(next)) if self.permitted(next.channel()) => self.maintain(next),
+                    Ok(_) => {}
+                    Err(err) => return self.stumble(cid, &Callers::default(), err, at),
                 }
             }
             Done::Ready(out) if !self.state.online || self.state.paused(out.channel()) => {
@@ -485,6 +528,14 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         Ok(())
     }
+    /// 这个频道的一轮出了内部错误：让叫它的人知道，也不再自动重试，免得每次检查都再花一次钱。
+    pub(super) fn stumble(&mut self, cid: u64, calls: &Callers, err: Error, at: f64) -> Result<()> {
+        if let Some(mid) = self.engine.stumbled(cid, calls, at) {
+            self.warn_caller(cid, mid);
+        }
+        Err(err)
+    }
+
     /// 作废的那一轮把点名留了下来：马上按新的内容重新回答，不等下一次定时检查。
     fn proceed(&mut self, cid: u64, step: Step<'a>, at: f64) -> Result<()> {
         let idle = matches!(step, Step::Idle);
@@ -579,31 +630,57 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
     fn reminders(&mut self, at: f64) -> Result<()> {
         for mut task in self.engine.reminders.due(at)? {
             let r = task.reminder();
-            let cid = r.channel_id as u64;
-            let Some((gid, owner)) = self.state.location(cid) else {
-                // 设提醒的帖子归档以后不在快照里。查到以后，下一次检查就能发。
-                if !r.private && self.accepts_channel(cid) && self.state.should_ask(cid, at) {
-                    let api = self.api.clone();
-                    self.background(async move {
-                        let path = format!("/channels/{cid}");
-                        Ok(Done::Channel(cid, api.call("GET", &path, None).await.ok()))
-                    });
-                }
-                continue;
-            };
-            // 私人提醒固定收件人和原私信频道，授权跟随当前归属。群提醒仍绑定原服。
-            if !self.permitted(cid)
-                || owner != r.private.then_some(r.owner_id as u64)
-                || !r.private && gid != r.guild_id as u64
-                || (r.dm || r.private) && !self.policy.direct_messages
-                || r.private && !crate::discord::state::dm_open(&self.engine, gid)
-            {
+            let (cid, home) = (r.channel_id as u64, r.guild_id as u64);
+            // 服务器的快照还没到，或者 Discord 那边暂时出了故障：恢复以后再发。
+            if !r.private && self.state.unavailable.contains(&home) {
                 continue;
             }
-            let name = self.state.guilds[&gid]["name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
+            let place = self.state.location(cid);
+            if place.is_none() && !r.private && self.accepts_channel(cid) {
+                // 设提醒的帖子归档以后不在快照里。查到以后，下一次检查就能发。
+                match self.state.ask(cid, at) {
+                    Ask::Refused => {}
+                    Ask::Waiting => continue,
+                    Ask::Go => {
+                        let api = self.api.clone();
+                        self.background(async move {
+                            let path = format!("/channels/{cid}");
+                            Ok(Done::Channel(cid, api.call("GET", &path, None).await))
+                        });
+                        continue;
+                    }
+                }
+            }
+            // 群提醒绑定原来的服务器和频道。
+            let here = self.permitted(cid) && place == Some((home, None));
+            let by_dm = r.dm && !r.private;
+            let gid = match place {
+                // 私人提醒固定收件人和原私信频道，授权跟随当前归属。
+                Some((gid, Some(owner)))
+                    if r.private
+                        && self.permitted(cid)
+                        && owner == r.owner_id as u64
+                        && self.policy.direct_messages
+                        && crate::discord::state::dm_open(&self.engine, gid) =>
+                {
+                    gid
+                }
+                _ if r.private => continue,
+                // 说好到点发私信的只看收件人，原来的频道没了、它不在那个服务器了也照样发。
+                _ if by_dm
+                    && self.policy.direct_messages
+                    && (self.joined_guilds || self.policy.guild(home)) =>
+                {
+                    home
+                }
+                _ if !by_dm && here => home,
+                _ => continue,
+            };
+            let name = match self.state.guilds.get(&gid) {
+                Some(guild) => guild["name"].as_str().unwrap_or_default().to_owned(),
+                None if by_dm => self.engine.guild_name(gid),
+                None => continue,
+            };
             let assets = self.state.assets(cid);
             let api = self.api.clone();
             let (db, owner_id) = (self.db, r.owner_id);
@@ -625,29 +702,25 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 }
                 let r = task.reminder();
                 let mut dm = None;
-                if r.private || r.dm {
-                    let target = if r.private {
-                        r.owner_id
-                    } else if let [(uid, _)] = r.targets.as_slice() {
-                        *uid
-                    } else {
-                        return Ok(Done::Sent(None));
-                    };
-                    if until_stop(&mut stop, State::lookup(&api, gid, target as u64)).await
+                if r.private
+                    && (until_stop(&mut stop, State::lookup(&api, gid, r.owner_id as u64)).await
                         != Some(Some(true))
-                        || !current()
-                    {
-                        return Ok(Done::Sent(None));
-                    }
+                        || !current())
+                {
+                    return Ok(Done::Sent(None));
                 }
-                let mut dispatch = if r.dm && !r.private && r.targets.len() == 1 {
+                let mut dispatch = if by_dm && r.targets.len() == 1 {
                     match delivery::open_dm(&api, r.targets[0].0 as u64).await {
                         _ if *stop.borrow() => return Ok(Done::Cancelled),
                         Ok(channel) => {
                             dm = Some(channel);
                             task.begin(now(), &name)?
                         }
-                        Err(e) if e.rejected() => task.finish(Outcome::Rejected, now())?,
+                        // 他关了私信，或者已经不和它在同一个服务器里：改在原来的频道说。
+                        Err(e) if e.rejected() && !e.limited() => {
+                            task.finish_with_fallback(Outcome::Rejected, now(), here)?
+                        }
+                        // 还什么都没发，下一次检查再来。
                         Err(_) => return Ok(Done::Sent(None)),
                     }
                 } else {
@@ -669,7 +742,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                         break;
                     }
                     sent = id;
-                    dispatch = task.finish_with_fallback(result, now(), !*stop.borrow())?;
+                    dispatch = task.finish_with_fallback(result, now(), here && !*stop.borrow())?;
                 }
                 Ok(Done::Sent(sent))
             }));
@@ -680,68 +753,76 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if *self.stopping.borrow() {
             return Ok(());
         }
-        self.music_events(at)?;
+        // 一处出错不耽误其余的，最后报第一个错。
+        let mut result = self.music_events(at);
         if let Some(voice) = &self.services.voice
             && let Some(work) = voice.restart(at)
         {
             // 关机时不等它启动完。
             self.background(async move { Ok(Done::Voice(work.await)) });
         }
-        self.expire_deferred(at)?;
+        result = result.and(self.expire_deferred(at));
         if !self.state.online {
-            return Ok(());
+            return result;
         }
-        self.wake(at)?;
-        self.retry_dms(at).await?;
+        result = result.and(self.wake(at));
+        let found = self.retry_strays(at).await;
+        result = result.and(found);
+        let bound = self.retry_dms(at).await;
+        result = result.and(bound);
         if at - self.last_prune >= 60. {
-            self.engine.housekeep(at)?;
+            self.last_prune = at;
+            result = result.and(self.engine.housekeep(at));
             self.state.prune(at);
             self.name_limits.prune(at);
-            self.last_prune = at;
             self.active.retain(|cid| self.engine.tracked(*cid));
         }
-        self.reminders(at)?;
+        result = result.and(self.reminders(at));
         let ids = self.active.iter().copied().collect::<Vec<_>>();
         let mut checked = HashSet::new();
         for cid in ids {
-            if !self.permitted(cid) {
-                continue;
+            result = result.and(self.check(cid, at, &mut checked));
+        }
+        result
+    }
+
+    /// 定时看一眼一个频道：该说话就说话，该整理就整理。
+    fn check(&mut self, cid: u64, at: f64, checked: &mut HashSet<i64>) -> Result<()> {
+        if !self.permitted(cid) {
+            return Ok(());
+        }
+        if let Some(&(user, gid)) = self.state.homes.get(&cid) {
+            if !crate::discord::state::dm_open(&self.engine, gid) {
+                return Ok(());
             }
-            if let Some(&(user, gid)) = self.state.homes.get(&cid) {
-                if !crate::discord::state::dm_open(&self.engine, gid) {
-                    continue;
+            match self.state.cached_member(gid, user, at) {
+                Some(true) => {}
+                Some(false) => {
+                    self.engine.suspend(cid);
+                    return Ok(());
                 }
-                match self.state.cached_member(gid, user, at) {
-                    Some(true) => {}
-                    Some(false) => {
-                        self.engine.suspend(cid);
-                        continue;
+                None => {
+                    // 按批复核旧私信，限流和断线时不阻塞其他频道或斜杠命令。
+                    if self.state.begin_probe(gid, user, at) {
+                        let api = self.api.clone();
+                        self.background(async move {
+                            let ok = State::lookup(&api, gid, user).await;
+                            Ok(Done::Member(gid, user, at, ok))
+                        });
                     }
-                    None => {
-                        // 按批复核旧私信，限流和断线时不阻塞其他频道或斜杠命令。
-                        if self.state.begin_probe(gid, user, at) {
-                            let api = self.api.clone();
-                            self.background(async move {
-                                Ok(Done::Member(
-                                    gid,
-                                    user,
-                                    at,
-                                    State::lookup(&api, gid, user).await,
-                                ))
-                            });
-                        }
-                        continue;
-                    }
+                    return Ok(());
                 }
             }
-            self.start(cid, at)?;
-            if let Some(info) = self.state.info(cid)
-                && let Some(job) =
-                    self.engine
-                        .maintain_once(cid, &info, compact::Mode::Due, at, &mut checked)?
-            {
-                self.maintain(job);
-            }
+        }
+        self.start(cid, at)?;
+        let Some(info) = self.state.info(cid) else {
+            return Ok(());
+        };
+        let due = compact::Mode::Due;
+        match self.engine.maintain_once(cid, &info, due, at, checked) {
+            Ok(Some(job)) => self.maintain(job),
+            Ok(None) => {}
+            Err(err) => return self.stumble(cid, &Callers::default(), err, at),
         }
         Ok(())
     }

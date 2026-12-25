@@ -48,6 +48,10 @@ impl Documents {
         }
     }
 
+    pub fn forget(&mut self, step: usize) {
+        self.0.remove(&step);
+    }
+
     pub fn save(&self, store: &Store, step: usize, turn: i64) -> Result<()> {
         if let Some(blocks) = self.0.get(&step) {
             for (&sid, sources) in blocks {

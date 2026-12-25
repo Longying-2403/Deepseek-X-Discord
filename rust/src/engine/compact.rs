@@ -9,6 +9,7 @@ use super::{
     Engine, Failure,
     budget::{Call, Limits, Reservation},
     channel::{Room, same_home, sql_id},
+    proactive::Policy,
 };
 use crate::{
     llm::{self, RequestOptions, Thinking},
@@ -71,7 +72,7 @@ struct Lease {
 }
 
 impl State {
-    /// 频道暂时看不到：正在进行的不算数，等着整理的发言留着，回来以后接着整理。
+    /// 频道暂时看不到，或者设置、分类、连通关系变了：正在进行的不算数，等着整理的发言留着，之后照新的情况整理。
     pub(super) fn pause(&mut self, channel: u64) {
         for lane in self.lanes.values_mut() {
             if lane
@@ -110,6 +111,23 @@ impl State {
         }
     }
 
+    /// 断开连通：这个频道压缩出来、还没整理的发言跟着它走。原话已经不在记录里了，丢掉就再也整理不到。
+    pub(super) fn hand_over(&mut self, key: i64, channel: u64) {
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
+        let (mut mine, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut lane.archived)
+            .into_iter()
+            .partition(|part| part.source.room.id == channel);
+        lane.archived = rest;
+        for part in &mut mine {
+            part.source.joined = None;
+        }
+        let own = self.lanes.entry(channel as i64).or_default();
+        own.archived.extend(mine);
+    }
+
+    /// 清空了记录、私信换了服务器：连同等着整理的发言一起丢掉。
     pub(super) fn invalidate(&mut self, channel: u64) {
         self.lanes.remove(&(channel as i64));
         for lane in self.lanes.values_mut() {
@@ -177,6 +195,8 @@ struct ReviewWork {
 }
 
 enum Job {
+    /// 看看大家对什么感兴趣。
+    Scout,
     Summary {
         conv: Conversation,
         remove: usize,
@@ -188,8 +208,17 @@ enum Job {
 impl Job {
     fn kind(&self) -> &'static str {
         match self {
+            Self::Scout => "bubble",
             Self::Summary { .. } => "summary",
             Self::Review(_) => "review",
+        }
+    }
+
+    /// 记账时写的结果。
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::Scout => "topics",
+            job => job.kind(),
         }
     }
 }
@@ -247,15 +276,82 @@ impl<'a> Engine<'a> {
         at: f64,
         checked: &mut HashSet<i64>,
     ) -> Result<Option<Task<'a>>> {
-        if !self.channels.contains_key(&channel) {
+        // 刚出过错的频道先歇一分钟。
+        let resting = |st: &super::channel::Channel| mode == Mode::Due && st.error_until > at;
+        if self.channels.get(&channel).is_none_or(resting) {
             return Ok(None);
         }
         let key = self.store.conversation_key(sql_id(channel)?)?;
         let task = self.maintain_record(channel, key, info, mode, at, checked)?;
-        if task.is_some() || mode != Mode::Due || key >= 0 {
+        if task.is_some() || mode != Mode::Due {
             return Ok(task);
         }
+        if key >= 0 {
+            return self.scout(channel, info, at);
+        }
         self.review_frozen(channel, info, at)
+    }
+
+    /// 聊天停下来一阵以后，看一次这个频道的人对什么感兴趣，冒泡时用得上。
+    /// 没叫它的消息只留几个小时，等到冒泡那时再看就晚了。
+    fn scout(&mut self, channel: u64, info: &ChannelInfo, at: f64) -> Result<Option<Task<'a>>> {
+        let (cid, Some(st)) = (sql_id(channel)?, self.channels.get(&channel)) else {
+            return Ok(None);
+        };
+        let room = st.room;
+        let guild = sql_id(room.guild)?;
+        let busy = st.busy.strong_count() > 0
+            || st.queue.messages.iter().any(|m| m.trigger)
+            || (self.maintenance.lanes.get(&cid)).is_some_and(|l| l.active.strong_count() > 0);
+        let view = self.settings.view(room.context());
+        if busy
+            || at < self.paused_until
+            || !self.tools.as_ref().is_some_and(|t| t.can_search(&view))
+            || !self.allowed(room)?
+            || !same_home(self.store, room)?
+        {
+            return Ok(None);
+        }
+        let policy = Policy::new(self.store, self.cfg, &view, cid, room.dm.is_some())?;
+        if !st.schedule.scout_ready(&policy, at)? {
+            return Ok(None);
+        }
+        let limits = Limits::from_settings(&self.settings, room.context())?;
+        if self.budget.over(guild, limits, at)?.0 {
+            return Ok(None);
+        }
+        let conv = self.store.load_conversation(cid, guild)?;
+        let st = self.channels.get_mut(&channel).unwrap();
+        let Some(input) =
+            st.schedule
+                .scout_prompt(&policy, &conv, &info.bot_name, &st.queue.messages, at)?
+        else {
+            return Ok(None);
+        };
+        let Some((hold, options)) =
+            self.reserve_maintenance(room, &input, &Job::Scout, false, at)?
+        else {
+            return Ok(None);
+        };
+        let batch = Batch {
+            frozen: false,
+            key: cid,
+            guild,
+            members: vec![cid],
+            planned: Default::default(),
+            compressed: false,
+            blocked: HashSet::new(),
+            remaining: 0,
+        };
+        self.task(
+            room,
+            batch,
+            Job::Scout,
+            (input, HashSet::new()),
+            hold,
+            options,
+        )
+        .map(Some)
     }
 
     /// 频道连通以后，它自己原来那份记录不再往后写，平时的整理轮不到它。
@@ -281,6 +377,20 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         lane.frozen_wake = at + self.cfg.engine.review_idle_seconds;
+        if !lane.archived.is_empty() {
+            // 连通之前压缩出来的，原话已经不在记录里，先整理它们。
+            let batch = Batch {
+                frozen: true,
+                key,
+                guild: sql_id(room.guild)?,
+                members: vec![key],
+                planned: Default::default(),
+                compressed: true,
+                blocked: HashSet::new(),
+                remaining: 4,
+            };
+            return self.next_review(batch, at);
+        }
         if self.store.pending_review_at(key, 1)?.is_none() {
             return Ok(None);
         }
@@ -462,11 +572,14 @@ impl<'a> Engine<'a> {
         hard: bool,
         at: f64,
     ) -> Result<Option<(Reservation<'a>, RequestOptions)>> {
-        let review = matches!(job, Job::Review(_));
         let options = RequestOptions {
             thinking: Thinking::Off,
-            json_mode: review,
-            max_tokens: Some(if review { 6000 } else { 2000 }),
+            json_mode: !matches!(job, Job::Summary { .. }),
+            max_tokens: Some(match job {
+                Job::Scout => 300,
+                Job::Summary { .. } => 2000,
+                Job::Review(_) => 6000,
+            }),
             user_id: Some(format!("guild-{}", room.guild)),
         };
         let limits = Limits::from_settings(&self.settings, room.context())?;
@@ -663,7 +776,7 @@ impl<'a> Engine<'a> {
         let completion = match result {
             Err(Failure::Ledger(err)) => return Err(err),
             Ok(c) => {
-                hold.settle(c.usage, job.kind(), at)?;
+                hold.settle(c.usage, job.outcome(), at)?;
                 Some(c)
             }
             Err(Failure::Cancelled(usage)) => {
@@ -704,6 +817,14 @@ impl<'a> Engine<'a> {
         }
         let key = batch.key;
         match job {
+            Job::Scout => {
+                if let Some(c) = completion {
+                    let view = self.settings.view(room.context());
+                    Policy::new(self.store, self.cfg, &view, key, room.dm.is_some())?
+                        .note_topics(&c.content, at)?;
+                }
+                return Ok(None);
+            }
             Job::Summary {
                 mut conv,
                 remove,

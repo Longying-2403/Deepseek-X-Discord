@@ -19,12 +19,12 @@ P8、P9 的 `--run`、`--smoke`、`--voice-check` 与 `--sync` 仍供[独立测�
 - 原有 `.env` 保留。正式服务另填 `DSBOT_APP_ID`，值为 Discord 应用 ID。不要混用 `DSBOT_TEST_APP_ID` 等测试范围变量。不要提交、打包或打印凭据。
 - 镜像里带着 Python 版的代码，`python -m dsbot` 的 `--test-search`、`--test-link` 和 `--test-image` 照样能用，用来确认密钥和网络。不要用它启动 Python 版。
 - `config.toml` 只读挂到 `/app/config.toml`。三库和两个表情包目录都要位于挂载的 `/app/data` 下，默认的 `data/...` 路径可直接使用。数据库路径不允许重叠或经过链接。旧版若只有一两个库，应先用对应 Python 版本在副本中补齐，核对后再升级。
-- 旧版默认容器写出的数据库通常只有 root 能读写。部署镜像沿用该身份，Compose 仅保留子进程降权所需的 SETUID、SETGID，以及停掉超时子进程所需的 KILL。文件解析和语音子进程会切换到 65534。自行调整运行用户时，应先在副本核对文件属主和目录权限。
+- 旧版默认容器写出的数据库通常只有 root 能读写。部署镜像沿用该身份，Compose 只保留四项权限。SETUID、SETGID 用来给子进程降权，KILL 用来停掉超时的子进程，DAC_OVERRIDE 用来写不属于 root 的数据目录，NAS 上的文件夹多半属于自己的帐号。文件解析和语音子进程会切换到 65534，切换后没有这些权限。自行调整运行用户时，应先在副本核对文件属主和目录权限。
 - Rust 暂不支持 `DISCORD_PROXY`，检测到会停止启动。需要代理的环境应继续使用 Python。
 - `/dsadmin` 每次都核对使用者本人的「管理服务器」权限。在 Discord 的「整合」页面把它开放给别的身份组不会生效。
 - 桌面操作比 Python 版严格。主人的一条私信只办一件事，要直接说出动作和目标，比如「帮我打开 Steam」。
 - 可选桌面控制沿用 `DESKTOP_TOKEN` 和 `desktop_port`。只在可信网络映射端口，令牌至少 16 个字符。正式运行时仍需服务器允许私信、桌面操作和主人当轮授权。演练不会监听桌面端口。
-- 点歌沿用 `[bot].music`，默认开，只放 B 站的视频，不需要另外设置。音频临时存在 `data/music-cache`，放完就删，每次启动时清空。Bot 在语音频道需要「连接」和「说话」权限。更新 yt-dlp 要用 `rust_bot build --no-cache dsbot` 重新构建。
+- 点歌沿用 `[bot].music`，默认开，只放 B 站的视频，不需要另外设置。音频临时存在 `data/music-cache`，放完就删，每次启动时清空。Bot 在语音频道需要「连接」和「说话」权限。更新 yt-dlp 要用 `rust_bot build --no-cache dsbot` 重新构建，再用 `rust_bot up -d dsbot` 换上新镜像。
 
 ## 自检和启动故障
 
@@ -35,6 +35,8 @@ P8、P9 的 `--run`、`--smoke`、`--voice-check` 与 `--sync` 仍供[独立测�
 - 运行日志写明每一轮说了什么、用量和花费、断线重连和出错原因，详细程度由 `[bot].log_level` 决定。私信、人设卡和私信记忆的内容不写进日志。
 
 ## 构建和备份
+
+从 Python 版升级时，先把 `rust` 分支的 `rust/`、`dsbot/`、`tools/`、`requirements.txt`、`.dockerignore` 和 `docker-compose.rust.yml` 复制进原来的项目目录。`.env`、`config.toml`、`docker-compose.yml` 和 `data/` 用自己原来的，不要拿仓库里的覆盖。尤其是 `config.toml`，其中 `shared_cards` 和仓库默认值不同时，启动会按新的值合并或拆开所有人的人设卡。新版多出来的设置项不写就用默认值。
 
 以下命令在 NAS 项目根目录执行，使用 Docker Compose v2。示例按已有 Python 实例升级编写。先构建，再安排停机。首次安装只需构建、自检、配置身份、执行 `rust_bot run --rm --no-deps dsbot --init-data` 和启动。
 
@@ -71,8 +73,8 @@ printf '记录本次回退编号 %s\n' "$stamp"
 ## 先在副本演练
 
 ```sh
-docker run --rm --network none --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL \
-  --security-opt no-new-privileges -v "$PWD/config.toml:/app/config.toml:ro" \
+docker run --rm --network none --read-only --cap-drop ALL \
+  --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add DAC_OVERRIDE --security-opt no-new-privileges -v "$PWD/config.toml:/app/config.toml:ro" \
   -v "$PWD/snapshots/trial-$stamp:/app/data" dsbot-rust:local --migrate
 ```
 
@@ -84,12 +86,12 @@ docker run --rm --network none --read-only --cap-drop ALL --cap-add SETUID --cap
 
 ```sh
 docker run -d --name dsbot-rehearsal --stop-timeout 45 --read-only \
-  --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
-  --tmpfs /tmp:rw,noexec,nosuid,size=64m --env-file .env \
+  --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add DAC_OVERRIDE \
+  --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=64m --env-file .env \
   -v "$PWD/config.toml:/app/config.toml:ro" -v "$PWD/data:/app/data" \
   dsbot-rust:local --rehearse
 docker logs dsbot-rehearsal
-# 确认网关就绪并完成测试后再停机
+# 看到“已登录”并完成测试后再停机
 docker stop -t 45 dsbot-rehearsal
 docker inspect -f '{{.State.ExitCode}}' dsbot-rehearsal
 docker logs --tail 5 dsbot-rehearsal
@@ -105,7 +107,7 @@ rust_bot up -d --no-build --force-recreate dsbot
 rust_bot logs --tail 30 dsbot
 ```
 
-确认网关就绪、各控制服的命令、私信来源、费用和提醒正常。运行期间继续用 `rust_bot` 管理服务。重新创建服务时漏掉覆盖文件可能切回 Python。Rust 在数据目录上取得互斥锁，只约束使用同一机制的 Rust 实例。收到 SIGTERM 或 Ctrl+C 后停止接收新事件，等待已提交的发送回执，同时退出语音，最后关闭三库。内部关停时限为 40 秒，Compose 给 45 秒。若关停超时或退出码非零，先核对费用和提醒。
+确认日志里有“已登录”，各控制服的命令、私信来源、费用和提醒正常。运行期间继续用 `rust_bot` 管理服务。重新创建服务时漏掉覆盖文件可能切回 Python。Rust 在数据目录上取得互斥锁，只约束使用同一机制的 Rust 实例。收到 SIGTERM 或 Ctrl+C 后停止接收新事件，等待已提交的发送回执，同时退出语音，最后关闭三库。内部关停时限为 40 秒，Compose 给 45 秒。若关停超时或退出码非零，先核对费用和提醒。
 
 ## 回退
 

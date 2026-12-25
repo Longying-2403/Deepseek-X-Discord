@@ -194,16 +194,18 @@ impl Store {
         updated: &IncomingMessage,
         max_chars: usize,
     ) -> Result<Option<String>> {
-        self.revise_copies(channel, updated, max_chars, false)
+        self.revise_copies(channel, updated, max_chars, false, false)
     }
 
     /// 只有引擎确认来源仍然公开且允许回应后，才能把新正文写入连通副本。
+    /// now 时很早的消息也直接改写，不留到下一轮提示。
     pub(crate) fn revise_copies(
         &self,
         channel: i64,
         updated: &IncomingMessage,
         max_chars: usize,
         public: bool,
+        now: bool,
     ) -> Result<Option<String>> {
         if channel <= 0 || updated.channel_id != channel as u64 || updated.is_bot {
             return Ok(None);
@@ -260,7 +262,7 @@ impl Store {
                     updated,
                     &render_line(updated, sid, &replies, max_chars),
                     &mut dirty,
-                    key != current,
+                    now || key != current,
                 )? {
                     note = Some(text);
                 }

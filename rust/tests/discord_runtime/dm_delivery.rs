@@ -122,3 +122,25 @@ async fn deleting_the_dm_during_delivery_check_cancels_the_entire_reply() -> Tes
 async fn deleting_the_dm_during_second_check_stops_later_segments() -> Test {
     withdraw_during_delivery(1).await
 }
+
+/// 正在发的时候本人改了自己的私信设置：写好的两条照样发完，也不会再问一次模型。
+#[tokio::test(flavor = "current_thread")]
+async fn changing_personal_settings_does_not_cut_a_reply_short() -> Test {
+    for options in [
+        json!([{"name":"主动","type":1,"options":[{"name":"档位","type":3,"value":"low"}]}]),
+        json!([{"name":"主动","type":1,"options":[{"name":"档位","type":3,"value":"off"}]}]),
+    ] {
+        let app = private_chat()?;
+        let svc = app.services();
+        let mut bot = app.online(&svc, policy()).await?;
+        pause_before_send(&app, &mut bot, 1).await?;
+        let mut cmd = command(889);
+        cmd["data"]["options"] = options;
+        bot.event(event("INTERACTION_CREATE", cmd), now()).await?;
+        app.mock.paused.release.notify_one();
+        bot.drain().await?;
+        assert_eq!(app.mock.sent(MESSAGES).len(), 2);
+        assert_eq!(app.mock.prompts.borrow().len(), 1);
+    }
+    Ok(())
+}

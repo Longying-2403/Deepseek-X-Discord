@@ -706,3 +706,46 @@ fn ce_check_balance_warning() -> rusqlite::Result<()> {
     assert_eq!(fresh["data"]["components"], json!([]));
     Ok(())
 }
+
+/// 点确认时频道里正说着话：先不改，按钮留着，说完再点一次就成。
+#[test]
+fn a_busy_channel_keeps_the_confirm_button() -> rusqlite::Result<()> {
+    use dsbot::engine::Step;
+    use dsbot::models::{ChannelInfo, IncomingMessage};
+    let f = Fixture::new()?;
+    let (mut owner, mut engine, ctx) = f.runtime()?;
+    let guilds = guilds();
+    for (mid, path, options) in [
+        (10, "chatsync 连通", json!({"频道":"100","连到":"200"})),
+        (11, "chatsync 断开", json!({"频道":"100"})),
+    ] {
+        let call = IncomingMessage {
+            message_id: mid,
+            channel_id: 100,
+            guild_id: 1,
+            author_id: 11,
+            author_name: "甲".into(),
+            text: "在吗".into(),
+            mentions_bot: true,
+            ..Default::default()
+        };
+        let linked = path.ends_with("断开");
+        let preview = owner.handle(&command(1, path, options), &mut engine, &ctx, &guilds)?;
+        assert!(engine.handle_message(call, T + 1.)?);
+        let talking = engine.start(100, &ChannelInfo::default(), T + 1.)?;
+        assert!(matches!(talking, Step::Request(_)));
+        let press = click(&preview, true);
+        let wait = owner.handle(&press, &mut engine, &ctx, &guilds)?;
+        assert_eq!(wait["type"], 4, "{wait}");
+        assert!(message(&wait).contains("再点一次"), "{wait}");
+        assert_eq!(f.db.sync_of(100)?.is_some(), linked);
+        drop(talking);
+        engine.handle_delete(100, &[mid])?;
+        let done = owner.handle(&press, &mut engine, &ctx, &guilds)?;
+        assert_eq!(done["type"], 7, "{done}");
+        assert_eq!(f.db.sync_of(100)?.is_some(), !linked, "{done}");
+        let late = owner.handle(&press, &mut engine, &ctx, &guilds)?;
+        assert!(message(&late).contains("已失效"), "{late}");
+    }
+    Ok(())
+}

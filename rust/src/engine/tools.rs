@@ -6,7 +6,7 @@ mod run;
 mod songs;
 
 use super::{
-    Engine, Round, Step,
+    Callers, Engine, Round, Step,
     budget::{Call, Limits},
     channel::{Channel, sql_id},
     proactive::{Mode, Policy, SearchPlan},
@@ -52,6 +52,13 @@ pub struct Features {
 }
 
 impl Features {
+    /// 这里能不能上网搜。当天的次数由调用方再看。
+    pub(super) fn can_search<S>(&self, view: &crate::settings::View<'_, S>) -> bool {
+        self.search
+            && view.get("web_search").and_then(Value::as_bool) == Some(true)
+            && view.get("daily_search_limit").and_then(Value::as_u64) != Some(0)
+    }
+
     /// 只写这里装了什么。开关和当天的次数由调用方再看。
     pub(super) fn describe(&self, guild: u64, s: &mut super::status::Status) {
         s.can_search = self.search;
@@ -168,6 +175,8 @@ pub(super) struct RoundTools {
     image_limit: u64,
     left: media::Remaining,
     recent: Recent,
+    /// 办最近一步之前，哪些文件和链接已经看过。
+    before: Option<Recent>,
     gallery: Vec<Picture>,
     pub outgoing: VecDeque<(Vec<u8>, String)>,
     retry_used: bool,
@@ -175,6 +184,16 @@ pub(super) struct RoundTools {
 }
 
 impl RoundTools {
+    pub fn begin_step(&mut self) {
+        self.before = Some(self.recent.clone());
+    }
+    /// 这一步没能答上来，读到的不算看过。
+    pub fn undo_step(&mut self, step: usize) {
+        if let Some(before) = self.before.take() {
+            self.recent = before;
+        }
+        self.documents.forget(step);
+    }
     pub fn disable_desktop(&mut self) {
         self.controls.desktop = None;
     }
@@ -290,6 +309,8 @@ impl RoundTools {
                 let mut text = parts
                     .iter()
                     .filter_map(|p| p["text"].as_str())
+                    .flat_map(|s| s.split('\n'))
+                    .filter(|s| !is_picture_note(s))
                     .collect::<Vec<_>>()
                     .join("\n");
                 text.push_str("\n（图片没能传上来，这次只能看文字）");
@@ -300,6 +321,14 @@ impl RoundTools {
 }
 
 /// 要先去办、办完再回话的动作。
+/// 跟在图片后面、说明是谁的图的那一行。图拿掉了，它也没用了。
+fn is_picture_note(line: &str) -> bool {
+    line.starts_with("（以上是 ")
+        && ["的图片）", "里的图）", "的页面）"]
+            .iter()
+            .any(|end| line.ends_with(end))
+}
+
 pub(super) fn is_tool(a: &Action) -> bool {
     matches!(
         a,
@@ -346,6 +375,9 @@ pub struct Prepared<'a> {
 impl Prepared<'_> {
     pub fn channel(&self) -> u64 {
         self.task.channel()
+    }
+    pub(crate) fn callers(&self) -> Callers {
+        self.task.callers()
     }
 }
 
@@ -610,6 +642,9 @@ impl<'a> Engine<'a> {
         round.persona_next = round.steps.is_empty()
             && round.owner
             && actions.iter().any(|a| matches!(a, Action::Read { .. }));
+        round.tools.begin_step();
+        round.memory.begin_step();
+        round.wanted.clone_from(&actions);
         let mut sections = self.lookup(&mut round, &actions)?;
         if let Some(change @ Action::Persona { .. }) = actions.first() {
             sections.push(self.change_persona(&mut round, change, at)?);

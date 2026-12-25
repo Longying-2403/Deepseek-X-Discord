@@ -357,3 +357,34 @@ async fn a_later_rejection_does_not_erase_an_uncertain_delivery() {
         assert_eq!(job.await.unwrap().len(), 2);
     }
 }
+
+#[test]
+fn opening_private_channels_too_fast_is_a_rate_limit() {
+    let error = |status, code| DiscordError {
+        status: Some(status),
+        code,
+    };
+    assert!(error(429, None).limited());
+    assert!(error(400, Some(40003)).limited());
+    assert!(!error(403, Some(50007)).limited());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_private_channel_flood_pauses_that_route_for_a_while() {
+    let body = r#"{"code":40003,"message":"too fast"}"#;
+    let reply: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_boxed_str(),
+    );
+    // 只接一次请求。第二次在本地就拦下，不会真的发出去。
+    let (rest, job) = replies(vec![reply]).await;
+    for _ in 0..2 {
+        let to = Some(json!({"recipient_id":"11"}));
+        let error = rest.call("POST", "/users/@me/channels", to).await;
+        assert!(error.unwrap_err().limited());
+    }
+    assert_eq!(job.await.unwrap().len(), 1);
+}

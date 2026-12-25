@@ -566,6 +566,9 @@ fn compacted_words_survive_deletions_and_renames() -> Test {
         ("暂时断线", 2),
         ("删了其中一条", 3),
         ("改了其中一条", 4),
+        ("和别的服务器连成一组", 5),
+        ("和别的频道连通", 6),
+        ("连通以后又断开", 7),
     ] {
         let f = Fixture::new()?;
         let mut e = queued(&f)?;
@@ -583,14 +586,21 @@ fn compacted_words_survive_deletions_and_renames() -> Test {
                 )?;
             }
             3 => e.handle_delete(100, &[1])?,
-            _ => e.handle_edit(msg(100, 1, "改掉的话"), true, T + 700.)?,
+            4 => e.handle_edit(msg(100, 1, "改掉的话"), true, T + 700.)?,
+            5 => drop(e.link_guilds(1, 2, T + 700.)?),
+            _ => {
+                e.link_channels(100, 200, T + 700.)?;
+                if change == 7 {
+                    e.unlink_channel(100, T + 800.)?;
+                }
+            }
         }
         let next = e
             .maintain(100, &info(), Mode::Due, T + 86400.)?
             .unwrap_or_else(|| panic!("{what} 以后，压缩掉的话没人整理了"));
         let text = json!(next.payload()).to_string();
         assert!(text.contains("第2句话"), "{what}");
-        assert_eq!(text.contains("第1句话"), change < 3, "{what}");
+        assert_eq!(text.contains("第1句话"), !matches!(change, 3 | 4), "{what}");
     }
     Ok(())
 }
@@ -774,5 +784,378 @@ fn a_reordered_mention_list_is_not_an_edit() -> Test {
         assert_eq!(matches!(step, Step::Idle), asked_again);
         assert_eq!(f.db.reminder(1)?.is_none(), asked_again);
     }
+    Ok(())
+}
+
+/// 发链接时 Discord 的预览晚一两秒才到，写在正文里的标题和说明也要给它看。
+#[test]
+fn a_late_link_preview_is_shown_and_never_restarts_the_round() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    let address = "https://example.org/a";
+    let mut link = IncomingMessage {
+        mentions_bot: false,
+        authored_text: Some(address.into()),
+        ..msg(100, 1, address)
+    };
+    e.handle_message(link.clone(), T)?;
+    link.text = format!("{address}\n（预览：新书预售）");
+    e.handle_edit(link.clone(), false, T + 1.)?;
+    e.handle_message(msg(100, 2, "这个讲什么"), T + 2.)?;
+    let r = req(e.start(100, &info(), T + 2.)?);
+    assert!(json!(r.payload()).to_string().contains("新书预售"));
+    link.text = format!("{address}\n（预览：新书预售，限时）");
+    e.handle_edit(link, false, T + 3.)?;
+    let step = e.finish(r, Ok(reply("讲新书的")), T + 4.)?;
+    assert_eq!(sent(&mut e, step)?, ["讲新书的"]);
+    assert_eq!(f.calls()?, 1);
+    Ok(())
+}
+
+/// 它可以选择不说话。给不出能用的内容时，叫它的人要看得到 ⚠️。
+#[test]
+fn an_unusable_answer_is_flagged_but_silence_is_respected() -> Test {
+    let unknown = r#"{"actions":[{"kind":"reply","messages":["在的"]}]}"#;
+    let note = r#"{"actions":[{"type":"memory","op":"add","text":"周五开黑"}]}"#;
+    for (content, flagged) in [
+        ("", true),
+        (unknown, true),
+        (note, true),
+        (r#"{"actions":[]}"#, false),
+        (r#"{"type":"pass"}"#, false),
+    ] {
+        let mut f = Fixture::new()?;
+        // 长期记忆已经满了，记不进去。
+        f.cfg.engine.memory_max_entries = 0;
+        let mut e = f.engine()?;
+        e.handle_message(msg(100, 1, "在吗"), T)?;
+        let mut step = e.start(100, &info(), T)?;
+        for i in 1..=3 {
+            let Step::Request(r) = step else { break };
+            let empty = Completion {
+                content: content.into(),
+                ..Default::default()
+            };
+            step = e.finish(r, Ok(empty), T + f64::from(i))?;
+        }
+        assert!(matches!(step, Step::Idle));
+        let marks = e.take_marks();
+        assert_eq!(marks.len(), usize::from(flagged), "{content}");
+        if flagged {
+            assert_eq!(marks, [(100, 1, "⚠️")]);
+        }
+    }
+    Ok(())
+}
+
+/// 这里关着的时候改的话，记录也要跟着改。连通的共用记录不带新内容，当成删了。
+#[test]
+fn edits_made_while_a_channel_is_closed_still_reach_the_record() -> Test {
+    for linked in [false, true] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        if linked {
+            e.link_channels(100, 200, T - 9.)?;
+        }
+        let key = if linked { -1 } else { 100 };
+        e.handle_message(msg(100, 1, "原来的说法"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let step = e.finish(r, Ok(reply("好")), T + 1.)?;
+        sent(&mut e, step)?;
+        e.settings
+            .set(Scope::Channel(100), "enabled", &json!(false))?;
+        // 只补了预览，或者被置顶，不算改过。
+        e.handle_edit(msg(100, 1, "原来的说法"), false, T + 5.)?;
+        assert!(f.stored(key)?.contains("原来的说法"));
+        e.handle_edit(msg(100, 1, "改过的说法"), true, T + 10.)?;
+        let text = f.stored(key)?;
+        assert!(!text.contains("原来的说法"), "{text}");
+        assert_eq!(text.contains("改过的说法"), !linked, "{text}");
+        assert!(matches!(e.start(100, &info(), T + 11.)?, Step::Idle));
+    }
+    Ok(())
+}
+
+/// 连通期间压缩出来、还没整理的话，断开以后跟着原来的频道走。
+#[test]
+fn compacted_words_follow_their_channel_after_it_is_unlinked() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(1.))?;
+    e.link_channels(100, 200, T - 9.)?;
+    for i in 1..6 {
+        let at = T + i as f64 * 60.;
+        let (channel, text) = if i == 3 {
+            (200, "乙服说的话".to_owned())
+        } else {
+            (100, format!("第{i}句话"))
+        };
+        e.handle_message(msg(channel, i, &text), at)?;
+        let r = req(e.start(channel, &info(), at)?);
+        let step = e.finish(r, Ok(reply("嗯")), at + 1.)?;
+        sent(&mut e, step)?;
+    }
+    f.db.record_usage(&UsageRecord {
+        ts: T,
+        day: DAY,
+        guild_id: 1,
+        channel_id: 100,
+        kind: "mention",
+        outcome: "reply",
+        tokens: Usage::default(),
+        cost: 1.99,
+    })?;
+    let summary = e.maintain(100, &info(), Mode::Force, T + 602.)?.unwrap();
+    let done = Completion {
+        content: "旧摘要".into(),
+        usage: Usage {
+            output: 200_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    drop(e.finish_maintenance(summary, Ok(done), T + 603.)?);
+    e.unlink_channel(100, T + 700.)?;
+    // 组只有两个频道，断开就散了：两边各自的那部分都要有人整理。
+    for (channel, own, other) in [
+        (100, "第1句话", "乙服说的话"),
+        (200, "乙服说的话", "第1句话"),
+    ] {
+        let next = e
+            .maintain(channel, &info(), Mode::Due, T + 86400.)?
+            .unwrap_or_else(|| panic!("{channel} 压缩掉的话没人整理了"));
+        let text = json!(next.payload()).to_string();
+        assert!(text.contains(own) && !text.contains(other), "{text}");
+    }
+    Ok(())
+}
+
+/// 连通以后两份记录各编各的号。翻别的频道时，同一个编号不能认成同一条消息。
+#[test]
+fn recalled_lines_are_tied_to_the_message_they_really_came_from() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    let say = |e: &mut Engine<'_>, mid, text, at| -> Test {
+        e.handle_message(msg(100, mid, text), at)?;
+        let r = req(e.start(100, &info(), at)?);
+        let step = e.finish(r, Ok(reply("嗯")), at + 1.)?;
+        sent(e, step)?;
+        Ok(())
+    };
+    say(&mut e, 1, "暗号是紫荆花园", T)?;
+    e.link_channels(100, 200, T + 60.)?;
+    say(&mut e, 2, "集合改到了北门", T + 120.)?;
+    e.handle_message(msg(300, 3, "闲聊那边说了什么"), T + 180.)?;
+    let r = req(e.start(300, &info(), T + 180.)?);
+    let look = output(json!([{"type":"recall","channel":"闲聊"}]));
+    let r = req(e.finish(r, Ok(look), T + 181.)?);
+    let step = e.finish(r, Ok(reply("看到了")), T + 182.)?;
+    sent(&mut e, step)?;
+    let kept = f.stored(300)?;
+    assert!(kept.contains("紫荆花园") && kept.contains("北门"));
+    e.handle_delete(100, &[1])?;
+    let kept = f.stored(300)?;
+    assert!(
+        !kept.contains("紫荆花园") && kept.contains("北门"),
+        "{kept}"
+    );
+    e.handle_delete(100, &[2])?;
+    assert!(!f.stored(300)?.contains("北门"));
+    Ok(())
+}
+
+/// 很早的一条先改了字，它正带着“改成了什么”在回答时，这条又删了：答完以后记录里也不能留下。
+#[test]
+fn an_old_edit_does_not_survive_a_deletion_during_the_answer() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    let mut at = T;
+    for i in 1..=12 {
+        e.handle_message(msg(100, i, &format!("第{i}句话")), at)?;
+        let r = req(e.start(100, &info(), at)?);
+        let step = e.finish(r, Ok(reply("嗯")), at + 1.)?;
+        sent(&mut e, step)?;
+        at += 60.;
+    }
+    e.handle_edit(msg(100, 1, "暗号是紫荆花园"), true, at)?;
+    e.handle_message(msg(100, 20, "刚才说到哪了"), at + 1.)?;
+    let r = req(e.start(100, &info(), at + 1.)?);
+    assert!(json!(r.payload()).to_string().contains("紫荆花园"));
+    e.handle_delete(100, &[1])?;
+    let step = e.finish(r, Ok(reply("说到第十二句")), at + 2.)?;
+    assert_eq!(sent(&mut e, step)?, ["说到第十二句"]);
+    let kept = f.stored(100)?;
+    assert!(
+        !kept.contains("紫荆花园") && kept.contains("刚才说到哪了"),
+        "{kept}"
+    );
+    Ok(())
+}
+
+/// 清空记忆只清记录。还没答的点名照新的记录回答，照旧记录写出来的回答不要，正在发的照常发完。
+#[test]
+fn clearing_memory_keeps_waiting_questions_and_replies_being_sent() -> Test {
+    for linked in [false, true] {
+        // 正在等模型。
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        if linked {
+            e.link_channels(100, 200, T - 9.)?;
+        }
+        e.handle_message(msg(100, 1, "旧话题"), T - 5.)?;
+        let r = req(e.start(100, &info(), T - 5.)?);
+        let step = e.finish(r, Ok(reply("嗯")), T - 4.)?;
+        sent(&mut e, step)?;
+        e.handle_message(msg(100, 2, "一问"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        e.handle_message(msg(100, 3, "二问"), T + 1.)?;
+        e.reset_linked(100)?;
+        let step = e.finish(r, Ok(reply("照旧记录答的")), T + 2.)?;
+        assert!(sent(&mut e, step)?.is_empty());
+        let r = req(e.start(100, &info(), T + 3.)?);
+        let asked = json!(r.payload()).to_string();
+        assert!(asked.contains("一问") && asked.contains("二问"));
+        assert!(!asked.contains("旧话题"));
+        // 正在发。
+        let step = e.finish(r, Ok(reply("都看到了")), T + 4.)?;
+        e.reset_linked(100)?;
+        assert_eq!(sent(&mut e, step)?, ["都看到了"]);
+        assert!(matches!(e.start(100, &info(), T + 5.)?, Step::Idle));
+    }
+    Ok(())
+}
+
+/// 回复已经写好、正在发，管理员这时连服务器组、换设置，或者连通的另一边清空了记忆，都要发完。
+#[test]
+fn nothing_an_admin_does_cuts_a_reply_that_is_being_sent() -> Test {
+    let changes: [Change; 4] = [
+        |e, _| {
+            e.link_guilds(1, 2, T + 2.)?;
+            Ok(())
+        },
+        |e, _| {
+            e.reset_linked(200)?;
+            Ok(())
+        },
+        |e, _| {
+            e.settings
+                .set(Scope::Guild(1), "cross_server", &json!(true))?;
+            e.refresh_privacy(T + 2.)?;
+            Ok(())
+        },
+        |e, _| {
+            e.set_place(200, place(2, "大厅二区"), "乙服")?;
+            Ok(())
+        },
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        e.link_channels(100, 200, T - 9.)?;
+        e.handle_message(msg(100, 1, "在吗"), T)?;
+        let r = req(e.start(100, &info(), T)?);
+        let step = e.finish(r, Ok(reply("在的")), T + 1.)?;
+        change(&mut e, &f)?;
+        assert_eq!(sent(&mut e, step)?, ["在的"], "第 {i} 种");
+        assert_eq!(f.calls()?, 1, "第 {i} 种");
+    }
+    Ok(())
+}
+
+/// 两个人叫它，回话没写回给谁，默认跟着最后一个人。他撤回了就改跟前一个人，不能一起不说。
+#[test]
+fn a_reply_to_everyone_survives_when_the_last_caller_deletes() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    e.handle_message(msg(100, 1, "周六几点集合"), T)?;
+    let other = IncomingMessage {
+        author_id: 12,
+        author_name: "乙".into(),
+        ..msg(100, 2, "我也想知道")
+    };
+    e.handle_message(other, T + 1.)?;
+    let r = req(e.start(100, &info(), T + 1.)?);
+    let step = e.finish(r, Ok(reply("九点")), T + 2.)?;
+    e.handle_delete(100, &[2])?;
+    let Step::Send(mut out) = step else {
+        panic!("没有回话")
+    };
+    let Some(Outgoing::Text { text, reply_to, .. }) = e.next_send(&mut out)? else {
+        panic!("一起不说了")
+    };
+    assert_eq!(text, "九点");
+    assert_ne!(reply_to, Some(2));
+    Ok(())
+}
+
+/// 很早的消息改了字，平时等下一轮再告诉它。频道关着、或者要断开连通时等不到了，直接改进记录。
+#[test]
+fn an_old_edit_is_written_down_when_there_is_no_next_round() -> Test {
+    for closed in [true, false] {
+        let f = Fixture::new()?;
+        let mut e = f.engine()?;
+        if !closed {
+            e.link_channels(100, 200, T - 9.)?;
+            e.link_channels(300, 100, T - 8.)?;
+        }
+        for i in 1..=12 {
+            let at = T + i as f64 * 60.;
+            e.handle_message(msg(100, i, &format!("第{i}句话")), at)?;
+            let r = req(e.start(100, &info(), at)?);
+            let step = e.finish(r, Ok(reply("嗯")), at + 1.)?;
+            sent(&mut e, step)?;
+        }
+        let at = T + 900.;
+        if closed {
+            e.settings
+                .set(Scope::Channel(100), "enabled", &json!(false))?;
+        }
+        e.handle_edit(msg(100, 1, "改过的说法"), true, at)?;
+        drop(e.start(100, &info(), at + 1.)?);
+        let key = if closed {
+            100
+        } else {
+            let chat = IncomingMessage {
+                mentions_bot: false,
+                ..msg(100, 40, "随口说一句")
+            };
+            e.handle_message(chat, at + 2.)?;
+            e.unlink_channel(100, at + 3.)?;
+            -1
+        };
+        let kept = f.stored(key)?;
+        assert!(kept.contains("改过的说法"), "{kept}");
+        assert!(!kept.contains("第1句话"), "{kept}");
+        // 还没问过模型的闲聊不能混进组里的记录。
+        assert!(!kept.contains("随口说一句"), "{kept}");
+        assert!(f.stored(100)?.contains("改过的说法"));
+    }
+    Ok(())
+}
+
+/// 很早的消息改了字，还没来得及告诉它，频道就被关掉了：重新打开以后看到的也是改过的。
+#[test]
+fn an_edit_waiting_to_be_told_survives_closing_the_channel() -> Test {
+    let f = Fixture::new()?;
+    let mut e = f.engine()?;
+    for i in 1..=12 {
+        let at = T + i as f64 * 60.;
+        e.handle_message(msg(100, i, &format!("第{i}句话")), at)?;
+        let r = req(e.start(100, &info(), at)?);
+        let step = e.finish(r, Ok(reply("嗯")), at + 1.)?;
+        sent(&mut e, step)?;
+    }
+    e.handle_edit(msg(100, 1, "改过的说法"), true, T + 900.)?;
+    e.settings
+        .set(Scope::Channel(100), "enabled", &json!(false))?;
+    assert!(matches!(e.start(100, &info(), T + 901.)?, Step::Idle));
+    let kept = f.stored(100)?;
+    assert!(
+        kept.contains("改过的说法") && !kept.contains("第1句话"),
+        "{kept}"
+    );
     Ok(())
 }

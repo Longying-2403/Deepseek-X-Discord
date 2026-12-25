@@ -1,13 +1,7 @@
 //! 连通前的独立历史片段，以及编辑、拒绝后的记录修正。
-use super::{
-    super::{
-        Engine,
-        channel::{Channel, Room, sql_id},
-    },
-    SyncContext,
-};
+use super::{super::Engine, SyncContext};
 use crate::{
-    models::{ChatMessage, IncomingMessage, Role},
+    models::{ChatMessage, Role},
     prompts::{EDIT_NOTE, EDIT_NOTE_LOST, PASSIVE_REJECTED, format_prompt},
     render::history_lines,
 };
@@ -70,33 +64,6 @@ impl Engine<'_> {
             parts.push(format!("最后聊的：\n{}", lines.join("\n")));
         }
         ctx.past = (!parts.is_empty()).then(|| parts.join("\n"));
-        Ok(())
-    }
-
-    pub(in crate::engine) fn sync_edit(
-        &mut self,
-        update: &IncomingMessage,
-        edited: bool,
-    ) -> Result<()> {
-        if !edited || update.is_bot || update.private {
-            return Ok(());
-        }
-        let room = Room::from_message(update);
-        let cid = sql_id(room.id)?;
-        let public = self.public_at(room.id, room.guild) && self.allowed(room)?;
-        let note =
-            self.store
-                .revise_copies(cid, update, self.cfg.engine.max_chars_per_message, public)?;
-        // 已断开频道的新内容只允许写回能核实来源的同一条消息。
-        let st = self
-            .channels
-            .entry(room.id)
-            .or_insert_with(|| Channel::new(room));
-        if let Some(note) = note {
-            st.edit_notes.insert(update.message_id, note);
-        } else {
-            st.edit_notes.remove(&update.message_id);
-        }
         Ok(())
     }
 

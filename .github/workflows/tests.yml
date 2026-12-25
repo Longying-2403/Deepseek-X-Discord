@@ -105,30 +105,33 @@ jobs:
       - name: 构建正式镜像
         run: docker build --target deployment -f rust/Dockerfile --build-arg CARGO_BUILD_JOBS=4 -t dsbot-rust:local .
 
-      - name: 用和 docker-compose.rust.yml 一样的限制离线跑一遍
+      - name: 用正式的 Compose 文件离线跑一遍
         run: |
           work=$(mktemp -d)
           mkdir "$work/data" "$work/snapshots"
-          cp config.toml "$work/"
-          sudo chown 0:0 "$work/data" "$work/snapshots"
-          bot() {
-            docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-              --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
-              -v "$work/config.toml:/app/config.toml:ro" -v "$work/data:/app/data" \
-              -v "$work/snapshots:/snapshots" "$@"
-          }
-          snapshot() { bot --entrypoint python dsbot-rust:local -I -B /app/tools/rust_migration.py "$@"; }
-          check=$(bot dsbot-rust:local --check)
+          cp config.toml docker-compose.yml docker-compose.rust.yml "$work/"
+          cd "$work"
+          printf 'DISCORD_TOKEN=ci-dummy\nDEEPSEEK_API_KEY=ci-dummy\nOWNER_ID=1\nDSBOT_APP_ID=2\n' > .env
+          printf 'services:\n  dsbot:\n    network_mode: none\n    volumes: ["./snapshots:/snapshots"]\n' > offline.yml
+          # NAS 上的文件夹多半属于自己的帐号，不属于容器里的 root
+          sudo chown 1026:100 data snapshots
+          compose() { docker compose -f docker-compose.yml -f docker-compose.rust.yml -f offline.yml "$@"; }
+          compose config -q
+          bot() { compose run --rm --no-deps -T "$@"; }
+          snapshot() { bot --entrypoint python dsbot -I -B /app/tools/rust_migration.py "$@"; }
+          check=$(bot dsbot --check)
           echo "$check"
           grep -q '点歌可以用' <<< "$check"  # yt-dlp、ffmpeg、语音库都在，降权以后也起得来
-          bot dsbot-rust:local --init-data
-          if bot dsbot-rust:local --init-data; then echo '已有数据时不该再建库'; exit 1; fi
+          bot dsbot --init-data
+          if bot dsbot --init-data; then echo '已有数据时不该再建库'; exit 1; fi
+          sudo chown -R 1026:100 data  # 数据库文件也可能属于别的帐号
           snapshot backup /app/data /snapshots/before
           snapshot verify /snapshots/before
-          bot dsbot-rust:local --migrate
-          bot dsbot-rust:local --migrate
+          bot dsbot --migrate
+          bot dsbot --migrate
           snapshot restore /snapshots/before /snapshots/rollback
-          if bot -e DSBOT_TEST_APP_ID=1 dsbot-rust:local --serve; then echo '测试范围不该能启动正式服务'; exit 1; fi
+          refused=$(bot -e DSBOT_TEST_APP_ID=1 dsbot --serve 2>&1) && { echo '测试范围不该能启动正式服务'; exit 1; }
+          grep -q '不能混用测试范围' <<< "$refused"  # 是因为这个才停的，不是别的错
 
   test:
     name: Python ${{ matrix.python-version }}

@@ -6,7 +6,7 @@ use crate::{
         MemoryStore,
         memories::{DmMemory, clean_memory},
     },
-    textutil::{is_space, message_tokens, recognizable},
+    textutil::{is_space, message_tokens, names_secret, recognizable},
 };
 use caseless::Caseless;
 use rusqlite::Result;
@@ -48,9 +48,9 @@ pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str
     let given = (0..text.len())
         .map(|i| {
             let pair = |i: usize| text.get(i..i + 2).is_some_and(|p| local.contains(p));
-            pair(i)
-                || i > 0 && pair(i - 1)
-                || recognizable([&text[i]]) >= WHOLE && asked.contains(&text[i])
+            let telling = text[i].contains(|c: char| c.is_ascii_digit())
+                || recognizable([&text[i]], false) >= WHOLE;
+            pair(i) || i > 0 && pair(i - 1) || telling && asked.contains(&text[i])
         })
         .collect::<Vec<_>>();
     let mut places = HashMap::<_, Vec<_>>::new();
@@ -62,7 +62,8 @@ pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str
         if words.is_empty() || asked.windows(words.len()).any(|s| s == words) {
             return false;
         }
-        if recognizable(&words) >= WHOLE && text.windows(words.len()).any(|s| s == words) {
+        let secret = names_secret(&words);
+        if recognizable(&words, secret) >= WHOLE && text.windows(words.len()).any(|s| s == words) {
             return true;
         }
         for (j, word) in words.iter().enumerate() {
@@ -75,21 +76,23 @@ pub(in crate::engine) fn quotes_message(text: &str, asked: &str) -> impl Fn(&str
                     .take_while(|(a, b)| a == b)
                     .count();
                 let fresh = (i..i + same).filter(|&k| !given[k]).map(|k| &text[k]);
-                if recognizable(fresh) >= PART {
+                if recognizable(fresh, secret) >= PART {
                     return true;
                 }
             }
         }
-        // 改了几个字的转述。光是常用字挨在一起不算数。
+        // 改了几个字的转述。相同的那些字合起来也要够好认，“看电影”“打游戏”这样的话题不算。
         let needed = words
             .windows(2)
-            .filter(|p| recognizable(*p) > 2)
+            .filter(|p| recognizable(*p, secret) > 2)
             .collect::<HashSet<_>>();
+        let same = (needed.iter().copied())
+            .filter(|&p| grams.contains(p))
+            .collect::<Vec<_>>();
         needed.len() >= 3
-            && needed.iter().filter(|&&p| grams.contains(p)).count() * 5 >= needed.len() * 3
-            && needed
-                .into_iter()
-                .any(|p| grams.contains(p) && !local.contains(p))
+            && same.len() * 5 >= needed.len() * 3
+            && recognizable(same.iter().copied().flatten(), secret) >= PART
+            && same.iter().any(|&p| !local.contains(p))
     }
 }
 
@@ -321,9 +324,14 @@ mod tests {
             ("我家在南京路八号", "", "他家好像在南京路八号"),
             ("要提前到场，签到暗号是紫荆花园", "暗号是啥", "紫荆花园"),
             ("我的手机号是 13800001111", "", "打 13800001111"),
-            ("房间号 7254", "进哪个房间", "7254"),
+            ("房间号 7254", "怎么进去", "房间号 7254"),
             ("王小明跟李静分手了", "", "听说王小明和李静分手了"),
             ("我們週六去淡水看夕陽", "", "他們週六去淡水看夕陽"),
+            ("簽到暗號是紫荊花園", "", "签到暗号是紫荆花园"),
+            ("家里 wifi 密码 k7Qm2xPz9", "", "WiFi 密码是 k7Qm2xPz9"),
+            ("k7Qm2xPz9", "", "就是 k7Qm2xPz9"),
+            ("门禁密码 2580", "怎么进去", "密码是 2580"),
+            ("The PIN is 4071", "", "try 4071"),
             ("待撤回", "", "小明说待撤回"),
             ("Lavender", "What color?", "It was LAVENDER."),
             // 提问里只说了前半句，答案不是他给的。
@@ -339,6 +347,13 @@ mod tests {
             ("哈哈哈哈哈哈哈哈哈哈", "", "哈哈哈哈哈哈哈哈哈哈笑死"),
             ("明年 2026 年再说", "", "2026 年再说"),
             ("a 1000 piece puzzle", "", "about 1000 people"),
+            ("看电影吗", "", "那就去看电影吧"),
+            ("打游戏吗", "", "去打游戏啊"),
+            ("4090 好贵", "", "4090 跑得动 1080p"),
+            ("iphone15pro 好贵", "", "iphone15pro 拍照不错"),
+            ("4k60fps 才流畅", "", "4k60fps 很吃显卡"),
+            ("pin 一下 1080p 那条", "", "1080p 就够了"),
+            ("门禁密码 2580", "密码是不是 2580", "对，2580"),
             ("sounds good, see you tomorrow", "", "sounds good to me"),
             // 他自己在提问里说过的，照着说不算泄露。
             (

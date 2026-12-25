@@ -78,7 +78,13 @@ pub(super) fn summary(
                 let Ok(mut obj) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
-                if let Some(actions) = obj["actions"].as_array_mut() {
+                // 模型偶尔直接写一个数组，解析时照样认。
+                let actions = match &mut obj {
+                    Value::Object(map) => map.get_mut("actions").and_then(Value::as_array_mut),
+                    Value::Array(all) => Some(all),
+                    _ => None,
+                };
+                if let Some(actions) = actions {
                     actions.retain(|a| !matches!(a["type"].as_str(), Some("who" | "memory")));
                 }
                 raw = obj.to_string();

@@ -77,6 +77,18 @@ pub(crate) fn text_lines(content: &Value) -> impl Iterator<Item = &str> {
         .flat_map(|s| s.split('\n'))
 }
 
+/// 只抹掉内容，保留这一行在整段里的样子。整理记忆和压缩时靠缩进、开头和结尾认出别的频道带来的整段。
+fn blank(line: &str) -> String {
+    if line.starts_with("（你翻了") {
+        // 标题里只有要找的那个词是撤回的内容。
+        let head = line.split("，找的是「").next().unwrap_or(line);
+        return format!("{}：）", head.trim_end_matches("：）"));
+    }
+    let indent = &line[..line.len() - line.trim_start_matches(' ').len()];
+    let end = if line.ends_with('）') { "）" } else { "" };
+    format!("{indent}〔这条记录已撤回〕{end}")
+}
+
 fn redact(content: &mut Value, assistant: bool, removed: &HashSet<Fingerprint>) {
     let gone = |s: &str| removed.contains(&fingerprint(s, None));
     if assistant {
@@ -99,17 +111,35 @@ fn redact(content: &mut Value, assistant: bool, removed: &HashSet<Fingerprint>) 
         }
         return;
     }
+    let lines = text_lines(content).map(str::to_owned).collect::<Vec<_>>();
+    let exact = (lines.iter().enumerate())
+        .filter(|&(n, line)| removed.contains(&fingerprint(line, Some(n))))
+        .map(|(n, _)| n)
+        .collect::<HashSet<_>>();
+    // 前面的行可能被别处删过几行，比如换回 Python 版期间。位置对不上时按挪动过的位置再找。
+    let moved = if exact.len() < removed.len() {
+        let spare = lines.len() + 200;
+        (lines.iter().enumerate())
+            .filter(|&(n, line)| {
+                !exact.contains(&n)
+                    && (n + 1..spare).any(|at| removed.contains(&fingerprint(line, Some(at))))
+            })
+            .map(|(n, _)| n)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut number = 0;
     let mut replace = |text: &mut String| {
         *text = text
             .split('\n')
             .map(|line| {
-                let key = fingerprint(line, Some(number));
+                let n = number;
                 number += 1;
-                if removed.contains(&key) {
-                    "（这条记录已撤回）"
+                if exact.contains(&n) || moved.contains(&n) {
+                    blank(line)
                 } else {
-                    line
+                    line.to_owned()
                 }
             })
             .collect::<Vec<_>>()
@@ -214,5 +244,50 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "（大厅 最近：";
+    const SAID: &str = "  甲：今晚聚餐";
+    const REST: &str = "  乙：带上伞）";
+
+    fn marks(line: &str, at: usize) -> HashSet<Fingerprint> {
+        [fingerprint(line, Some(at))].into()
+    }
+
+    /// 整理记忆时靠缩进和括号认出别的频道带来的整段，抹掉一句不能让后面的变成这里的人说的。
+    #[test]
+    fn a_withdrawn_line_keeps_the_shape_of_its_block() {
+        for (line, at, expected) in [
+            (SAID, 1, format!("{HEAD}\n  〔这条记录已撤回〕\n{REST}")),
+            (REST, 2, format!("{HEAD}\n{SAID}\n  〔这条记录已撤回〕）")),
+        ] {
+            let mut content = Value::from(format!("{HEAD}\n{SAID}\n{REST}"));
+            redact(&mut content, false, &marks(line, at));
+            assert_eq!(content, Value::from(expected));
+        }
+        let mut head = Value::from("（你翻了 #记录，找的是「紫荆花园」：）");
+        let line = head.as_str().unwrap().to_owned();
+        redact(&mut head, false, &marks(&line, 0));
+        assert_eq!(head, Value::from("（你翻了 #记录：）"));
+    }
+
+    /// 前面的行被别处删过几行，位置对不上了，也要找得到。分不清是哪一句时都抹掉。
+    #[test]
+    fn a_withdrawn_line_is_found_after_lines_above_it_were_dropped() {
+        let mut content = Value::from(format!("{SAID}\n{HEAD}\n{SAID}\n{REST}"));
+        redact(&mut content, false, &marks(SAID, 9));
+        let left = content.as_str().unwrap().matches("今晚聚餐").count();
+        assert_eq!(left, 0);
+        let mut content = Value::from(format!("{SAID}\n{HEAD}\n{SAID}\n{REST}"));
+        redact(&mut content, false, &marks(SAID, 2));
+        assert_eq!(
+            content,
+            Value::from(format!("{SAID}\n{HEAD}\n  〔这条记录已撤回〕\n{REST}"))
+        );
     }
 }

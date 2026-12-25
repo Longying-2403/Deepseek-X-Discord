@@ -936,3 +936,42 @@ fn an_overlong_summary_is_cut_instead_of_paid_for_again() -> Test {
     }
     Ok(())
 }
+
+/// 整理私信记忆的时候，本人把其中一条删了：合起来写的新条目不能把它带回来，也不能写进公开的卡片。
+#[test]
+fn a_private_memory_deleted_during_a_review_stays_deleted() -> Test {
+    let (db, cards, mem, cfg) = (
+        Store::in_memory()?,
+        CardStore::in_memory()?,
+        MemoryStore::in_memory()?,
+        AppConfig::default(),
+    );
+    let mut e = open(&db, &cards, &mem, &cfg)?;
+    let mut dm_info = info();
+    dm_info.dm_user = Some(11);
+    e.move_dm(200, 11, 1)?;
+    assert!(e.register(200, 1, None, None, Some(11))?);
+    let secret = "最近在看心理医生";
+    let gone = mem.dm_add(11, secret, true, "chat", T)?;
+    let kept = mem.dm_add(11, "喜欢爬山", false, "chat", T)?;
+    let mut c = db.load_conversation(200, 1)?;
+    append(&db, &mut c, 11, "周末又去爬山了", None)?;
+    let task = e.maintain(200, &dm_info, Mode::Review, T + 605.)?.unwrap();
+    assert!(mem.dm_delete(11, gone)?);
+    let result = json!({"cards":{"to":1,"text":secret},
+        "dm_memory":[{"add":format!("{secret}，喜欢爬山"),"sensitive":true},{"delete":kept}]});
+    drop(e.finish_maintenance(task, Ok(completed(&result.to_string())), T + 606.)?);
+    // 没动过的那条还在，删掉的没回来。
+    let texts = |mem: &MemoryStore| -> rusqlite::Result<Vec<String>> {
+        Ok(mem.dm_entries(11)?.into_iter().map(|m| m.text).collect())
+    };
+    assert_eq!(texts(&mem)?, ["喜欢爬山"]);
+    assert!(cards.get(1, 11)?.is_none());
+    // 之后照现在的样子重新整理。这期间新记了一条，不影响结果。
+    let task = e.maintain(200, &dm_info, Mode::Review, T + 607.)?.unwrap();
+    mem.dm_add(11, "怕辣", false, "chat", T + 608.)?;
+    let result = json!({"dm_memory":[{"add":"周末爱爬山，常去阳明山"},{"delete":kept}]});
+    drop(e.finish_maintenance(task, Ok(completed(&result.to_string())), T + 609.)?);
+    assert_eq!(texts(&mem)?, ["怕辣", "周末爱爬山，常去阳明山"]);
+    Ok(())
+}

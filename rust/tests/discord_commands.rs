@@ -672,3 +672,48 @@ fn private_commands_say_why_nothing_can_be_sent_and_what_happens_next() -> Test 
     );
     Ok(())
 }
+
+/// 填到一半时，别的选项可能还没选好，或者填的是列表里显示的名字。照样给出候选。
+#[test]
+fn suggestions_accept_a_half_filled_form() {
+    let ask = |options: Value| {
+        event(
+            4,
+            json!({"name":"dsadmin","options":[{"name":"设置","type":1,"options":options}]}),
+        )
+    };
+    let value = json!({"name":"值","type":3,"value":"","focused":true});
+    let shown = global(false).to_string();
+    assert!(shown.contains("主动发言"));
+    for (key, known) in [("主动发言", true), ("proactive", true), ("主动", false)] {
+        let form = ask(json!([{"name":"参数","type":3,"value":key}, value]));
+        let i = parse(&form, Some(11), Some(1)).unwrap_or_else(|e| panic!("{key}：{e}"));
+        let kept = i.options["参数"].as_str().unwrap_or_default();
+        assert!(
+            if known {
+                matches!(kept, "proactive" | "主动发言")
+            } else {
+                matches!(kept, "" | "主动")
+            },
+            "{key} → {kept}"
+        );
+    }
+    // 真的提交时照旧逐项核对。
+    let mut sent = ask(json!([{"name":"参数","type":3,"value":"主动"},
+        {"name":"值","type":3,"value":"开"}]));
+    sent["type"] = 2.into();
+    let strict = parse(&sent, Some(11), Some(1));
+    let loose = global(false)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "dsadmin")
+        .and_then(|c| {
+            c["options"]
+                .as_array()?
+                .iter()
+                .find(|o| o["name"] == "设置")
+        })
+        .is_some_and(|o| o["options"][0]["choices"].is_null());
+    assert_eq!(strict.is_ok(), loose);
+}

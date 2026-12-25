@@ -159,7 +159,9 @@ impl Limits {
         if let Some(bucket) = field("x-ratelimit-bucket") {
             s.names.insert(route.template.clone(), bucket.to_owned());
         }
-        if status != 429 && field("x-ratelimit-remaining") != Some("0") {
+        // 40003 是开私信开得太快，不说要等多久。
+        let flood = data.is_some_and(|v| v["code"] == 40003);
+        if status != 429 && !flood && field("x-ratelimit-remaining") != Some("0") {
             return;
         }
         let global = status == 429
@@ -172,6 +174,7 @@ impl Limits {
             .or_else(|| field("x-ratelimit-reset-after")?.parse().ok())
             .and_then(|n| Duration::try_from_secs_f64(n).ok())
             .unwrap_or(Duration::from_secs(1));
+        let delay = delay.max(Duration::from_secs(if flood { 60 } else { 0 }));
         let now = Instant::now();
         let Some(until) = now.checked_add(delay) else {
             return;

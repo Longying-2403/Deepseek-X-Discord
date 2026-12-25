@@ -185,7 +185,9 @@ impl Engine<'_> {
         self.store
             .add_persona_change(&change, &one_line(&asker.text, 300))?;
         self.marks.push((room.id, asker.message_id, "📝"));
-        r.acted = true;
+        r.lease.batch.settled.set(true);
+        let handled = &r.lease.batch.handled;
+        handled.borrow_mut().insert(asker.message_id);
         Ok(note)
     }
 

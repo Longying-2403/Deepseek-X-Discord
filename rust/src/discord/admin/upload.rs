@@ -70,7 +70,7 @@ impl Edit {
             Self::Upload { name, url, max } => {
                 let hosts = ["cdn.discordapp.com", "media.discordapp.net"];
                 let (bytes, _) = http
-                    .fetch(&url, max, Some(&hosts))
+                    .fetch_patiently(&url, max, Some(&hosts))
                     .await
                     .map_err(|_| reply("下载图片失败。"))?;
                 // 只核对能不能解码，存的是原图：转一遍会丢掉透明底和动图。

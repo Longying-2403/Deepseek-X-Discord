@@ -4,7 +4,7 @@ mod support;
 
 use dsbot::{
     config::AppConfig,
-    engine::{Engine, Outgoing, Step, tools::Services},
+    engine::{Engine, Failure, Outgoing, Step, tools::Services},
     files::Parser,
     models::{ChannelInfo, Completion, IncomingMessage},
     net::{FetchError, Http},
@@ -90,11 +90,13 @@ enum Case {
     DeletedAfterPlanning,
     OffAfterPlanning,
     OldReply,
+    Unanswered,
 }
 struct Report {
     system: String,
     requests: Vec<(String, String)>,
     followup: String,
+    record: String,
 }
 
 async fn exercise(m: IncomingMessage, command: Value, case: Case) -> Test<Report> {
@@ -168,6 +170,16 @@ async fn exercise(m: IncomingMessage, command: Value, case: Case) -> Test<Report
         } else {
             step
         };
+        if case == Case::Unanswered {
+            let Step::Request(req) = step else {
+                panic!("办完没有再问")
+            };
+            let failure = Failure::Rejected {
+                status: Some(500),
+                usage: None,
+            };
+            return engine.finish(req, Err(failure), T + 13.);
+        }
         svc.drive(&mut engine, step, || T + 13.).await
     };
     let out = {
@@ -199,11 +211,26 @@ async fn exercise(m: IncomingMessage, command: Value, case: Case) -> Test<Report
         .and_then(|m| m.last())
         .map(Value::to_string)
         .unwrap_or_default();
+    let record = (db.record_turns(100)?.iter())
+        .map(|t| t.content.to_string())
+        .collect();
     Ok(Report {
         system,
         requests,
         followup,
+        record,
     })
+}
+
+/// 程序打开了，回话时却出了错：记下已经办过，下一轮不能以为还没办。
+#[tokio::test]
+async fn an_operation_is_remembered_when_the_answer_fails() -> Test {
+    let ask = dm("帮我打开 steam");
+    let rep = exercise(ask, action("open", "Steam"), Case::Unanswered).await?;
+    assert_eq!(rep.requests.len(), 1);
+    assert!(rep.record.contains("下面的事已经办了"), "{}", rep.record);
+    assert!(rep.record.contains("模拟已办好"), "{}", rep.record);
+    Ok(())
 }
 
 #[tokio::test]

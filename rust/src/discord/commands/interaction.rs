@@ -58,6 +58,16 @@ fn valid_argument(def: &Value, value: &Value) -> bool {
             .is_none_or(|all| all.iter().any(|pick| pick["value"] == *value))
 }
 
+/// 还在填命令的时候，别的选项可能没选完，或者填的是列表里显示的名字。认得出就换成实际的值。
+fn drafted(def: &Value, value: &Value) -> Option<Value> {
+    let all = def["choices"].as_array().into_iter().flatten();
+    let mut named = all.filter(|c| c["name"] == *value || c["value"] == *value);
+    match named.next() {
+        Some(choice) => Some(choice["value"].clone()),
+        None => valid_argument(def, value).then(|| value.clone()),
+    }
+}
+
 /// 由注册清单驱动路径和参数校验。拒绝同名覆盖、兄弟分支混用、缺少必填项等过期交互。
 fn slash(i: &mut Interaction, data: &Value, definition: &Value) -> Option<()> {
     let mut payload = nodes(&data["options"])?;
@@ -93,6 +103,11 @@ fn slash(i: &mut Interaction, data: &Value, definition: &Value) -> Option<()> {
                 return None;
             }
             i.focus = Some(name.into());
+        } else if i.kind == 4 {
+            if let Some(value) = drafted(def, &o["value"]) {
+                i.options[name] = value;
+            }
+            continue;
         } else if !valid_argument(def, &o["value"]) {
             return None;
         }

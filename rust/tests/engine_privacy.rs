@@ -1055,10 +1055,7 @@ fn a_failed_rewrite_drops_an_order_built_on_withdrawn_text() -> Test {
             e.handle_delete(100, &[11])?;
         }
         let failed = Err(dsbot::engine::Failure::Timeout);
-        assert!(matches!(
-            e.finish(rewrite, failed, T + 4.)?,
-            Step::Send(_)
-        ));
+        assert!(matches!(e.finish(rewrite, failed, T + 4.)?, Step::Send(_)));
         assert_eq!(f.db.reminder(1)?.is_none(), deleted);
     }
     Ok(())

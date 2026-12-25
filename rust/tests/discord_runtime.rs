@@ -16,7 +16,7 @@ use dsbot::{
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
     time::Duration,
 };
@@ -55,6 +55,8 @@ mod reconnect;
 mod reminder_home;
 #[path = "discord_runtime/shutdown_usage.rs"]
 mod shutdown_usage;
+#[path = "discord_runtime/waiting.rs"]
+mod waiting;
 
 #[tokio::test(flavor = "current_thread")]
 async fn deleted_before_first_poll_never_reaches_model_or_ledger() -> Test {
@@ -145,6 +147,11 @@ struct Mock {
     response: Rc<RefCell<Option<(u16, Value)>>>,
     /// 单独查得到的频道，路径到内容。
     rooms: Rc<RefCell<HashMap<String, Value>>>,
+    /// 这条路径先按顺序返回这些状态码，用完才照常回答。
+    refusals: Rc<RefCell<HashMap<String, VecDeque<u16>>>>,
+    /// 和真的客户端一样，查成员一次只办一个，后来的排队。
+    lane: Rc<tokio::sync::Mutex<()>>,
+    one_by_one: Rc<Cell<bool>>,
 }
 
 /// 在替身收到请求后、调用方得到回执前插入停机信号。
@@ -189,6 +196,10 @@ impl Pause {
 }
 
 impl Mock {
+    fn refuse(&self, path: &str, statuses: &[u16]) {
+        let queue = statuses.iter().copied().collect();
+        self.refusals.borrow_mut().insert(path.into(), queue);
+    }
     fn sent(&self, path: &str) -> Vec<Value> {
         self.calls
             .borrow()
@@ -225,8 +236,24 @@ impl Api for Mock {
         body: Option<Value>,
     ) -> Result<Value, DiscordError> {
         self.calls.borrow_mut().push(json!([method, path, body]));
+        let queued = self.one_by_one.get() && path.contains("/members/");
+        let _slot = if queued {
+            Some(self.lane.lock().await)
+        } else {
+            None
+        };
         self.paused.hold(path).await;
+        let refused = (self.refusals.borrow_mut().get_mut(path)).and_then(VecDeque::pop_front);
+        if refused.is_some() {
+            return Err(DiscordError {
+                status: refused,
+                code: None,
+            });
+        }
         match (method, path) {
+            ("POST", "/users/@me/channels") => {
+                Ok(json!({"id":"901","type":1,"recipients":[{"id":"11"}]}))
+            }
             ("GET", "/guilds/1/members/11") if self.primary.borrow().is_some() => {
                 Err(self.primary.borrow().unwrap())
             }

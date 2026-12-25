@@ -60,27 +60,37 @@ pub(super) fn read_only(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// 收紧权限尽力而为。文件属于 NAS 上别的帐号时改不了，读写照样可以，不能因此启动不了。
+#[cfg(unix)]
+fn only_mine(path: &Path) -> Result<()> {
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+    match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            crate::warning!("{} 不属于 Bot，没能收紧它的权限", path.display());
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::InvalidPath(path.to_owned())),
+        Ok(()) => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 fn private(path: &Path) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     // 在写入任何内容之前收紧权限，之后创建的 WAL/SHM 会继承主文件权限。
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(path)
         .map_err(|_| Error::InvalidPath(path.to_owned()))?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|_| Error::InvalidPath(path.to_owned()))?;
+    only_mine(path)?;
     for suffix in ["-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
-        if let Err(e) = fs::set_permissions(&name, fs::Permissions::from_mode(0o600))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(Error::InvalidPath(name.into()));
-        }
+        only_mine(Path::new(&name))?;
     }
     Ok(())
 }

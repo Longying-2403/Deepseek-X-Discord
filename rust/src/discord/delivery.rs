@@ -255,6 +255,7 @@ pub(crate) async fn dispatch_checked(
             Ok(mid) => (Outcome::Sent, Some(mid)),
             Err(_) => (Outcome::Uncertain, None),
         },
+        Err(err) if err.limited() => (Outcome::Later, None),
         Err(err) if err.rejected() => (Outcome::Rejected, None),
         Err(_) => (Outcome::Uncertain, None),
     }

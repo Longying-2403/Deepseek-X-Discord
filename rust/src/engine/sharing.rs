@@ -279,7 +279,7 @@ impl Engine<'_> {
 
     pub(super) fn forget_dm_recents(&mut self, user: u64, channel: u64) {
         self.recent.forget_dm(user);
-        self.sources.invalidate(channel);
+        self.sources.forget(channel);
     }
 
     pub(super) fn check_confidentiality(&mut self, msg: &IncomingMessage) {
@@ -750,7 +750,10 @@ impl Engine<'_> {
                 0
             } else if names.iter().any(|s| s.starts_with(&key)) {
                 1
-            } else if names.iter().any(|s| s.contains(&key)) {
+            } else if names.iter().any(|s| {
+                // “游戏频道”也找得到“游戏”。
+                s.contains(&key) || s.chars().count() >= 2 && key.contains(s.as_str())
+            }) {
                 2
             } else {
                 continue;
@@ -792,10 +795,13 @@ impl Engine<'_> {
         let mut conv = self
             .store
             .load_conversation(id as i64, self.places[&id].0.guild_id as i64)?;
-        let mut numbers = self.store.load_msgmap(id as i64)?;
+        // 它自己的记录和连通以后共用的记录各编各的号，同一个编号不是同一条消息。
+        let own = self.store.load_msgmap(id as i64)?;
+        let mut shared = BTreeMap::new();
+        let before = conv.turns.len();
         let mut references = self.store.turn_sources(id as i64)?;
         if let Some(key) = self.store.sync_of(id as i64)? {
-            numbers.extend(self.store.load_msgmap(key)?);
+            shared = self.store.load_msgmap(key)?;
             references.extend(self.store.turn_sources(key)?);
             conv.turns.extend(
                 self.store
@@ -805,7 +811,8 @@ impl Engine<'_> {
             );
         }
         let mut lines = Vec::new();
-        for turn in conv.turns {
+        for (index, turn) in conv.turns.into_iter().enumerate() {
+            let numbers = if index < before { &own } else { &shared };
             // 有引用的回答按分段展示，让无关的后半句独立保留。
             if turn.role == "assistant"
                 && let Some(parts) = references.get(&turn.id)
@@ -853,11 +860,15 @@ impl Engine<'_> {
             &lines,
             about,
         );
-        // 检索词也会被写到标题和未命中提示里。
+        // 检索词也会被写到标题和未命中提示里。别人的话里碰巧也有这个词，不算引用。
         if let Some(topic) = about.filter(|v| !v.is_empty()) {
             let needle = neutralize(&one_line(topic, 40));
             for quote in Quote::references(quotes, topic, &lease.asked) {
-                for line in section.lines().filter(|s| s.contains(&needle)) {
+                let notes = |s: &&str| {
+                    s.contains(&needle)
+                        && (s.starts_with("（你翻了") || s.starts_with("（没找到提到「"))
+                };
+                for line in section.lines().filter(notes) {
                     fragments.add(line, quote.source);
                 }
             }

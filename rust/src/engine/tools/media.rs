@@ -57,7 +57,12 @@ struct Entry {
 
 impl Recent {
     pub fn note(&mut self, m: &mut IncomingMessage) {
-        self.remove(&[m.message_id]);
+        // 编辑和补预览的更新不带收到的时间。没换掉的文件、链接，看过就是看过。
+        let old = self
+            .0
+            .iter()
+            .position(|e| e.mid == m.message_id)
+            .and_then(|i| self.0.remove(i));
         if !m.links_parsed && m.links.is_empty() {
             m.links = web::find_urls(&m.text, web::MAX_LINKS_PER_MESSAGE)
                 .into_iter()
@@ -70,15 +75,20 @@ impl Recent {
         if m.files.is_empty() && m.links.is_empty() {
             return;
         }
+        let files = Key::files(m)
+            .map(|(key, file)| (key, file.clone()))
+            .collect::<Vec<_>>();
+        let (time, mut seen) = old.map_or((m.received_at, HashMap::new()), |e| (e.time, e.seen));
+        seen.retain(|key, _| {
+            files.iter().any(|(k, _)| k == key) || m.links.iter().any(|l| Key::link(&l.url) == *key)
+        });
         self.0.push_back(Entry {
             mid: m.message_id,
             author: m.author_id,
-            time: m.received_at,
-            files: Key::files(m)
-                .map(|(key, file)| (key, file.clone()))
-                .collect(),
+            time,
+            files,
             links: m.links.clone(),
-            seen: Default::default(),
+            seen,
         });
         if self.0.len() > 30 {
             self.0.pop_front();

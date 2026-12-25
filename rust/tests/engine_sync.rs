@@ -1029,3 +1029,59 @@ fn an_order_built_on_a_withdrawn_message_is_asked_again() -> Test {
     }
     Ok(())
 }
+
+/// 连通的另一个频道只是换了分类、关了看图：这边正在想的照常用，不重新问。
+#[test]
+fn moving_the_other_linked_channel_does_not_repeat_this_question() -> Test {
+    for change in 0..2 {
+        let cfg = AppConfig::default();
+        let db = Store::in_memory()?;
+        let mut e = world(&db, &cfg)?;
+        e.link_channels(A, B, T)?;
+        say(&mut e, 1, B, "周六去爬山", T)?;
+        e.handle_message(msg(2, A, "那边约了什么", true), T + 9.)?;
+        let r = request(e.start(A, &info(), T + 9.)?);
+        if change == 0 {
+            let moved = ChannelPlace {
+                category_id: Some(77),
+                ..place(2, "大厅")
+            };
+            e.set_place(B, moved, "别的服")?;
+        } else {
+            e.settings.set(Scope::Guild(2), "vision", &json!(false))?;
+            e.refresh_privacy(T + 10.)?;
+        }
+        let out = sending(e.finish(r, Ok(reply("约了周六去爬山")), T + 11.)?);
+        assert_eq!(delivered(&mut e, out)?, ["约了周六去爬山"]);
+    }
+    Ok(())
+}
+
+/// 那边不再给别处看：读过它的回答不要，点名留着重新问。它的消息并没有删，不能当成撤回。
+#[test]
+fn a_channel_that_stops_sharing_is_not_treated_as_deleted() -> Test {
+    let cfg = AppConfig::default();
+    let db = Store::in_memory()?;
+    let mut e = world(&db, &cfg)?;
+    e.settings
+        .set(Scope::Guild(1), "share_memory", &json!(true))?;
+    say(&mut e, 1, A, "暗号是紫荆花园", T)?;
+    e.handle_message(msg(2, C, "闲聊那边说了什么", true), T + 9.)?;
+    let r = request(e.start(C, &info(), T + 9.)?);
+    let lookup = Completion {
+        content: json!({"actions":[{"type":"recall","channel":"闲聊"}]}).to_string(),
+        ..Default::default()
+    };
+    let r = request(e.finish(r, Ok(lookup), T + 10.)?);
+    assert!(json!(r.payload()).to_string().contains("紫荆花园"));
+    e.settings
+        .set(Scope::Channel(A), "share_memory", &json!(false))?;
+    e.refresh_privacy(T + 11.)?;
+    let step = e.finish(r, Ok(reply("说暗号是紫荆花园")), T + 12.)?;
+    assert!(!matches!(step, Step::Send(_)));
+    assert!(!history(&db, C as i64)?.contains("紫荆花园"));
+    assert!(history(&db, A as i64)?.contains("紫荆花园"));
+    let r = request(e.start(C, &info(), T + 13.)?);
+    assert!(!json!(r.payload()).to_string().contains("紫荆花园"));
+    Ok(())
+}

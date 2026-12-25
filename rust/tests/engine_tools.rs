@@ -2,7 +2,7 @@
 use dsbot::{
     config::AppConfig,
     engine::{
-        Engine, Outgoing, Request, Step,
+        Engine, Failure, Outgoing, Request, Step,
         tools::{Services, Task},
     },
     files::Parser,
@@ -748,5 +748,188 @@ async fn an_article_stays_in_history_when_a_remote_message_is_deleted() -> Test 
     let r = request(e.start(100, &info(), T + 60.)?);
     let input = json!(r.payload()).to_string();
     assert!(input.contains("模拟网页的内容") && !input.contains("南京路"));
+    Ok(())
+}
+
+/// 资料查好了，回话时却出了错：记下已经查过，下一轮不能以为还没查、再花一次钱。
+#[tokio::test(flavor = "current_thread")]
+async fn a_finished_lookup_is_remembered_when_the_answer_fails() -> Test {
+    for status in [500, 400] {
+        let (cfg, parser) = (AppConfig::default(), Parser::default());
+        let (db, http) = (Store::in_memory()?, Mock::default());
+        let svc = Services::new(&http, &cfg, &parser, "test", None);
+        let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+        e.handle_message(msg(9, "帮我查班次"), T)?;
+        let r = request(e.start(100, &info(), T)?);
+        let ready = task(e.finish(r, Ok(search("班次")), T + 1.)?)
+            .run(&svc, || T + 2.)
+            .await?;
+        let r = request(e.finish_tools(ready, T + 2.)?);
+        let failure = Failure::Rejected {
+            status: Some(status),
+            usage: None,
+        };
+        let Step::Send(mut out) = e.finish(r, Err(failure), T + 3.)? else {
+            panic!("出错了没有告诉叫它的人")
+        };
+        let Some(Outgoing::React { message_id, emoji }) = e.next_send(&mut out)? else {
+            panic!("没加记号")
+        };
+        assert_eq!((message_id, emoji.as_str()), (9, "⚠️"));
+        e.acknowledge(&mut out, true)?;
+        drop(out);
+        let turns = db.record_turns(100)?;
+        let kept = |part: &str| turns.iter().any(|t| t.content.to_string().contains(part));
+        assert!(kept("帮我查班次") && kept("search") && kept("这次没查成"));
+        assert!(matches!(e.start(100, &info(), T + 90.)?, Step::Idle));
+    }
+    Ok(())
+}
+
+/// 第一次请求对方收下了，之后查到的内容才被拒。前面带着的另一边聊天不能跟着抹掉。
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejected_lookup_does_not_blank_chatter_that_was_already_accepted() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    linked(&mut e)?;
+    let chat = IncomingMessage {
+        guild_id: 2,
+        channel_id: 200,
+        author_id: 20,
+        author_name: "小红".into(),
+        mentions_bot: false,
+        ..msg(8, "今晚停电")
+    };
+    e.handle_message(chat, T - 5.)?;
+    e.handle_message(msg(9, "帮我查班次"), T)?;
+    let r = request(e.start(100, &info(), T)?);
+    assert!(json!(r.payload()).to_string().contains("今晚停电"));
+    let ready = task(e.finish(r, Ok(search("班次")), T + 1.)?)
+        .run(&svc, || T + 2.)
+        .await?;
+    let r = request(e.finish_tools(ready, T + 2.)?);
+    let failure = Failure::Rejected {
+        status: Some(400),
+        usage: None,
+    };
+    drop(e.finish(r, Err(failure), T + 3.)?);
+    let turns = db.record_turns(-1)?;
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.content.to_string().contains("今晚停电"))
+    );
+    Ok(())
+}
+
+/// 聊天停下来一阵以后，看一次大家对什么感兴趣，冒泡找话题时用得上。只看一次。
+#[test]
+fn interests_are_noted_once_after_the_chat_goes_quiet() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    e.settings
+        .set(Scope::Channel(100), "bubble", &json!("high"))?;
+    for i in 1..=4 {
+        let chat = IncomingMessage {
+            mentions_bot: false,
+            ..msg(i, "周末去看羽毛球公开赛")
+        };
+        e.handle_message(chat, T + i as f64)?;
+    }
+    use dsbot::engine::compact::Mode;
+    assert!(e.maintain(100, &info(), Mode::Due, T + 300.)?.is_none());
+    let look = e.maintain(100, &info(), Mode::Due, T + 700.)?.unwrap();
+    assert_eq!(look.kind(), "bubble");
+    assert!(json!(look.payload()).to_string().contains("羽毛球公开赛"));
+    assert!(e.maintain(100, &info(), Mode::Due, T + 701.)?.is_none());
+    let found = Completion {
+        content: json!({"topics":["羽毛球"]}).to_string(),
+        ..Default::default()
+    };
+    assert!(e.finish_maintenance(look, Ok(found), T + 702.)?.is_none());
+    assert_eq!(db.interests(100)?[0].0, "羽毛球");
+    assert!(e.maintain(100, &info(), Mode::Due, T + 1500.)?.is_none());
+    Ok(())
+}
+
+/// 文章读到了，回话时却出了错。再叫它看一次时要真的再读，不能说前面已经给它看过。
+#[tokio::test(flavor = "current_thread")]
+async fn an_article_can_be_read_again_after_a_failed_answer() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    let link = IncomingMessage {
+        author_id: 12,
+        author_name: "乙".into(),
+        mentions_bot: false,
+        ..msg(8, "https://example.org/start")
+    };
+    e.handle_message(link, T)?;
+    let read = || completion(json!([{"type":"read","to":1}]));
+    for (mid, fails) in [(9, true), (10, false)] {
+        let at = T + 100. * mid as f64;
+        e.handle_message(msg(mid, "上面那篇讲了什么"), at)?;
+        let r = request(e.start(100, &info(), at)?);
+        let ready = task(e.finish(r, Ok(read()), at + 1.)?)
+            .run(&svc, || at + 2.)
+            .await?;
+        let r = request(e.finish_tools(ready, at + 2.)?);
+        let shown = json!(r.payload())["messages"]
+            .as_array()
+            .and_then(|all| all.last())
+            .unwrap()
+            .to_string();
+        assert!(shown.contains("模拟网页的内容"), "{shown}");
+        let result = if fails {
+            Err(Failure::Rejected {
+                status: Some(500),
+                usage: None,
+            })
+        } else {
+            Ok(said("讲坐车的"))
+        };
+        drop(e.finish(r, result, at + 3.)?);
+    }
+    Ok(())
+}
+
+/// 连通之前攒着的闲聊已经被接口收下过，之后查到的内容被拒，不能连它一起抹掉。
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejected_lookup_keeps_the_channels_own_words_from_before_linking() -> Test {
+    let (cfg, parser) = (AppConfig::default(), Parser::default());
+    let (db, http) = (Store::in_memory()?, Mock::default());
+    let svc = Services::new(&http, &cfg, &parser, "test", None);
+    let mut e = Engine::new(&db, &cfg, None)?.with_tools(&svc);
+    let early = IncomingMessage {
+        mentions_bot: false,
+        ..msg(5, "今晚小区停电")
+    };
+    e.handle_message(early, T - 1000.)?;
+    linked(&mut e)?;
+    let kept = |db: &Store| -> rusqlite::Result<bool> {
+        let turns = db.record_turns(100)?;
+        Ok(turns
+            .iter()
+            .any(|t| t.content.to_string().contains("今晚小区停电")))
+    };
+    assert!(kept(&db)?);
+    e.handle_message(msg(9, "帮我查班次"), T)?;
+    let r = request(e.start(100, &info(), T)?);
+    assert!(json!(r.payload()).to_string().contains("今晚小区停电"));
+    let ready = task(e.finish(r, Ok(search("班次")), T + 1.)?)
+        .run(&svc, || T + 2.)
+        .await?;
+    let r = request(e.finish_tools(ready, T + 2.)?);
+    let failure = Failure::Rejected {
+        status: Some(400),
+        usage: None,
+    };
+    drop(e.finish(r, Err(failure), T + 3.)?);
+    assert!(kept(&db)?);
     Ok(())
 }

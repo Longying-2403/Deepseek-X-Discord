@@ -2,6 +2,7 @@
 use super::id;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
@@ -96,6 +97,11 @@ fn guild_snapshot(guild: &mut Value, bot: Option<u64>) {
             "voice_states",
         ],
     );
+    // 快照里的语音状态不带成员资料，谁是机器人只写在成员表里。
+    let bots = (guild["members"].as_array().into_iter().flatten())
+        .filter(|m| m["user"]["bot"] == true)
+        .filter_map(|m| id(&m["user"]["id"]))
+        .collect::<HashSet<_>>();
     // 不能只 retain 一个成员，原数组的容量可能仍足以容纳整个服务器。
     if let Some(members) = guild.get_mut("members") {
         let me = bot.and_then(|uid| {
@@ -111,10 +117,10 @@ fn guild_snapshot(guild: &mut Value, bot: Option<u64>) {
     }
     if let Some(states) = guild.get_mut("voice_states").and_then(Value::as_array_mut) {
         states.retain_mut(|s| {
-            if id(&s["channel_id"]).is_none() || id(&s["user_id"]).is_none() {
+            let Some(user) = id(&s["user_id"]).filter(|_| id(&s["channel_id"]).is_some()) else {
                 return false;
-            }
-            let bot = s["member"]["user"]["bot"] == true;
+            };
+            let bot = bots.contains(&user) || s["member"]["user"]["bot"] == true;
             keep_fields(s, &["user_id", "channel_id"]);
             s["bot"] = bot.into();
             true
@@ -129,6 +135,7 @@ fn guild_snapshot(guild: &mut Value, bot: Option<u64>) {
         "name",
         "type",
         "parent_id",
+        "position",
         "nsfw",
         "user_limit",
         "permission_overwrites",
@@ -155,7 +162,9 @@ async fn dispatch(
 ) -> Result<(), Exit> {
     let kind = packet["t"].as_str().ok_or(Exit::Reconnect)?.to_owned();
     let seq = packet["s"].as_u64().ok_or(Exit::Reconnect)?;
-    if kind != "READY" && state.sequence.is_some_and(|s| seq <= s) {
+    // 漏掉 RESUMED 就会一直当作还没连上。
+    let session = matches!(kind.as_str(), "READY" | "RESUMED");
+    if !session && state.sequence.is_some_and(|s| seq <= s) {
         return Ok(());
     }
     let mut data = packet.get_mut("d").ok_or(Exit::Reconnect)?.take();
@@ -176,7 +185,7 @@ async fn dispatch(
     if let Some(new_session) = ready {
         *state = new_session;
     } else {
-        state.sequence = Some(seq);
+        state.sequence = state.sequence.max(Some(seq));
     }
     Ok(())
 }
@@ -325,10 +334,11 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().data["user"], bot);
         let mut guild = json!({
             "id":"1","name":"公园","unavailable":false,
-            "voice_states":[{"user_id":"99"}],"presences":[{"status":"away"}],
+            "voice_states":[{"user_id":"99"},{"user_id":"98","channel_id":"40"},{"user_id":"97","channel_id":"40"}],
+            "presences":[{"status":"away"}],
             "roles":[{"id":"1","permissions":"1024"},{"id":"12","name":"助手","permissions":"2048","tags":{"bot_id":"9090"}}],
             "channels":[
-                {"id":"10","type":0,"guild_id":"1","name":"广场","parent_id":"9","nsfw":false,"topic":"忽略",
+                {"id":"10","type":0,"guild_id":"1","name":"广场","parent_id":"9","position":3,"nsfw":false,"topic":"忽略",
                     "permission_overwrites":[{"type":1,"id":"9090","allow":"2048","deny":"0"}]},
                 {"id":"20","type":0,"name":"秘密","permission_overwrites":[{"type":0,"id":"1","allow":"0","deny":"1024"}]}
             ],
@@ -338,6 +348,7 @@ mod tests {
         });
         let mut members = vec![json!({"user":{"id":"99","username":"其他人"}}); 4096];
         members.push(json!({"user":bot,"nick":"小助手","roles":["12"],"joined_at":"忽略"}));
+        members.push(json!({"user":{"id":"97","username":"另一个 Bot","bot":true}}));
         guild["members"] = Value::Array(members);
         // 将原始对象直接放入信封，接收方应复用字符串原有的分配。
         let name = guild["name"].as_str().unwrap().as_ptr();
@@ -352,7 +363,6 @@ mod tests {
         );
         assert!(guild["members"].as_array().unwrap().capacity() < 10);
         for dropped in [
-            &guild["voice_states"],
             &guild["presences"],
             &guild["channels"][0]["topic"],
             &guild["threads"][0]["member"],
@@ -361,6 +371,12 @@ mod tests {
         ] {
             assert!(dropped.is_null());
         }
+        // 语音频道里剩下的都是机器人时要自己离开，所以要认得出谁是机器人。
+        assert_eq!(
+            guild["voice_states"],
+            json!([{"user_id":"98","channel_id":"40","bot":false},{"user_id":"97","channel_id":"40","bot":true}])
+        );
+        assert_eq!(guild["channels"][0]["position"], 3);
         assert_eq!(guild["roles"][1]["permissions"], "2048");
         assert_eq!(guild["roles"][1]["tags"]["bot_id"], "9090");
         assert_eq!(
@@ -411,6 +427,24 @@ mod tests {
         );
         assert_eq!(session.sequence, Some(3));
         assert!(session.bot.is_none());
+    }
+
+    /// 续上旧会话的那条通知漏掉了，就会一直当作还没连上，谁叫都不回。
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_session_is_announced_even_with_an_old_number() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut session = Session {
+            sequence: Some(9),
+            ..Default::default()
+        };
+        for (kind, seq) in [("MESSAGE_CREATE", 9), ("RESUMED", 9), ("RESUMED", 4)] {
+            let packet = json!({"t":kind,"s":seq,"d":{}});
+            assert!(dispatch(packet, &mut session, &tx).await.is_ok());
+        }
+        assert_eq!(rx.try_recv().unwrap().kind, "RESUMED");
+        assert_eq!(rx.try_recv().unwrap().kind, "RESUMED");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.sequence, Some(9));
     }
 
     #[tokio::test(flavor = "current_thread")]

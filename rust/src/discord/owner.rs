@@ -744,6 +744,13 @@ impl Owner {
         Ok(response)
     }
 
+    /// 频道里正说着话，这会儿不能换记录。按钮留着，说完再点一次就行。
+    fn later(&mut self, token: u64, mut pending: Pending, targets: Vec<NoticeTarget>) -> Value {
+        pending.preview.targets = targets;
+        self.pending.insert(token, pending);
+        reply("频道里有一轮对话还没说完，这次没改。过几秒再点一次“确认”。")
+    }
+
     fn confirm(
         &mut self,
         i: &Interaction,
@@ -767,7 +774,7 @@ impl Owner {
         {
             return Ok(reply("请求已失效，请重新执行命令。"));
         }
-        let pending = self.pending.remove(&token).expect("checked");
+        let mut pending = self.pending.remove(&token).expect("checked");
         let update = |msg: &str| reminder_response(msg, true);
         if op == "no" {
             return Ok(update("已取消。"));
@@ -777,7 +784,7 @@ impl Owner {
             return Ok(update("状态或权限已变化，请重新执行命令。"));
         }
         // 断开以后就查不到了：名字、原来有谁先记下。
-        let targets = pending.preview.targets;
+        let targets = std::mem::take(&mut pending.preview.targets);
         let before: Vec<_> = targets.iter().map(|t| (t.cid, t.label.clone())).collect();
         let mut notices = Vec::new();
         let msg = match pending.action {
@@ -830,6 +837,7 @@ impl Owner {
                             join(names.iter().map(|(_, n)| n.as_str()))
                         )
                     }
+                    Err(SyncError::Busy) => return Ok(self.later(token, pending, targets)),
                     Err(err) => return Ok(update(&err.to_string())),
                 }
             }
@@ -840,6 +848,7 @@ impl Owner {
                         notices = unlinked_notices(&before, cid);
                         texts::disconnected(&before, cid, group, (&left, &rest), &stale)
                     }
+                    Err(SyncError::Busy) => return Ok(self.later(token, pending, targets)),
                     Err(err) => return Ok(update(&err.to_string())),
                 }
             }

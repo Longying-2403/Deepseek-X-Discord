@@ -245,6 +245,8 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         return Ok(());
     }
     if matches!(mode.as_str(), "--init-data" | "--migrate") {
+        // 升级时改动了哪些旧数据，要写出来。
+        dsbot::log::init(&cfg.bot.log_level, &cfg.bot.timezone);
         let d = deployment::Data::open(&cfg, Path::new("data"), mode == "--init-data")?;
         Engine::new(&d.db, &cfg, None)?.with_memory(&d.cards, &d.memory, now())?;
         d.check()?;

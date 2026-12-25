@@ -78,8 +78,10 @@ impl Room {
 
     pub fn context(self) -> Context {
         if self.dm.is_some() {
+            // 主人在私信里说“这里换个人设”，改的就是这个私信频道。其余的跟着绑定的服务器。
             Context {
                 guild_id: Some(self.guild),
+                channel_id: Some(self.id),
                 ..Default::default()
             }
         } else {
@@ -163,6 +165,21 @@ pub(super) struct Batch {
     changed: RefCell<BTreeMap<u64, Change>>,
     pub cross_server: bool,
     pub dm_revoked: Cell<bool>,
+    /// 已经点了歌、操作了电脑、改了人设，或者回复写进记录正在发。这一轮要让它走完：
+    /// 从头再来会办两次，半路丢掉就没了下文。
+    pub settled: Cell<bool>,
+    /// 哪几条要的事已经办了。
+    pub handled: Handled,
+}
+
+/// 单独共享，不靠它判断这一轮还在不在。
+pub(crate) type Handled = Rc<RefCell<HashSet<u64>>>;
+
+/// 一轮里叫它的那几条，和其中已经办了的。出了内部错误时用来收尾。
+#[derive(Clone, Default)]
+pub(crate) struct Callers {
+    pub ids: Vec<u64>,
+    pub handled: Handled,
 }
 
 impl Batch {
@@ -185,6 +202,13 @@ impl Batch {
     }
 }
 
+/// 很早的一条改了字，下一轮告诉它。
+pub(super) struct EditNote {
+    pub text: String,
+    /// 改过的样子。断开连通时来不及告诉它，就直接改进记录。
+    pub message: Box<IncomingMessage>,
+}
+
 pub(super) struct Channel {
     pub room: Room,
     pub queue: Queue,
@@ -192,7 +216,7 @@ pub(super) struct Channel {
     pub typing: Option<f64>,
     pub error_until: f64,
     pub notice_day: Option<String>,
-    pub edit_notes: BTreeMap<u64, String>,
+    pub edit_notes: BTreeMap<u64, EditNote>,
     pub shown: super::memory::Shown,
     pub listed: Option<Vec<String>>,
     pub digests: BTreeMap<u64, u64>,
@@ -204,6 +228,8 @@ pub(super) struct Channel {
     pub busy: Weak<Batch>,
     window: Rc<()>,
     place: Rc<()>,
+    // 清空记录以后，照旧记录答的不能写进新的记录。
+    record: Rc<()>,
     // 模型还没答完，这一轮的消息就被改了、删了（None）：模型看到的是旧的，写进记录后再改。
     pub fixes: BTreeMap<u64, Option<Box<IncomingMessage>>>,
     // 结果因为撤回、改设置作废后，同一批点名已经重来了几次。
@@ -234,6 +260,7 @@ impl Channel {
             busy: Weak::new(),
             window: Rc::new(()),
             place: Rc::new(()),
+            record: Rc::new(()),
             fixes: BTreeMap::new(),
             restarts: 0,
             spent: None,
@@ -247,6 +274,8 @@ impl Channel {
             changed: RefCell::default(),
             cross_server: access.cross_server(),
             dm_revoked: Cell::new(false),
+            settled: Cell::new(false),
+            handled: Handled::default(),
         });
         self.busy = Rc::downgrade(&batch);
         self.window = Rc::new(());
@@ -255,6 +284,7 @@ impl Channel {
             reply_turn: None,
             window: Rc::downgrade(&self.window),
             place: super::privacy::Revision::of(&self.place),
+            record: super::privacy::Revision::of(&self.record),
             people: Vec::new(),
             quotes: Rc::default(),
             asked: String::new(),
@@ -265,7 +295,26 @@ impl Channel {
         }
     }
 
+    /// 正在想的那一轮不能接着用了，点名留着重新问。已经办了事、正在发回复的让它走完。
     pub fn invalidate(&mut self) {
+        if self.busy.upgrade().is_none_or(|b| !b.settled.get()) {
+            self.cut_off();
+        }
+    }
+
+    /// 要的事已经办了的那几条不再留着，免得下一轮看成还没办，又办一次。别人说的话照样留着。
+    pub fn drop_handled(&mut self, handled: &Handled) {
+        let done = handled.borrow();
+        self.queue
+            .messages
+            .retain(|m| !done.contains(&m.message_id));
+    }
+
+    /// 不能再在这里说话了：停用、私信换了服务器、断线太久。发到一半的也停下，办过的事不再办一遍。
+    pub fn cut_off(&mut self) {
+        if let Some(batch) = self.busy.upgrade() {
+            self.drop_handled(&batch.handled);
+        }
         self.busy = Weak::new();
         self.window = Rc::new(());
     }
@@ -295,8 +344,16 @@ impl Channel {
         calls.peek().is_some() && calls.all(|m| ids.contains(&m.message_id))
     }
 
-    pub fn clear(&mut self) {
+    /// 记录清空了。还没答的点名留着，照新的记录回答，正在发的回复照常发完。
+    pub fn renew(&mut self) {
+        self.record = Rc::new(());
         self.invalidate();
+        self.edit_notes.clear();
+        self.forget_context();
+    }
+
+    pub fn clear(&mut self) {
+        self.cut_off();
         self.queue = Queue::default();
         self.edit_notes.clear();
         self.typing = None;
@@ -319,6 +376,7 @@ pub(super) struct Lease {
     pub reply_turn: Option<i64>,
     window: Weak<()>,
     place: super::privacy::Revision,
+    record: super::privacy::Revision,
     pub room: Room,
     // 这一轮附上的私信记忆和私信里刚说过的话：谁的、写了什么。本人撤回后，提到它的那几段不再发。
     pub people: Vec<(super::privacy::Revision, Vec<String>)>,
@@ -326,7 +384,7 @@ pub(super) struct Lease {
     pub quotes: Rc<Vec<Quote>>,
     pub asked: String,
     pub access: Box<super::privacy::Access>,
-    // 读过的别的频道还让不让看。变成私密、关掉共享、清空记录后，整份回复都不发。
+    // 读过的别的频道还让不让看。变成私密、关掉共享、清空记录后，说的话都不发，只加个 ⚠️。
     pub sources: Vec<super::privacy::Revision>,
     pub batch: Rc<Batch>,
 }
@@ -413,21 +471,36 @@ impl Lease {
         guard
     }
 
-    pub fn delivery_guard(&self) -> DispatchGuard {
-        let mut guard = DispatchGuard::new(self.room, self.window.clone());
+    /// 照着回答的那份记录还在，没被清空。
+    pub fn recorded(&self) -> bool {
+        self.record.live() && self.window.strong_count() != 0
+    }
+
+    /// 只看还能不能在这里说话。说的内容合不合适，由引擎逐段核对。
+    pub fn window_guard(&self) -> DispatchGuard {
+        DispatchGuard::new(self.room, self.window.clone())
+    }
+
+    fn delivery_guard(&self) -> DispatchGuard {
+        let mut guard = self.window_guard();
         guard.sources.clone_from(&self.sources);
         guard
     }
 
     /// 已选好一段待发消息。等待 REST 时有人撤回或设置变化，回到引擎重新筛选。
+    /// 这里核对的要和出队时筛选的一致，否则会取了又退、退了又取。
     pub fn submission_guard(
         &self,
         st: &Channel,
         settings: &Rc<()>,
-        text: &str,
+        text: Option<&str>,
         target: Option<super::privacy::Revision>,
     ) -> DispatchGuard {
-        let mut guard = self.delivery_guard();
+        // 读过的频道不再让看时，只有话不能发。表情和图照发。
+        let mut guard = match text {
+            Some(_) => self.delivery_guard(),
+            None => self.window_guard(),
+        };
         // 本地目标只约束这一段，撤回时让其余回复回到队列逐条复核。
         guard.sources.extend(target);
         if !self.people.is_empty() {
@@ -440,7 +513,7 @@ impl Lease {
                     .map(|(t, _)| t.clone()),
             );
         }
-        let mentioned = Quote::mentioned(&self.quotes, text, &self.asked);
+        let mentioned = Quote::mentioned(&self.quotes, text.unwrap_or_default(), &self.asked);
         guard.sources.extend(mentioned.cloned());
         guard
     }
@@ -484,7 +557,7 @@ impl Engine<'_> {
             && self.sync_allowed(room)?)
     }
 
-    /// 写进记录的回复能不能发出去。只看频道还在不在、让不让说话、归属对不对，以及读过的别的频道还让不让看。
+    /// 写进记录的回复还能不能在这里发。只看频道还在不在、让不让说话、归属对不对。
     pub(super) fn deliverable(&self, lease: &Lease) -> Result<bool> {
         let Some(st) = self
             .channels
@@ -493,14 +566,14 @@ impl Engine<'_> {
         else {
             return Ok(false);
         };
-        Ok(lease.sources.iter().all(super::privacy::Revision::live)
-            && self.allowed(st.room)?
-            && same_home(self.store, st.room)?)
+        Ok(self.allowed(st.room)? && same_home(self.store, st.room)?)
     }
 
     /// 模型的结果还能不能用。这个频道自己的设置、共用范围变了也要重来。
     pub(super) fn live(&self, lease: &Lease) -> Result<bool> {
         Ok(self.deliverable(lease)?
+            && lease.record.live()
+            && lease.sources.iter().all(super::privacy::Revision::live)
             && lease.people.iter().all(|(token, _)| token.live())
             && lease
                 .access
@@ -556,9 +629,7 @@ impl Engine<'_> {
             None
         };
         if !self.allowed(room)? {
-            if let Some(st) = self.channels.get_mut(&room.id) {
-                st.clear();
-            }
+            self.shut(room.id)?;
             return Ok(false);
         }
         if let Some(st) = self.channels.get(&room.id)
@@ -601,7 +672,7 @@ impl Engine<'_> {
             .entry(room.id)
             .or_insert_with(|| Channel::new(room));
         if (st.room.guild, st.room.dm) != (room.guild, room.dm) {
-            st.invalidate();
+            st.cut_off();
         }
         st.room = room;
         msg.received_at = at;
@@ -650,8 +721,10 @@ impl Engine<'_> {
         self.sources.invalidate(channel);
         self.maintenance.pause(channel);
         self.recent.remove_channel(channel);
+        if let Err(err) = self.shut(channel) {
+            crate::error!("频道 {channel}：停用时没能改好记录，{err}");
+        }
         if let Some(st) = self.channels.get_mut(&channel) {
-            st.clear();
             st.schedule.awaiting_check = false;
             st.schedule.bubble_due_at = 0.;
         }
@@ -668,7 +741,7 @@ impl Engine<'_> {
         }
         self.store.reset_conversation(sql_id(channel)?)?;
         if let Some(st) = self.channels.get_mut(&channel) {
-            st.clear();
+            st.renew();
         }
         Ok(())
     }
@@ -688,7 +761,7 @@ impl Engine<'_> {
         // 旧库中的其他频道可能已将本人的私信记忆附在历史中。那边正在进行的一轮在交回结果时核对。
         self.maintenance.invalidate(channel);
         self.recent.remove_channel(channel);
-        self.sources.invalidate(channel);
+        self.sources.forget(channel);
         self.sources.forget_person(user);
         for affected in changed {
             if let Some(st) = self.channels.get_mut(&(affected as u64)) {
@@ -697,7 +770,7 @@ impl Engine<'_> {
         }
         self.reminders.ack_notes(sql_id(channel)?, usize::MAX);
         if let Some(st) = self.channels.get_mut(&channel) {
-            st.invalidate();
+            st.cut_off();
             st.room.guild = guild;
             st.forget_context();
             st.edit_notes.clear();
@@ -722,7 +795,7 @@ impl Engine<'_> {
                 && let Some(batch) = st.busy.upgrade()
             {
                 st.queue.take_triggers(&batch.ids);
-                st.invalidate();
+                st.cut_off();
             }
         }
     }
@@ -760,6 +833,8 @@ impl Engine<'_> {
         for channel in idle {
             self.channels.remove(&channel);
         }
+        // “刚发过一条公告”之类的说明，隔太久再告诉它就不对了。
+        self.store.tidy_channel_notes(at - 14. * 86400.)?;
         self.reminders.housekeep(at)
     }
 
@@ -777,8 +852,14 @@ impl Engine<'_> {
             return Ok(());
         }
         if !self.allowed(room)? {
-            if !update.private && self.store.sync_of(sql_id(room.id)?)?.is_some() {
-                self.handle_delete(room.id, &[mid])?;
+            // 这里现在关着。本人改了话，记录照样跟着改，连通的共用记录不带新内容，当成删了。
+            // 补上预览、置顶，或者别的机器人改自己的消息，都不动。
+            if edited && !update.is_bot {
+                self.recent.remove(room.id, &[mid]);
+                self.maintenance.withdraw(room.id, &[mid]);
+                if !self.store.message_keys(&[sql_id(mid)?])?.is_empty() {
+                    self.write_edit(&update, false, true)?;
+                }
             }
             return Ok(());
         }
@@ -795,11 +876,14 @@ impl Engine<'_> {
                 if update.author_id != m.author_id || update.is_bot != m.is_bot {
                     return Ok(());
                 }
+                update.received_at = m.received_at;
                 if self.tools.is_some() {
                     st.media.note(&mut update);
                 }
                 let changed = request_changed(m, &update);
                 let called = m.addressed();
+                // 预览的标题和说明也写在正文里，晚到了也要给它看。
+                m.text = update.text;
                 m.attachment_ids = update.attachment_ids;
                 m.images = update.images;
                 m.files = update.files;
@@ -809,7 +893,6 @@ impl Engine<'_> {
                 if !edited && !changed {
                     return Ok(());
                 }
-                m.text = update.text;
                 m.authored_text = update.authored_text;
                 m.mentioned = update.mentioned;
                 m.mentions_bot = update.mentions_bot;
@@ -856,22 +939,48 @@ impl Engine<'_> {
         {
             st.media.note(&mut update);
         }
-        if keys.iter().any(|&k| k < 0) || self.store.sync_of(sql_id(room.id)?)?.is_some() {
-            return self.sync_edit(&update, edited);
-        }
-        let note = self.store.revise_message(
-            sql_id(room.id)?,
-            &update,
-            self.cfg.engine.max_chars_per_message,
-        )?;
+        let public = !update.private && self.public_at(room.id, room.guild);
+        self.write_edit(&update, public, false)
+    }
+
+    /// 改过的内容写回每一份记录。public 是能不能写进连通的共用记录，不能就把那一份当成删了。
+    /// 很早的消息平时下一轮再告诉它，不去动前面的记录。now 是没有下一轮可等，直接改。
+    fn write_edit(&mut self, update: &IncomingMessage, public: bool, now: bool) -> Result<()> {
+        let room = Room::from_message(update);
+        let limit = self.cfg.engine.max_chars_per_message;
+        let note = (self.store).revise_copies(sql_id(room.id)?, update, limit, public, now)?;
         let st = self
             .channels
             .entry(room.id)
             .or_insert_with(|| Channel::new(room));
-        if let Some(note) = note {
-            st.edit_notes.insert(mid, note);
+        if let Some(text) = note {
+            let message = Box::new(update.clone());
+            let note = EditNote { text, message };
+            st.edit_notes.insert(update.message_id, note);
         } else {
-            st.edit_notes.remove(&mid);
+            st.edit_notes.remove(&update.message_id);
+        }
+        Ok(())
+    }
+
+    /// 这里不再回应了。攒着的都不要，还没来得及告诉它的改动先写进记录。
+    pub(super) fn shut(&mut self, channel: u64) -> Result<()> {
+        let settled = self.settle_edit_notes(channel);
+        if let Some(st) = self.channels.get_mut(&channel) {
+            st.clear();
+        }
+        settled
+    }
+
+    /// 还没来得及告诉它的改动直接写进记录。断开连通以后，组里的记录不再等这个频道来说。
+    pub(super) fn settle_edit_notes(&mut self, channel: u64) -> Result<()> {
+        let Some(st) = self.channels.get_mut(&channel) else {
+            return Ok(());
+        };
+        let guild = st.room.guild;
+        for note in std::mem::take(&mut st.edit_notes).into_values() {
+            let public = self.public_at(channel, guild);
+            self.write_edit(&note.message, public, true)?;
         }
         Ok(())
     }
@@ -889,10 +998,13 @@ impl Engine<'_> {
         self.store.delete_messages(sql_id(channel)?, &keys)?;
         if let Some(st) = self.channels.get_mut(&channel) {
             if st.abandoned(ids) {
-                st.invalidate();
+                st.cut_off();
             } else if let Some(batch) = st.busy.upgrade() {
-                for &id in ids.iter().filter(|id| batch.ids.contains(id)) {
-                    batch.revoke(id, Change::Gone);
+                for &id in ids {
+                    if batch.ids.contains(&id) {
+                        batch.revoke(id, Change::Gone);
+                    }
+                    // 很早的消息也记着：这一轮可能正带着它刚改过的内容，写进记录以后要再删一次。
                     st.fixes.insert(id, None);
                 }
             }

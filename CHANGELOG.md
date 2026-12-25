@@ -8,7 +8,7 @@
 - **用量估算**。兼容接口缺少用量时，两版会先根据已返回的计数推算，只对缺失部分估算。费用计入预算，状态和总览会标出估算笔数，估算不参与缓存命中率。
 - **Rust 版消息编辑**。更换链接或同名附件时，会清除旧来源的解析内容，保留仍在原消息里的资料。
 - **Rust 版离线恢复**。网关断线和各服务器暂停分别计时。一个服务器离线超时不会清空其他服务器的待发回复。
-- **Rust 版撤回判断**。看相同的那一串字好不好认。“好”“可以”“？”这样的短消息、“今天晚上”这样谁都会说的话、碰巧都有的 “with”，都不算引用。地址、人名、暗号和编号，只说了一半也认得出来。
+- **Rust 版撤回判断**。看相同的那一串字好不好认。“好”“可以”“？”这样的短消息、“今天晚上”“看电影”这样谁都会说的话、碰巧都有的 “with”，还有 4090、1080p 这样的型号，都不算引用。地址、人名、暗号、密码和号码，只说了一半也认得出来，繁体和简体算同一个字。
 - **Rust 版私信选服**。同名服务器暂时离线或名称还没同步时，手输名称不会切换服务器或清空私信。可以从列表选择或直接输入服务器 ID。
 - **Rust 版撤回**。新保存的近期摘录、翻记录结果和引用原话的回复会追踪消息来源。撤回原消息时，即使回答已经生成、Bot 重启过或频道已断开连通，也会清理对应历史。翻记录读到的间接引用也会在发送前复查。
 - **Rust 版待发回复和提醒**。在提交给 Discord 前撤回提问，会拦下对应的回复并清理未发出的文字。尚未发出的提醒确认卡随原指令取消，其他人的回复和提醒不受影响。
@@ -30,12 +30,24 @@
 - **Rust 版：断线、限流、服务器故障和归档帖子**都不再丢消息。某个频道一次出错也不再让整个 Bot 重启。
 - **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
 - **Rust 版：命令的回复补上提醒和数字**。比如长期记忆记了几条、满没满，这里关着发图时表情包不会发，主动私信多久找你一次、为什么现在发不了，余额不足时 `/dsowner 总览` 会说，连组和连通之前说清楚会怎样。
-- **Rust 版部署**：`docker-compose.rust.yml` 多了 KILL 权限，用来停掉超时的解析进程。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。
+- **Rust 版：互相等的时候不再卡住**。Discord 要求同一类请求排队。以前处理一条消息时要排的队，可能正被后台的请求占着，两边都不动，整个 Bot 就停住了。现在后台照常往前走。回应按钮、发说明最多等 3 秒，没办完的转到后台。
+- **Rust 版：一个频道出错，不耽误别的频道**。同一次检查里的其他频道照常回答和整理。出错的频道歇一分钟，叫它的消息上加 ⚠️，不会反复重来、反复花钱。
+- **Rust 版：办过的事不重来，写好的回复不丢**。已经点了歌、操作了电脑、改了人设或正在发回复时，清空记忆、改设置、连通频道、连服务器组都不再打断它。资料查好了却没答上来，会记下已经查过，下一轮不再查一遍、再付一次钱。
+- **Rust 版：答不上来会说**。模型给不出能用的回答时，在消息上加 ⚠️。它自己选择不说话的不加。
+- **Rust 版：链接预览**。预览比消息晚到一两秒，先发链接再问它，也看得到标题和说明。
+- **Rust 版提醒**。说好到点发私信的，原来的频道删掉了、它退出了那个服务器也照样送到。对方关了私信才改在频道里说。只是发得太快就过一会儿再发，不会算成失败，也不会把私信的内容贴到频道里。
+- **Rust 版：归档的帖子**。有人在里面叫它，一时又查不到这是哪个频道时，消息先留着，过几秒再查。一分多钟都查不到才放弃，并在消息上加 ⚠️。
+- **Rust 版：关着的时候改掉、撤回的话**。频道关着时改的话、它暂时不在那个服务器时撤回的私信，记录也会跟着改。
+- **Rust 版：等着整理的聊天不再丢**。压缩过、还没整理进记忆的那部分，换设置、连服务器组、连通或断开频道以后照样会整理。
+- **Rust 版：冒泡找话题**。聊天停下来以后看一次大家对什么感兴趣，以前这一步一直没运行。
+- **Rust 版命令**。主人在私信里只给这段私信换的人设会真的用上。确认连通、断开时频道里正说着话，按钮会留着，过几秒再点一次就行。服务器关了私信时仍能在私信里改自己的人设卡。上传表情包最多等 60 秒下载。`/dsadmin 设置` 填到一半也有候选。发公告时 Discord 回话慢，不会漏发，也不会发两遍。
+- **Rust 版语音**。Bot 上线时已经在语音频道里的其他机器人，不再当成听歌的人。
+- **Rust 版部署**：`docker-compose.rust.yml` 多了三项。KILL 用来停掉超时的解析进程。DAC_OVERRIDE 让它能写不属于 root 的 `data` 文件夹，NAS 上多半是这种，没有它就启动不了。数据库文件属于别的帐号时也能用。停机时等 45 秒，把正在发的消息发完。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。启动时改动过旧数据的，会写进日志。
 - **Reminders.** Rust and Python use explicit mentions in the original request to distinguish people with the same name. A reminder still needs 30 seconds of lead time when created. The owner can confirm it until it is due or the card expires, whichever comes first.
 - **Usage estimates.** Both versions keep reported token counts, derive missing counts from totals when possible and estimate the remainder. Estimates count toward budgets and are marked in spending reports. Cache hit rates exclude estimated calls.
 - **Rust message edits.** Replacing a URL or attachment removes its old extracted content. Unchanged sources stay in history.
 - **Rust reconnects.** Each server has its own outage timer, separate from the gateway. A long outage on one server no longer discards another server’s queued replies.
-- **Rust quote detection.** What counts is how recognizable the shared words are. Very short messages, phrases anyone might use and a common word such as “with” no longer count as quotes. Addresses, names, passwords and codes are still caught, even when only part of the message is repeated.
+- **Rust quote detection.** What counts is how recognizable the shared words are. Very short messages, phrases anyone might use, a common word such as “with” and model numbers such as 4090 or 1080p no longer count as quotes. Addresses, names, passwords and codes are still caught, even when only part of the message is repeated, and Traditional and Simplified characters count as the same. Short numbers count too when the message says they are a password or PIN.
 - **Rust DM server selection.** When a server with the same or an unknown name is unavailable, typing a name preserves the current server and history. Select a server from the list or enter its ID to switch.
 - **Rust quote tracking.** Newly saved excerpts, history lookups and quoted replies track their sources across restarts and channel unlinking. Deleting the source cleans up those copies. Delivery checks also cover indirect quotes found through history lookups.
 - **Rust queued replies and reminders.** Deleting a request before submission to Discord drops the corresponding reply, removes unsent text from history and cancels pending confirmation cards for that request.
@@ -57,7 +69,19 @@
 - **Rust: reconnects, rate limits, server outages and archived threads** no longer lose messages, and a single error in one channel no longer restarts the whole bot.
 - **Rust: missing features added**: changing the persona in chat, the full `/dsadmin 状态` panel, logs, automatic compaction when the context is too long, and finding people by name who spoke earlier. When a search or a file read isn't possible, the bot says why.
 - **Rust: command replies show the numbers and warnings again**: how many long-term memories are stored and whether the list is full, that stickers won't be sent while images are off, how often it may message you first and why it currently can't, a warning in `/dsowner 总览` when the balance has run out, and what will happen before servers or channels are linked.
-- **Rust deployment**: `docker-compose.rust.yml` now grants KILL so that a stuck parser can be stopped, and the image installs its Python packages from `requirements.txt`. Replace both files.
+- **Rust: no more standstill when requests wait for each other.** Discord makes similar requests queue. Handling a message could need a queue that a background request was holding, and then neither moved and the whole bot stopped. Background work now keeps going, and answering a button or sending a note takes at most 3 seconds before it moves to the background.
+- **Rust: an error in one channel no longer holds up the others.** Every other channel is still answered in the same pass. The failing channel rests for a minute and the message gets a ⚠️ instead of being retried, and paid for, again and again.
+- **Rust: finished work is not repeated and finished replies are not lost.** Once a song is queued, the desktop is touched, the persona is changed or a reply is being sent, clearing memory, changing settings or linking channels and servers no longer interrupts it. If a lookup succeeded but the answer failed, the bot remembers that it already looked.
+- **Rust: the bot says so when it has no answer.** An unusable model response puts a ⚠️ on the message. Choosing not to speak does not.
+- **Rust link previews.** A preview that arrives a second or two after the link is now shown to the model when you ask about it.
+- **Rust reminders.** A reminder promised by DM arrives even if its original channel is gone or the bot has left that server. It is posted in the channel only if the person has closed DMs. A rate limit just delays it.
+- **Rust archived threads.** If the bot can't look up a thread right away, it keeps the messages and tries again a few seconds later. If that still fails after a minute or so, it marks the message with ⚠️.
+- **Rust: edits and deletions while a channel is closed.** Messages edited while the bot is turned off in a channel, and DMs deleted while it is away from that server, are now updated in its records too.
+- **Rust: chat waiting to be reviewed is kept.** Compacted messages that have not been turned into memories yet survive setting changes, server groups and linking or unlinking channels.
+- **Rust: finding topics.** After a chat goes quiet the bot looks once at what people are interested in. This step never ran before.
+- **Rust commands.** A persona set for one DM channel is really used there. Confirming a channel link while the bot is talking keeps the button so you can press it again. You can edit your card in a DM even if that server has closed DMs. Sticker uploads may take up to 60 seconds to download. `/dsadmin 设置` offers suggestions in a half-filled form. A slow response from Discord no longer drops an announcement or sends it twice.
+- **Rust voice.** Other bots that were already in the voice channel when the bot came online no longer count as listeners.
+- **Rust deployment**: `docker-compose.rust.yml` has three additions. KILL stops a stuck parser. DAC_OVERRIDE lets the bot write to a `data` folder that root doesn't own, which is common on a NAS, and database files owned by another account work as well. On shutdown it now gets 45 seconds to finish sending. The image installs its Python packages from `requirements.txt`. Replace both files. Changes made to old data at startup are logged.
 
 ## [3.1.0] - 2026-12-11
 

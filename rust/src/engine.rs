@@ -21,6 +21,7 @@ use crate::{
     config::AppConfig,
     llm::{self, RequestOptions, Thinking},
     models::{ChannelPlace, ChatMessage, Completion, Role, Usage},
+    prompts,
     quota::SlidingWindow,
     render::neutralize,
     settings::Settings,
@@ -28,7 +29,7 @@ use crate::{
     textutil::one_line,
 };
 use budget::{Budget, Reservation};
-pub(crate) use channel::DispatchGuard;
+pub(crate) use channel::{Callers, DispatchGuard};
 use channel::{Channel, sql_id};
 pub use delivery::{Outbox, Outgoing};
 use proactive::{Mode, Policy};
@@ -98,11 +99,8 @@ impl Request<'_> {
     pub fn mode(&self) -> Mode {
         self.round.mode
     }
-    /// 最后叫它的那条消息。
-    pub(crate) fn last_call(&self) -> Option<u64> {
-        let last = self.round.targets.last()?;
-        let mut all = self.round.numbered.iter();
-        all.find(|(sid, _)| sid == last).map(|(_, m)| m.message_id)
+    pub(crate) fn callers(&self) -> Callers {
+        self.round.callers()
     }
 }
 
@@ -158,7 +156,9 @@ impl<'a> Engine<'a> {
         memory: &'a MemoryStore,
         at: f64,
     ) -> Result<Self> {
-        self.store.recover_storage(cards, memory, self.cfg, at)?;
+        self.store
+            .recover_storage(cards, memory, self.cfg, at)?
+            .report();
         self.cards = Some(cards);
         self.memory = Some(memory);
         self.checked_privacy = None;
@@ -200,7 +200,7 @@ impl<'a> Engine<'a> {
                     None
                 }
                 Err(Failure::Cancelled(usage)) => {
-                    return self.failed(round, hold, Failure::Cancelled(usage), at);
+                    return self.failed(round, hold, Failure::Cancelled(usage), &input, at);
                 }
                 Err(Failure::Ledger(err)) => return Err(err),
             };
@@ -240,7 +240,7 @@ impl<'a> Engine<'a> {
                 let row = round.rewrite.as_ref().map_or(0, |(_, row)| *row);
                 return self.close(round, input, Completion::default(), row, at);
             }
-            Err(failure) => return self.failed(round, hold, failure, at),
+            Err(failure) => return self.failed(round, hold, failure, &input, at),
         };
         let live = self.round_live(&round, at);
         let retry = matches!(live, Ok(true))
@@ -267,6 +267,11 @@ impl<'a> Engine<'a> {
         let receipt = receipt?;
         round.spent += receipt.cost;
         round.begun = true;
+        // 这份记录对方已经收下了。之后查到的内容被拒，不能怪到前面的话头上。
+        self.vet(round.sync.key, true)?;
+        if round.sync.past_vetted {
+            self.vet(sql_id(round.lease.room.id)?, true)?;
+        }
         if retry {
             round.retried = true;
             return self.request(round, input, Thinking::Off, at);
@@ -291,6 +296,9 @@ impl<'a> Engine<'a> {
             crate::info!("{} {why} | ${:.5}", self.log_name(room), round.spent);
             self.decided(room, why.into());
             let last = self.again(&round);
+            if last.is_some() {
+                self.leave_trace(&mut round, &input, false, at)?;
+            }
             return Ok(give_up(round, last));
         }
         if round.rewrite.is_some() {
@@ -350,7 +358,9 @@ impl<'a> Engine<'a> {
             return None;
         }
         if disabled {
-            st.clear();
+            if let Err(err) = self.shut(id) {
+                crate::error!("频道 {id}：停用时没能改好记录，{err}");
+            }
             return None;
         }
         if matches!(live, Ok(false)) {
@@ -365,19 +375,22 @@ impl<'a> Engine<'a> {
     /// 返回最后叫它的那条，由调用方加个 ⚠️。
     fn again(&mut self, round: &Round) -> Option<u64> {
         let st = self.channels.get_mut(&round.lease.room.id)?;
-        if st.restarts < MAX_RESTARTS && !round.acted {
+        if st.restarts < MAX_RESTARTS && !round.lease.batch.settled.get() {
             st.restarts += 1;
             return None;
         }
         st.restarts = 0;
-        st.queue.take_triggers(&round.lease.batch.ids).pop()
+        let last = st.queue.take_triggers(&round.lease.batch.ids).pop();
+        st.drop_handled(&round.lease.batch.handled);
+        last
     }
 
     fn failed(
         &mut self,
-        round: Round,
+        mut round: Round,
         hold: Reservation<'a>,
         failure: Failure,
+        input: &[ChatMessage],
         at: f64,
     ) -> Result<Step<'a>> {
         // 还没发出去就作废的，也按失效处理：点名留着重新问，办过事的加个 ⚠️，不能没了下文。
@@ -412,7 +425,12 @@ impl<'a> Engine<'a> {
                 status
             }
         };
-        if !live? {
+        let live = live?;
+        let refused = matches!(status, Some(400 | 413 | 422));
+        if live && round.lease.recorded() {
+            self.leave_trace(&mut round, input, refused, at)?;
+        }
+        if !live {
             return Ok(give_up(round, last));
         }
         let room = round.lease.room;
@@ -483,10 +501,7 @@ impl<'a> Engine<'a> {
         round.lease.room = self.channels[&round.lease.room.id].room;
         let room = round.lease.room;
         let cid = sql_id(room.id)?;
-        self.vet(round.sync.key, true)?;
-        if round.sync.past_vetted {
-            self.vet(cid, true)?;
-        }
+        let silent = chose_silence(&completion);
         let (mut actions, mut stored) = interpret(&round, &completion);
         // 模型的额外字段也可能带出引用，但无法靠可见动作追踪撤回。
         if !round.lease.quotes.is_empty() {
@@ -567,112 +582,8 @@ impl<'a> Engine<'a> {
                 stored = actions::dump_actions(&clean);
             }
         }
-        let assigned = round
-            .numbered
-            .iter()
-            .map(|(sid, m)| Assignment {
-                short_id: i64::from(*sid),
-                message_id: m.message_id as i64,
-                author_id: (!m.is_bot).then_some(m.author_id as i64),
-                author_name: Some(m.author_name.clone()),
-            })
-            .collect::<Vec<_>>();
-        let mut shown = self.channels[&room.id].shown.clone();
-        let mut steps = std::mem::take(&mut round.steps);
-        steps.push((content, stored));
-        let rest = steps.split_off(1);
-        let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
-        round.shared.strip_dm_context(&mut first)?;
-        for (index, (user, _)) in rest.iter().enumerate() {
-            if let Some(parts) = round.shared.attached.get_mut(&(index + 1)) {
-                parts.locate(0, crate::store::sources::text_lines(user));
-            }
-        }
-        let save_sources = |index, turn, assistant, answer: &str| -> Result<()> {
-            round.tools.documents.save(self.store, index, turn)?;
-            if let Some(parts) = round.shared.attached.get(&index) {
-                parts.save(self.store, turn)?;
-            }
-            privacy::Quote::record(&round.lease.quotes, &round.lease.asked, answer)
-                .save(self.store, assistant)
-        };
-        let mut reply_turn = None;
-        self.store.append_round_with(
-            &mut round.conv,
-            first,
-            &raw,
-            &assigned,
-            round.started,
-            round.sync.origin,
-            |turn, assistant| {
-                reply_turn = Some(assistant);
-                round.memory.mark(self.store, &mut shown, turn)?;
-                save_sources(0, turn, assistant, &raw)?;
-                for (index, (user, answer)) in rest.into_iter().enumerate() {
-                    let (lookup, reply) = self.store.append_lookup(
-                        round.sync.key,
-                        &user,
-                        &answer,
-                        at,
-                        round.sync.origin,
-                    )?;
-                    save_sources(index + 1, lookup, reply, &answer)?;
-                    reply_turn = Some(reply);
-                }
-                // 等模型的时候删掉的，登记好来源再一起清掉。查到的别的资料照样留着。
-                for quote in round.lease.withdrawn() {
-                    let (channel, mid) = quote.source;
-                    self.store
-                        .withdraw_sources(sql_id(channel)?, &[sql_id(mid)?])?;
-                }
-                Ok(())
-            },
-        )?;
-        round.lease.reply_turn = reply_turn;
-        if !unanswered {
-            self.maintenance
-                .observe(round.sync.key, completion.usage.prompt_tokens, at);
-        }
-        let st = self.channels.get_mut(&room.id).unwrap();
-        st.media.commit(&round.tools, &round.conv);
-        st.shown = shown;
-        st.digests.append(&mut round.shared.marks);
-        if let Some(listed) = round.shared.listed.take() {
-            st.listed = Some(listed);
-        }
-        st.queue
-            .messages
-            .retain(|m| !round.lease.batch.ids.contains(&m.message_id));
-        st.queue.omitted = 0;
-        st.error_until = 0.;
-        for (mid, note) in &round.edits {
-            if st.edit_notes.get(mid) == Some(note) {
-                st.edit_notes.remove(mid);
-            }
-        }
-        self.reminders.ack_notes(cid, round.reminder_notes);
-        if !round.notes.is_empty() {
-            self.store.drop_channel_notes(&round.notes)?;
-        }
-        // 等模型的时候改了、删了的消息：记录现在补改。删掉的不再当成叫它，也不照它记东西。
-        for (mid, fix) in &self.channels[&room.id].fixes {
-            if let Some(new) = fix {
-                if let Some((_, old)) = round
-                    .numbered
-                    .iter_mut()
-                    .find(|(_, m)| m.message_id == *mid)
-                {
-                    old.text.clone_from(&new.text);
-                    old.authored_text.clone_from(&new.authored_text);
-                }
-            } else {
-                round.numbered.retain(|(_, m)| m.message_id != *mid);
-            }
-        }
-        round
-            .targets
-            .retain(|sid| round.numbered.iter().any(|(n, _)| n == sid));
-        self.settle_fixes(room.id, at)?;
+        let tokens = (!unanswered).then_some(completion.usage.prompt_tokens);
+        self.record(&mut round, content, stored, tokens, at)?;
         let view = self.settings.view(room.context());
         let explicit_react = actions.iter().any(|a| matches!(a, Action::React { .. }));
         let withdrawals = round.memory.apply(
@@ -777,6 +688,13 @@ impl<'a> Engine<'a> {
         self.store.set_outcome(row, outcome)?;
         self.log_round(&round, outcome, &actions, &completion);
         if actions.is_empty() && cards.is_empty() {
+            // 它可以选择不说话。没给出能用的内容，或者想说的一样都没剩下，要让叫它的人知道。
+            if round.mode == Mode::Mention
+                && !silent
+                && let Some(&mid) = round.calls().last()
+            {
+                self.marks.push((room.id, mid, "⚠️"));
+            }
             return Ok(Step::Idle);
         }
         Ok(Step::Send(Outbox::responses(
@@ -786,6 +704,234 @@ impl<'a> Engine<'a> {
             cards,
             at,
         )))
+    }
+
+    /// 写进记录：开头的问题、先去办的每一步，和最后的回话。队列里的这一批到此处理完。
+    fn record(
+        &mut self,
+        round: &mut Round,
+        content: Value,
+        stored: String,
+        tokens: Option<u64>,
+        at: f64,
+    ) -> Result<()> {
+        let room = round.lease.room;
+        let cid = sql_id(room.id)?;
+        let assigned = round
+            .numbered
+            .iter()
+            .map(|(sid, m)| Assignment {
+                short_id: i64::from(*sid),
+                message_id: m.message_id as i64,
+                author_id: (!m.is_bot).then_some(m.author_id as i64),
+                author_name: Some(m.author_name.clone()),
+            })
+            .collect::<Vec<_>>();
+        let mut shown = self.channels[&room.id].shown.clone();
+        let mut steps = std::mem::take(&mut round.steps);
+        steps.push((content, stored));
+        let rest = steps.split_off(1);
+        let (mut first, raw) = steps.pop().ok_or(Error::InvalidQuery)?;
+        round.shared.strip_dm_context(&mut first)?;
+        for (index, (user, _)) in rest.iter().enumerate() {
+            if let Some(parts) = round.shared.attached.get_mut(&(index + 1)) {
+                parts.locate(0, crate::store::sources::text_lines(user));
+            }
+        }
+        let save_sources = |index, turn, assistant, answer: &str| -> Result<()> {
+            round.tools.documents.save(self.store, index, turn)?;
+            if let Some(parts) = round.shared.attached.get(&index) {
+                parts.save(self.store, turn)?;
+            }
+            privacy::Quote::record(&round.lease.quotes, &round.lease.asked, answer)
+                .save(self.store, assistant)
+        };
+        let mut reply_turn = None;
+        self.store.append_round_with(
+            &mut round.conv,
+            first,
+            &raw,
+            &assigned,
+            round.started,
+            round.sync.origin,
+            |turn, assistant| {
+                reply_turn = Some(assistant);
+                round.memory.mark(self.store, &mut shown, turn)?;
+                save_sources(0, turn, assistant, &raw)?;
+                for (index, (user, answer)) in rest.into_iter().enumerate() {
+                    let (lookup, reply) = self.store.append_lookup(
+                        round.sync.key,
+                        &user,
+                        &answer,
+                        at,
+                        round.sync.origin,
+                    )?;
+                    save_sources(index + 1, lookup, reply, &answer)?;
+                    reply_turn = Some(reply);
+                }
+                // 等模型的时候删掉的，登记好来源再一起清掉。查到的别的资料照样留着。
+                for quote in round.lease.withdrawn() {
+                    let (channel, mid) = quote.source;
+                    self.store
+                        .withdraw_sources(sql_id(channel)?, &[sql_id(mid)?])?;
+                }
+                Ok(())
+            },
+        )?;
+        round.lease.reply_turn = reply_turn;
+        if let Some(tokens) = tokens {
+            self.maintenance.observe(round.sync.key, tokens, at);
+        }
+        let st = self.channels.get_mut(&room.id).unwrap();
+        st.media.commit(&round.tools, &round.conv);
+        st.shown = shown;
+        st.digests.append(&mut round.shared.marks);
+        if let Some(listed) = round.shared.listed.take() {
+            st.listed = Some(listed);
+        }
+        st.queue
+            .messages
+            .retain(|m| !round.lease.batch.ids.contains(&m.message_id));
+        st.queue.omitted = 0;
+        st.error_until = 0.;
+        for (mid, note) in &round.edits {
+            if st.edit_notes.get(mid).is_some_and(|n| n.text == *note) {
+                st.edit_notes.remove(mid);
+            }
+        }
+        self.reminders.ack_notes(cid, round.reminder_notes);
+        if !round.notes.is_empty() {
+            self.store.drop_channel_notes(&round.notes)?;
+        }
+        // 等模型的时候改了、删了的消息：记录现在补改。删掉的不再当成叫它，也不照它记东西。
+        for (mid, fix) in &self.channels[&room.id].fixes {
+            if let Some(new) = fix {
+                if let Some((_, old)) = round
+                    .numbered
+                    .iter_mut()
+                    .find(|(_, m)| m.message_id == *mid)
+                {
+                    old.text.clone_from(&new.text);
+                    old.authored_text.clone_from(&new.authored_text);
+                }
+            } else {
+                round.numbered.retain(|(_, m)| m.message_id != *mid);
+            }
+        }
+        round
+            .targets
+            .retain(|sid| round.numbered.iter().any(|(n, _)| n == sid));
+        self.settle_fixes(room.id, at)?;
+        Ok(())
+    }
+
+    /// 资料查了、歌点了，之后却没能答上来。把办过的记下来，免得下一轮以为还没办，又办一次。
+    /// 内容被拒收时，查到的东西可能就是原因，只记办过，不记结果。
+    fn leave_trace(
+        &mut self,
+        round: &mut Round,
+        input: &[ChatMessage],
+        refused: bool,
+        at: f64,
+    ) -> Result<()> {
+        if round.steps.is_empty() {
+            return Ok(());
+        }
+        let wanted = std::mem::take(&mut round.wanted);
+        // 这一步读到的没能写进记录，不算看过，下次还能再看。
+        let step = round.steps.len();
+        round.tools.undo_step(step);
+        round.memory.undo_step();
+        round.shared.attached.remove(&step);
+        let mut shown = false;
+        let did = |a: &Action| {
+            matches!(
+                a,
+                Action::Music { .. } | Action::Desktop { .. } | Action::Persona { .. }
+            )
+        };
+        let mut note = Vec::new();
+        if !wanted.iter().all(did) {
+            note.push(prompts::TOOL_FAILED.to_owned());
+        }
+        if wanted.iter().any(did) {
+            let songs = wanted
+                .iter()
+                .filter(|a| did(a))
+                .all(|a| matches!(a, Action::Music { .. }));
+            note.push(if songs {
+                prompts::MUSIC_UNANSWERED.to_owned()
+            } else {
+                prompts::MUSIC_UNANSWERED.replace("点歌", "事")
+            });
+            // 重说的那两条不是办事的结果。
+            let skip = if round.rewrite.is_some() { 2 } else { 0 };
+            if !refused
+                && let Some(m) = input.iter().rev().nth(skip)
+                && m.role == Role::User
+            {
+                let head = |s: &str| s.split("{text}").next().unwrap_or_default().to_owned();
+                let heads = [head(prompts::MUSIC_RESULT), head(prompts::DESKTOP_RESULT)];
+                let whole = wanted.iter().any(|a| matches!(a, Action::Persona { .. }));
+                let text = crate::render::content_text(&m.content);
+                let lines = text.lines().collect::<Vec<_>>();
+                // 最后一行是给模型的提示。
+                let told = lines.split_last().map_or(&[][..], |(_, rest)| rest);
+                let before = note.len();
+                note.extend(
+                    told.iter()
+                        .filter(|s| whole || heads.iter().any(|h| s.starts_with(h.as_str())))
+                        .map(|&s| s.to_owned()),
+                );
+                shown = note.len() > before;
+            }
+        }
+        let key = round.sync.key;
+        self.record(
+            round,
+            Value::from(note.join("\n")),
+            actions::dump_actions(&[]),
+            None,
+            at,
+        )?;
+        if key < 0
+            && shown
+            && let Some(turn) = round.lease.reply_turn
+        {
+            // 歌名没问过模型。连通的几个频道共用这份记录，带着它的请求过了才算数。
+            let (mut turns, edits) = self.store.load_unvetted(key)?;
+            turns.push(turn - 1);
+            let edits = edits.into_iter().collect::<Vec<_>>();
+            self.store.save_unvetted(key, &turns, &edits)?;
+        }
+        Ok(())
+    }
+
+    /// 服务器的名字，不在那里了就用以前记下的。
+    pub(crate) fn guild_name(&self, guild: u64) -> String {
+        let known = self.guild_names.get(&(guild as i64));
+        known.cloned().unwrap_or_default()
+    }
+
+    /// 还在等它回答的点名。
+    pub(crate) fn waiting(&self, channel: u64) -> Callers {
+        let queue = self.channels.get(&channel).map(|st| &st.queue);
+        let calls = queue.into_iter().flat_map(|q| &q.messages);
+        Callers {
+            ids: calls.filter(|m| m.trigger).map(|m| m.message_id).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 这个频道的一轮出了内部错误。先冷却一分钟，这几条点名不再自动重试，
+    /// 免得每次检查都再花一次钱。返回最后叫它的那条，由调用方加个 ⚠️。
+    pub(crate) fn stumbled(&mut self, channel: u64, calls: &Callers, at: f64) -> Option<u64> {
+        let st = self.channels.get_mut(&channel)?;
+        st.error_until = at + 60.;
+        st.queue.take_triggers(&calls.ids.iter().copied().collect());
+        st.drop_handled(&calls.handled);
+        let mut left = calls.ids.iter().rev().copied();
+        left.find(|&mid| !st.target_deleted(mid))
     }
 }
 
@@ -800,6 +946,14 @@ fn give_up<'a>(mut round: Round, last: Option<u64>) -> Step<'a> {
     let mut out = Outbox::new(round.lease, round.mode);
     out.react(mid, "⚠️");
     Step::Send(out)
+}
+
+/// 明确写了不说话。空的、坏的、写到一半断了的，和办不成、认不出的都不算。
+fn chose_silence(completion: &Completion) -> bool {
+    let content = completion.content.as_str();
+    let cut = completion.finish_reason.as_deref() == Some("length")
+        && !actions::complete_response(content);
+    !cut && actions::chose_silence(content)
 }
 
 fn interpret(round: &Round, completion: &Completion) -> (Vec<Action>, String) {

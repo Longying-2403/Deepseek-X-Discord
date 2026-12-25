@@ -1,6 +1,7 @@
 //! 频道请求、打字等待与 REST 投递都可与后续 Discord 事件交错。引擎状态只由此事件循环修改。
 mod interactions;
 mod jobs;
+mod queue;
 mod uploads;
 use super::{
     Restrictions,
@@ -10,7 +11,7 @@ use super::{
     id, incoming,
     owner::Owner,
     rest::{Api, DiscordError},
-    state::{Home, Retry, State, Waiting},
+    state::{Ask, Home, Retry, State, Waiting},
 };
 use crate::{
     config::AppConfig,
@@ -21,13 +22,14 @@ use crate::{
     store::Store,
     textutil::discord_safe,
 };
-use futures_util::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
-use jobs::Done;
+use futures_util::future::LocalBoxFuture;
+use jobs::{Done, Written};
+use queue::Jobs;
 use rusqlite::{Error, Result};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::{BTreeMap, HashMap, HashSet},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -56,12 +58,25 @@ pub async fn sync_commands(
     failed.map_or(Ok(()), Err)
 }
 
-/// 问不到他在不在服务器里的私信，隔这么久各再试一次，都不行才放弃，并跟他说一声。
-const DM_RETRIES: [f64; 4] = [2., 5., 15., 60.];
+/// 一时问不到 Discord 的，隔这么久各再试一次，都不行才放弃。
+const ASK_RETRIES: [f64; 4] = [2., 5., 15., 60.];
 const DM_UNSURE: &str =
     "Discord 暂时查不到你在哪个服务器里，刚才的私信没能处理。请过一会儿再发一次。";
 const ASK_WAIT: Duration = Duration::from_millis(1500);
 const MAX_FAILURES: u32 = 20;
+/// 一次定时检查里，补查和重试合起来最多占住事件循环这么久，剩下的下一次再来。
+const RETRY_WAIT: Duration = Duration::from_secs(3);
+/// 一个还没查到资料的频道最多攒这么多条消息。
+const MAX_STRAYS: usize = 50;
+
+/// 归档的帖子里又有人说话，一时没查到这是哪个频道。查到以后按先后处理。
+struct Stray {
+    guild: u64,
+    due: f64,
+    tries: usize,
+    /// 后一项是不是编辑。
+    messages: Vec<(Value, bool)>,
+}
 
 pub struct Bot<'a, A: Api, H: Http> {
     pub engine: Engine<'a>,
@@ -74,7 +89,7 @@ pub struct Bot<'a, A: Api, H: Http> {
     joined_guilds: bool,
     owner_dm: bool,
     state: State,
-    jobs: FuturesUnordered<LocalBoxFuture<'a, Result<Done<'a>>>>,
+    jobs: Jobs<'a>,
     // 同步处理事件时也可能正等待已提交的 Discord 写请求。事件循环被取消后仍能收尾。
     immediate: Option<LocalBoxFuture<'a, Result<Option<u64>>>>,
     stopping: watch::Sender<bool>,
@@ -84,6 +99,7 @@ pub struct Bot<'a, A: Api, H: Http> {
     disconnected_at: Option<f64>,
     paused_at: HashMap<u64, f64>,
     deferred: Vec<(u64, jobs::Deferred<'a>)>,
+    strays: BTreeMap<u64, Stray>,
     logged_ready: bool,
     active: HashSet<u64>,
     /// 等对方把话说完的频道，到点就看一次，不等下一次定时检查。
@@ -95,7 +111,7 @@ pub struct Bot<'a, A: Api, H: Http> {
     uploads: uploads::Queue,
     name_limits: super::mentions::Limits,
     last_prune: f64,
-    /// 接连出了几次错。一直出错多半是磁盘或数据库坏了，交给外面重启。
+    /// 定时检查接连出了几次错。
     failures: u32,
 }
 
@@ -122,13 +138,14 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             joined_guilds: false,
             owner_dm: false,
             state,
-            jobs: FuturesUnordered::new(),
+            jobs: Jobs::default(),
             immediate: None,
             stopping: watch::Sender::new(false),
             connections: HashMap::new(),
             disconnected_at: None,
             paused_at: HashMap::new(),
             deferred: Vec::new(),
+            strays: BTreeMap::new(),
             logged_ready: false,
             active: HashSet::new(),
             wakes: HashMap::new(),
@@ -227,6 +244,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         Ok(())
     }
 
+    /// 这次没办成，至少让叫它的人看得到。
+    fn warn_caller(&mut self, cid: u64, message_id: u64) {
+        let emoji = "⚠️".into();
+        self.aside(cid, Outgoing::React { message_id, emoji });
+    }
+
     /// 不属于某一轮回话的消息或反应，在后台发，发不出去就算了。
     fn aside(&mut self, cid: u64, out: Outgoing) {
         let api = self.api.clone();
@@ -322,12 +345,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     false
                 });
                 // 归档的帖子不在快照里，那里删掉的消息也要从记录里去掉。
-                let known = self.state.location(cid);
-                if ids.is_empty()
-                    || known.is_some_and(|(g, u)| u.is_none().then_some(g) != gid)
-                    || known.is_some() && !self.in_scope(cid) && !self.state.paused(cid)
-                    || known.is_none() && gid.is_some() && !self.accepts_channel(cid)
-                {
+                let ours = match self.state.location(cid) {
+                    // 它暂时不在这段私信挂着的那个服务器里，撤回的话也要从记录里去掉。
+                    Some((_, Some(user))) => gid.is_none() && self.accepts_dm(Some(user)),
+                    Some((g, None)) => {
+                        gid == Some(g) && (self.in_scope(cid) || self.state.paused(cid))
+                    }
+                    None => gid.is_none() || self.accepts_channel(cid),
+                };
+                if ids.is_empty() || !ours {
                     return Ok(());
                 }
                 for &mid in &ids {
@@ -384,12 +410,16 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     }
                     _ => false,
                 };
-                if back {
-                    self.expire_deferred(at)?;
-                }
+                // 清理过期的出了错，也要先记下已经连上了。
+                let mut result = if back {
+                    self.expire_deferred(at)
+                } else {
+                    Ok(())
+                };
                 self.uploads.observe(&kind, &data);
                 let changed = gid.or_else(|| id(&data["id"]));
-                self.state.structure(&kind, data, &mut self.engine)?;
+                let placed = self.state.structure(&kind, data, &mut self.engine);
+                result = result.and(placed);
                 // 点歌要知道语音频道的名字，以及自己进不进得去。
                 if let (Some(voice), Some(gid), Some(bot)) = (&self.services.voice, changed, me)
                     && matches!(
@@ -412,7 +442,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     kind.as_str(),
                     "GUILD_CREATE" | "CHANNEL_CREATE" | "THREAD_CREATE" | "READY" | "RESUMED"
                 ) {
-                    self.restore()?;
+                    result = result.and(self.restore());
                 }
                 if !self.logged_ready
                     && kind == "GUILD_CREATE"
@@ -444,11 +474,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     } else if let Some(gid) = changed {
                         self.paused_at.remove(&gid);
                     }
-                    self.resume_deferred(at)?;
+                    result = result.and(self.resume_deferred(at));
                     for cid in self.active.iter().copied().collect::<Vec<_>>() {
-                        self.start(cid, at)?;
+                        result = result.and(self.start(cid, at));
                     }
                 }
+                result?;
             }
         }
         Ok(())
@@ -481,7 +512,23 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             && self.accepts_channel(cid)
         {
             // 归档后又有人说话、刚被拉进的私密帖子：还没收到这个频道的资料。
-            self.learn_now(g, cid, at).await?;
+            // 前面还有没查清的，排在它们后面。
+            if let Some(stray) = self.strays.get_mut(&cid) {
+                if stray.messages.len() < MAX_STRAYS {
+                    stray.messages.push((data, edit));
+                }
+                return Ok(());
+            }
+            if !self.learn_now(g, cid, at).await? {
+                let stray = Stray {
+                    guild: g,
+                    due: at + ASK_RETRIES[0],
+                    tries: 1,
+                    messages: vec![(data, edit)],
+                };
+                self.strays.insert(cid, stray);
+                return Ok(());
+            }
         }
         if gid.is_some()
             && (!self.accepts_channel(cid)
@@ -505,11 +552,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 if gid.is_none() && !self.state.homes.contains_key(&cid) {
                     return Ok(());
                 }
-                let Ok(mut full) = self
-                    .api
-                    .call("GET", &format!("/channels/{cid}/messages/{mid}"), None)
-                    .await
-                else {
+                let path = format!("/channels/{cid}/messages/{mid}");
+                let ask = tokio::time::timeout(ASK_WAIT, self.api.call("GET", &path, None));
+                let Ok(Ok(mut full)) = self.jobs.wait(ask).await else {
                     return Ok(());
                 };
                 if id(&full["id"]) != Some(mid) || id(&full["channel_id"]) != Some(cid) {
@@ -552,16 +597,23 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     .filter(|h| h.0 == user)
                     .map(|h| h.1)
             } else {
-                match self.dm_home(user, cid, &data, at, retry).await? {
-                    Some(home) => home,
-                    None => return Ok(()),
+                match self.dm_home(user, cid, &data, at, retry).await {
+                    Ok(Some(home)) => home,
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        self.warn_caller(cid, mid);
+                        return Err(err);
+                    }
                 }
             };
             let Some(g) = home else { return Ok(()) };
             g
         };
-        let Some(g) = self.state.guilds.get(&guild) else {
-            return Ok(());
+        let g = match self.state.guilds.get(&guild) {
+            Some(g) => g,
+            // 它暂时不在那个服务器里，本人改了私信，记录照样跟着改。
+            None if edit && gid.is_none() => &Value::Null,
+            None => return Ok(()),
         };
         let place = self.state.channels.get(&cid);
         let parent = place.and_then(|p| p.parent_id);
@@ -598,10 +650,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             data,
             (!edit && gid.is_some() && !msg.is_bot).then_some(at),
         );
-        if edit {
-            self.engine.handle_edit(msg, edited, at)?;
+        let called = !edit && !msg.is_bot && (msg.private || msg.addressed());
+        let stored = if edit {
+            self.engine.handle_edit(msg, edited, at)
         } else {
-            self.engine.handle_message(msg, at)?;
+            self.engine.handle_message(msg, at).map(drop)
+        };
+        if let Err(err) = stored {
+            if called {
+                self.warn_caller(cid, mid);
+            }
+            return Err(err);
         }
         self.active.insert(cid);
         self.start(cid, at)
@@ -640,7 +699,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 retry.guild,
                 at,
             );
-            match tokio::time::timeout(ASK_WAIT, bind).await {
+            match self.jobs.wait(tokio::time::timeout(ASK_WAIT, bind)).await {
                 Ok(home) => home?,
                 Err(_) => Home::Unsure,
             }
@@ -649,7 +708,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             Home::Bound(gid, note) => (Some(gid), note),
             Home::Nowhere(note) => (None, note),
             Home::Unsure => {
-                if let Some(wait) = DM_RETRIES.get(retry.tries) {
+                if let Some(wait) = ASK_RETRIES.get(retry.tries) {
                     retry.tries += 1;
                     self.wait_for_home((user, cid), mid, data, at + wait, retry)?;
                     return Ok(None);
@@ -678,7 +737,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                     Ok(sent)
                 })
                 .await?;
-            if let Some(n) = delivered {
+            if let Written::Done(Some(n)) = delivered {
                 self.state.own.insert(n);
             }
         }
@@ -709,6 +768,50 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         Ok(())
     }
 
+    /// 先前没查到的频道再查一次。
+    async fn retry_strays(&mut self, at: f64) -> Result<()> {
+        let due = (self.strays.iter())
+            .filter(|&(&cid, s)| s.due <= at || self.state.location(cid).is_some())
+            .map(|(&cid, _)| cid)
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let mut result = Ok(());
+        for cid in due {
+            if start.elapsed() > RETRY_WAIT {
+                break;
+            }
+            let Some(mut stray) = self.strays.remove(&cid) else {
+                continue;
+            };
+            let known = self.learn_now(stray.guild, cid, at).await;
+            if !matches!(known, Ok(true)) {
+                result = result.and(known.map(drop));
+                if let Some(wait) = ASK_RETRIES.get(stray.tries) {
+                    stray.due = at + wait;
+                    stray.tries += 1;
+                    self.strays.insert(cid, stray);
+                } else {
+                    let lost = stray.messages.len();
+                    crate::warning!("一直查不到 {cid} 是哪个频道，丢掉了 {lost} 条消息");
+                    let me = self.policy.application;
+                    let last = stray.messages.iter().rev().find(|(data, edit)| {
+                        let mut named = data["mentions"].as_array().into_iter().flatten();
+                        !edit && named.any(|who| id(&who["id"]) == Some(me))
+                    });
+                    if let Some(mid) = last.and_then(|(data, _)| id(&data["id"])) {
+                        self.warn_caller(cid, mid);
+                    }
+                }
+                continue;
+            }
+            for (data, edit) in stray.messages {
+                let done = self.message(data, edit, at, Retry::default()).await;
+                result = result.and(done);
+            }
+        }
+        result
+    }
+
     async fn retry_dms(&mut self, at: f64) -> Result<()> {
         // 按消息编号依次取。前一条换了服务器，后面几条跟着换。
         let due = self
@@ -717,30 +820,53 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             .iter()
             .filter_map(|(&mid, w)| (w.due <= at).then_some(mid))
             .collect::<Vec<_>>();
+        let start = Instant::now();
+        let mut result = Ok(());
         for mid in due {
+            if start.elapsed() > RETRY_WAIT {
+                break;
+            }
             if let Some(w) = self.state.waiting_dms.remove(&mid) {
                 // 排队期间保留去重标记，只有真正重试时才放行。
                 self.state.messages.remove(mid);
-                self.message(w.data, false, at, w.retry).await?;
+                let done = self.message(w.data, false, at, w.retry).await;
+                result = result.and(done);
             }
         }
-        Ok(())
+        result
     }
 
-    /// 快照里没有的频道，用一次查询补上。查不到的隔一阵再查。
-    async fn learn_now(&mut self, gid: u64, cid: u64, at: f64) -> Result<()> {
-        if !self.state.guilds.contains_key(&gid) || !self.state.should_ask(cid, at) {
-            return Ok(());
+    /// 快照里没有的频道，用一次查询补上。返回 false 是一时问不到，过几秒再来。
+    async fn learn_now(&mut self, gid: u64, cid: u64, at: f64) -> Result<bool> {
+        if self.state.location(cid).is_some() {
+            return Ok(true);
+        }
+        if self.state.unavailable.contains(&gid) {
+            return Ok(false);
+        }
+        if !self.state.guilds.contains_key(&gid) {
+            return Ok(true);
+        }
+        match self.state.ask(cid, at) {
+            Ask::Go => {}
+            Ask::Waiting => return Ok(false),
+            Ask::Refused => return Ok(true),
         }
         let path = format!("/channels/{cid}");
-        if let Ok(Ok(channel)) =
-            tokio::time::timeout(ASK_WAIT, self.api.call("GET", &path, None)).await
-            && id(&channel["id"]) == Some(cid)
-            && id(&channel["guild_id"]) == Some(gid)
-        {
-            self.state.adopt(gid, channel, &mut self.engine)?;
+        let ask = tokio::time::timeout(ASK_WAIT, self.api.call("GET", &path, None));
+        let found = self.jobs.wait(ask).await;
+        if let Ok(Ok(channel)) = found {
+            if id(&channel["id"]) == Some(cid) && id(&channel["guild_id"]) == Some(gid) {
+                self.state.adopt(gid, channel, &mut self.engine)?;
+            }
+        } else if !matches!(found, Ok(Err(e)) if e.hidden()) {
+            self.state.ask_again(cid);
+            return Ok(false);
         }
-        Ok(())
+        if self.state.location(cid).is_none() {
+            self.state.refused(cid, at);
+        }
+        Ok(true)
     }
 
     fn restore(&mut self) -> Result<()> {
@@ -793,7 +919,13 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         if self.permitted(cid)
             && let Some(info) = self.state.info(cid)
         {
-            let step = self.engine.start(cid, &info, at)?;
+            let step = match self.engine.start(cid, &info, at) {
+                Ok(step) => step,
+                Err(err) => {
+                    let calls = self.engine.waiting(cid);
+                    return self.stumble(cid, &calls, err, at);
+                }
+            };
             if let Step::WaitUntil(until) = step {
                 self.wakes.insert(cid, until);
             }
@@ -812,24 +944,29 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         while !*self.stopping.borrow() {
             let wake = self.wakes.values().copied().fold(f64::INFINITY, f64::min);
             let pause = Duration::from_secs_f64((wake - now()).clamp(0., 60.));
+            let mut checked = false;
             let result = tokio::select! {
                 e=rx.recv()=>if let Some(e)=e{self.event(e,now()).await}else{break},
-                _=interval.tick()=>self.tick(now()).await,
+                _=interval.tick()=>{checked=true;self.tick(now()).await},
                 Some(done)=self.jobs.next(),if !self.jobs.is_empty()=>done.and_then(|done|self.completed(done,now())),
                 _=tokio::time::sleep(pause),if wake.is_finite()=>self.wake(now()),
             };
-            self.survive(result)?;
+            self.survive(result, checked)?;
         }
         Ok(())
     }
 
     /// 某个频道的一次操作出错，不能带着所有服务器正在回的话一起退出。
-    fn survive(&mut self, result: Result<()>) -> Result<()> {
+    /// 只数定时检查：连着都出错多半是磁盘或数据库坏了，交给外面重启。
+    /// 中间收到别的消息、加上了表情，都不说明它好了。
+    fn survive(&mut self, result: Result<()>, checked: bool) -> Result<()> {
         let Err(err) = result else {
-            self.failures = 0;
+            if checked {
+                self.failures = 0;
+            }
             return Ok(());
         };
-        self.failures += 1;
+        self.failures += u32::from(checked);
         crate::error!("处理时出错，跳过这一次：{err}");
         if self.failures < MAX_FAILURES {
             Ok(())
@@ -842,10 +979,12 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let due = (self.wakes.iter())
             .filter_map(|(&cid, &t)| (t <= at).then_some(cid))
             .collect::<Vec<_>>();
+        // 一个频道出错，其余的照常看。
+        let mut result = Ok(());
         for cid in due {
             self.wakes.remove(&cid);
-            self.start(cid, at)?;
+            result = result.and(self.start(cid, at));
         }
-        Ok(())
+        result
     }
 }

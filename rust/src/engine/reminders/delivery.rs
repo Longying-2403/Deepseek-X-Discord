@@ -24,7 +24,10 @@ pub struct Dispatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Sent,
+    /// 对方明确没收下，再发也是一样。
     Rejected,
+    /// 只是发得太快，还没发出去。过一会儿再来，不算失败，也不改到别处说。
+    Later,
     Uncertain,
 }
 
@@ -164,6 +167,11 @@ impl Delivery<'_> {
                 }
             }
             Outcome::Uncertain => store.mark_delivery_uncertain(r.id, now)?,
+            Outcome::Later => {
+                if sending {
+                    store.move_reminder(r.id, "sending", "set")?;
+                }
+            }
             Outcome::Rejected
                 if allow_fallback
                     && !r.private

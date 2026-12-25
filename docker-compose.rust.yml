@@ -10,7 +10,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
+    stop_grace_period: 45s
     cap_drop: [ALL]
     # 读附件、放歌的子进程换成 nobody 运行，超时了要能把它停掉，所以还要 KILL。
-    cap_add: [SETUID, SETGID, KILL]
+    # data 文件夹多半是 NAS 帐号建的，不属于 root，没有 DAC_OVERRIDE 就写不进去。子进程换成 nobody 以后没有这些权限。
+    cap_add: [SETUID, SETGID, KILL, DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]

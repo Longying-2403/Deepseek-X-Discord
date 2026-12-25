@@ -60,6 +60,8 @@ struct Item {
     sent: Sent,
     // 多段回复只引用第一条，但后续各段仍然依赖同一个未被删除的目标。
     depends_on: Option<u64>,
+    // 没说回谁的，叫它的人里还有一个在就照发。
+    anyone: bool,
     auto_dm: bool,
     delay: f64,
 }
@@ -77,12 +79,19 @@ struct Attempt {
     ping: Option<u64>,
 }
 
+/// 出队时的筛选和提交前的核对本该一致。万一对不上，同一条最多退回这么多次，不能一直空转。
+const MAX_RETURNS: u32 = 20;
+
 pub struct Outbox {
     lease: Box<Lease>,
+    // 叫它的那几条，按先后。
+    callers: Vec<u64>,
     mode: Mode,
     queue: VecDeque<Item>,
     // 收到回执才移走队首。被 REST 提交前校验拦下时可以原样重新检查。
     pending: Option<Attempt>,
+    // 队首这条连着几次在提交前被拦下。
+    returned: u32,
     pinged: HashSet<u64>,
     // 多条消息共享同一轮的按名提醒额度，引用提醒仍单独计算。
     pub(crate) name_pings_left: usize,
@@ -101,15 +110,19 @@ pub struct Outbox {
 
 impl Outbox {
     pub(crate) fn guard(&self) -> super::DispatchGuard {
-        self.lease.delivery_guard()
+        self.lease.window_guard()
     }
 
     pub(super) fn new(lease: Lease, mode: Mode) -> Self {
+        // 有话要说了，就不再因为别处的变化作废。
+        lease.batch.settled.set(true);
         Self {
+            callers: Vec::new(),
             lease: Box::new(lease),
             mode,
             queue: VecDeque::new(),
             pending: None,
+            returned: 0,
             pinged: HashSet::new(),
             name_pings_left: if mode == Mode::Mention { 3 } else { 0 },
             skip_links: false,
@@ -125,6 +138,29 @@ impl Outbox {
     }
     pub fn channel(&self) -> u64 {
         self.lease.room.id
+    }
+
+    /// 没说回谁的，本来跟着最后叫它的那条。那条删了就改跟前面还在的一条，全删了才不说。
+    fn retarget(&mut self, deleted: impl Fn(u64) -> bool) {
+        for item in self.queue.iter_mut().filter(|item| item.anyone) {
+            if item.depends_on.is_some_and(&deleted)
+                && let Some(mid) = self
+                    .callers
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&mid| !deleted(mid))
+            {
+                item.depends_on = Some(mid);
+                if let Outgoing::Text { reply_to, .. }
+                | Outgoing::File { reply_to, .. }
+                | Outgoing::Sticker { reply_to, .. } = &mut item.message
+                    && reply_to.is_some()
+                {
+                    *reply_to = Some(mid);
+                }
+            }
+        }
     }
 
     /// 适配器先等待该时长，再请求下一项。等待期间仍然可以向引擎投递事件。
@@ -151,6 +187,7 @@ impl Outbox {
     /// 仅当 REST 提交前的校验明确拦下请求时调用。保留原目标和引用规则。
     pub(crate) fn unsubmitted(&mut self) -> Result<()> {
         self.pending.take().ok_or(Error::InvalidQuery)?;
+        self.returned += 1;
         Ok(())
     }
 
@@ -162,6 +199,7 @@ impl Outbox {
             },
             sent: Sent::React,
             depends_on: Some(mid),
+            anyone: false,
             auto_dm: false,
             delay: 0.,
         });
@@ -176,6 +214,7 @@ impl Outbox {
             },
             sent: Sent::Notice(mid),
             depends_on: Some(mid),
+            anyone: false,
             auto_dm: false,
             delay: 0.,
         });
@@ -204,6 +243,7 @@ impl Outbox {
         };
         let last = round.targets.last().copied();
         out.fallback = last.and_then(mid);
+        out.callers = round.targets.iter().filter_map(|&sid| mid(sid)).collect();
         let mut count = 0;
         let mut push = |out: &mut Self, target: Target, first: bool, body: Body| {
             if count >= MAX_MESSAGES_PER_ROUND {
@@ -259,6 +299,7 @@ impl Outbox {
                 message,
                 sent,
                 depends_on,
+                anyone: target.to.is_none(),
                 auto_dm,
                 delay,
             });
@@ -298,6 +339,7 @@ impl Outbox {
                 },
                 sent: Sent::Card(card.confirm),
                 depends_on: Some(card.request_id),
+                anyone: false,
                 auto_dm: false,
                 delay: 0.,
             });
@@ -315,7 +357,7 @@ impl Engine<'_> {
         out.lease.submission_guard(
             &self.channels[&out.channel()],
             &self.settings.privacy_revision,
-            item.and_then(Item::text).unwrap_or_default(),
+            item.and_then(Item::text),
             target,
         )
     }
@@ -323,6 +365,7 @@ impl Engine<'_> {
     fn remove_withdrawn(&self, out: &mut Outbox) -> Result<()> {
         let sources_gone = out.lease.sources.iter().any(|source| !source.live());
         let st = self.channels.get(&out.channel());
+        out.retarget(|mid| st.is_some_and(|st| st.target_deleted(mid)));
         let room = st.map_or(out.lease.room, |st| st.room);
         let revoked = !out.lease.people.is_empty() && self.dm_revoked(room, &out.lease.batch);
         let mut index = 0;
@@ -378,7 +421,10 @@ impl Engine<'_> {
         if out.pending.is_some() {
             return Err(Error::InvalidQuery);
         }
-        if !self.deliverable(&out.lease)? {
+        if out.returned >= MAX_RETURNS {
+            crate::error!("频道 {}：有一条消息怎么都提交不了，不发了", out.channel());
+        }
+        if out.returned >= MAX_RETURNS || !self.deliverable(&out.lease)? {
             self.cancel_outbox(out)?;
             return Ok(None);
         }
@@ -418,6 +464,7 @@ impl Engine<'_> {
 
     pub fn acknowledge(&mut self, out: &mut Outbox, success: bool) -> Result<()> {
         let attempt = out.pending.take().ok_or(Error::InvalidQuery)?;
+        out.returned = 0;
         out.skip_links = false;
         if let Some(mid) = attempt.ping {
             out.pinged.insert(mid);
@@ -600,6 +647,26 @@ mod tests {
         );
         e.acknowledge(&mut out, false)?;
         assert!(e.next_send(&mut out)?.is_none());
+        Ok(())
+    }
+
+    /// 提交前总被拦下的一条，退回几次就放弃，频道不能一直占着。
+    #[test]
+    fn a_message_that_can_never_be_submitted_is_given_up() -> Result<()> {
+        let (store, cfg) = (Store::in_memory()?, AppConfig::default());
+        let mut engine = Engine::new(&store, &cfg, None)?;
+        let mut round = round(&mut engine, false)?;
+        round.targets = round.numbered.iter().map(|(sid, _)| *sid).collect();
+        let mut out = Outbox::new(round.lease, round.mode);
+        out.react(70, "👀");
+        let mut tries = 0;
+        while engine.next_send(&mut out)?.is_some() {
+            out.unsubmitted()?;
+            tries += 1;
+            assert!(tries <= MAX_RETURNS);
+        }
+        assert_eq!(tries, MAX_RETURNS);
+        assert!(out.queue.is_empty());
         Ok(())
     }
 }
