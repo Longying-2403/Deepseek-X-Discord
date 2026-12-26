@@ -17,7 +17,7 @@
 
 **修复**
 
-- **点歌有头像、没有声音**：语音加密用的 davey 从 0.2 起换了用法，discord.py 2.7 还不会用。重新构建镜像时装到新版，就会进得了频道、头像也亮，别人却听不到。现在固定用配套的版本，每次构建镜像后还会放一段声音，在对面解密了听。
+- **点歌有头像、没有声音**：以前每次构建镜像都会装上最新的语音加密库，和别的部分不配套时，进得了频道、头像也亮，别人却听不到。现在所有库的版本都固定，每次改代码都会放一段声音，在对面解密了听。
 - **叫了它就会回**：断线、被限流、DeepSeek 或 Discord 出故障时，会接着处理没办完的，不会悄悄漏掉。真的答不上来，在那条消息上加 ⚠️。
 - **改了话，按改过的来**：回答之前改了原话，就重新问一次，再设提醒、记记忆、改人设、点歌或操作电脑。
 - **撤回得更干净**：撤回提问以后，还没发出的回复和提醒确认卡一起取消。要发的话里提到了别的频道刚撤回的内容，那一段不发；已经带到别处的摘录也跟着清掉。
@@ -26,6 +26,7 @@
 - **用量估算**：兼容接口没给用量时，先按已有的数字推算，只估算缺的部分。估算的也算进预算，状态和总览会标出有几笔是估的。
 - **连通频道**：连通之前会说明，只读频道里的发言也会进共用的记录。连通、断开时能看到哪些频道没收到说明、为什么。
 - **看图和扫描件**：手机竖着拍的照片先转正再看，以前可能是横着的。扫描版 PDF 整页画出来看，分成几条存的不会只看到一条，黑白扫描的不会变成全黑。文字转成了图形的 PDF 以前说读不了，现在也能看。
+- **点歌更快、更稳**：直接向 B 站要声音，不再经过 yt-dlp 和 ffmpeg，向 B 站发的请求少了一半，更不容易被风控。用 B 站自己的搜索时也会按标题排序，翻唱、伴奏排在后面。充电专属的视频直接说放不了，以前会放开头几秒的试看。
 - **老编码的文本**：不是 UTF-8 的文件认得更准，尤其是只有几个字的中文、日文、韩文，还有俄文、波兰文、土耳其文和西班牙文。
 - **中文文件名**：Discord 会把名字里的中文去掉，或者整个换成一串乱码，以前它看到的就是那样。现在用原来的名字，说“看看那个购物清单”它知道是哪个文件。上传表情包不填名字时也一样。
 
@@ -36,6 +37,7 @@
 - 私信里叫它操作电脑，一条消息只办一件事，要直接说，比如“帮我打开 Steam”。
 - `python -m dsbot` 没有了。`--check` 换成 `docker compose run --rm --no-deps dsbot --check`；`--test-search`、`--test-link`、`--test-image` 没有对应的，在 Discord 里叫它搜一次就能确认。
 - 全新安装要先执行一次 `--init-data` 建好数据库。
+- B 站改版以后点不了歌，要等 bot 更新。以前重新构建一次镜像、装上新的 yt-dlp 就行。
 
 **升级须知**
 
@@ -47,13 +49,14 @@
 
 **开发**
 
-- `main` 从这一版起是 Rust。`dsbot/` 只剩读 PDF、Office 文档和点歌这几个文件，由主程序开子进程运行，镜像里仍然带着 Python 和 ffmpeg。
-- 图片、扫描件和文本的编码改由 Rust 处理，`Pillow` 和 `charset-normalizer` 不用装了。主程序会用 `--decode` 再开一个自己来读，和读文档的 Python 子进程一样拿不到密钥，内存、CPU 和时间都有上限。
+- `main` 从这一版起全部是 Rust，`dsbot/` 和 `requirements.txt` 都没有了，镜像里也不再带 Python 和 ffmpeg。只有放在自己电脑上的桌面小程序还是 Python。
+- 读附件和点歌都在子进程里：主程序用 `--decode`、`--voice` 再开一个自己，换成 `nobody` 用户运行，拿不到密钥。读附件的还限制内存、CPU 和时间。
+- 编译要多装一个 CMake，语音编码用的 Opus 靠它编译。
 - 只有一份 `Dockerfile` 和一份 `docker-compose.yml`，直接 `docker compose up` 就是 Rust 版。容器的根目录只读，只留四项权限。
 - 原来由 Python 版现算的对照结果，存进了 `rust/tests/reference`。有意改了提示词或格式时，设上 `DSBOT_UPDATE_REFERENCE=1` 跑一遍测试就能更新。
-- 版本号只写在 `rust/Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。`tools/rust_migration.py` 改名叫 `tools/snapshot.py`，环境变量 `DSBOT_TEST_PYTHON` 改名叫 `DSBOT_PYTHON`。
+- 版本号只写在 `rust/Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。备份工具 `tools/rust_migration.py` 换成程序自带的 `--backup`、`--verify` 和 `--restore`，以前做的备份照样能核对和还原。环境变量 `DSBOT_TEST_PYTHON` 改名叫 `DSBOT_PYTHON`，只在测桌面小程序时用。
 - README 重写，原来那份详细的说明搬到[使用手册](docs/guide.md)，升级和备份单独写成 [DEPLOYMENT.md](DEPLOYMENT.md)。
-- 测试共 740 个 Rust 的、166 个 Python 的。真实电脑上开关程序还没有试过。
+- 测试共 837 个 Rust 的，桌面小程序另有 4 个 Python 的。真实电脑上开关程序还没有试过。
 
 ### English
 
@@ -64,7 +67,7 @@
 
 **Fixed**
 
-- **Songs that nobody could hear**: version 0.2 of davey, the voice encryption library, changed how it is used, and discord.py 2.7 doesn't support that yet. An image rebuilt with the new version joined the channel and lit up its avatar, but stayed silent for everyone. The two are now pinned to versions that work together, and every image build plays a tone and checks that a listener can decrypt and hear it.
+- **Songs that nobody could hear**: every image build used to install the newest voice encryption library. When it didn't match the rest, the bot joined the channel and lit up its avatar but stayed silent for everyone. All library versions are now locked, and every code change is tested by playing a tone to a listener who has to decrypt and hear it.
 - **A call gets an answer**: after a disconnect, a rate limit or an outage at DeepSeek or Discord, the bot picks up where it left off instead of dropping messages. When it really has no answer, it puts a ⚠️ on the message.
 - **Edited requests**: if you change your message before the bot answers, it asks the model again with the new wording before setting a reminder, saving a memory, changing the persona, playing a song or touching the computer.
 - **Cleaner deletions**: deleting a question also cancels replies and reminder cards that haven't gone out yet. If a reply mentions something just deleted in another channel, that part isn't sent, and excerpts already carried elsewhere are cleaned up.
@@ -73,6 +76,7 @@
 - **Usage estimates**: when a compatible API leaves out token counts, the bot derives what it can and estimates the rest. Estimates count toward the budgets and are marked in the reports.
 - **Linked channels**: the preview explains that messages from read-only channels still enter the shared history, and linking or unlinking reports which channels didn't get the notice and why.
 - **Photos and scans**: photos taken with the phone held upright are turned the right way up before the model sees them. Scanned PDFs are now drawn page by page, so a scan stored in strips no longer shows a single strip and black-and-white scans no longer turn solid black. PDFs whose text was converted to outlines used to be refused and can now be viewed.
+- **Faster, steadier music**: the bot asks Bilibili for the audio directly instead of going through yt-dlp and ffmpeg. That takes half as many requests, so rate limits are less likely. Results from Bilibili's own search are ranked by title too, with covers and backing tracks further down. Supporter-only videos are refused outright; before, the bot played the first few seconds of the preview.
 - **Text files in old encodings**: files that aren't UTF-8 are recognised more reliably, above all very short Chinese, Japanese and Korean ones, and Russian, Polish, Turkish and Spanish.
 - **Chinese file names**: Discord drops Chinese characters from file names or replaces the whole name with a random string, and that is what the bot used to see. It now uses the original name, so “look at the shopping list” finds the right file. Server memes uploaded without a name benefit too.
 
@@ -83,6 +87,7 @@
 - When asked to operate the owner's computer, one message does one thing and has to say it plainly, such as “帮我打开 Steam”.
 - `python -m dsbot` is gone. `--check` is now `docker compose run --rm --no-deps dsbot --check`. `--test-search`, `--test-link` and `--test-image` have no replacement; ask the bot to search for something in Discord instead.
 - A fresh installation needs `--init-data` once to create the databases.
+- When Bilibili changes its site and music stops working, the bot itself needs an update. Rebuilding the image with a newer yt-dlp used to be enough.
 
 **Upgrading**
 
@@ -94,13 +99,14 @@
 
 **Development**
 
-- `main` is written in Rust from this version on. `dsbot/` only keeps the Python code that reads PDF and Office documents and plays music. The bot runs it in child processes, so the image still ships Python and ffmpeg.
-- Images, scanned pages and text encodings are handled in Rust, so `Pillow` and `charset-normalizer` are no longer installed. The bot starts itself again with `--decode` to read them. Like the Python process for documents, that child has no access to the keys and is limited in memory, CPU and time.
+- `main` is entirely Rust from this version on. `dsbot/` and `requirements.txt` are gone, and the image no longer ships Python or ffmpeg. Only the desktop helper that runs on your own computer is still Python.
+- Attachments and music are handled in child processes: the bot starts itself again with `--decode` or `--voice` as the `nobody` user, without access to the keys. The one that reads attachments is also limited in memory, CPU and time.
+- Building needs CMake as well, for the Opus voice codec.
 - There is one `Dockerfile` and one `docker-compose.yml`, and a plain `docker compose up` runs the Rust version. The container's root filesystem is read-only and only four capabilities remain.
 - Results that the tests used to compute with the Python edition are now stored in `rust/tests/reference`. After an intended change to prompts or formats, run the tests once with `DSBOT_UPDATE_REFERENCE=1` to update them.
-- The version number lives in `rust/Cargo.toml` only. `DSBOT_APP_ID` is optional and only checked when set. `tools/rust_migration.py` is now `tools/snapshot.py`, and the environment variable `DSBOT_TEST_PYTHON` is now `DSBOT_PYTHON`.
+- The version number lives in `rust/Cargo.toml` only. `DSBOT_APP_ID` is optional and only checked when set. The backup tool `tools/rust_migration.py` is now built in as `--backup`, `--verify` and `--restore`, and existing backups can still be verified and restored. The environment variable `DSBOT_TEST_PYTHON` is now `DSBOT_PYTHON` and is only used to test the desktop helper.
 - The README is new. The detailed manual moved to [docs/guide.md](docs/guide.md), and upgrades and backups have their own page, [DEPLOYMENT.md](DEPLOYMENT.md).
-- There are 740 Rust tests and 166 Python tests. Opening and closing programs on a real computer hasn't been tried yet.
+- There are 837 Rust tests, plus 4 Python tests for the desktop helper. Opening and closing programs on a real computer hasn't been tried yet.
 
 ## [3.1.0] - 2026-12-11
 

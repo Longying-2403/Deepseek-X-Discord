@@ -126,8 +126,6 @@ fn check_rejects_bad_config_before_starting_parser_or_touching_data() {
     use std::{fs, process::Command};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir(root.join("dsbot")).unwrap();
-    fs::write(root.join("dsbot/files.py"), "").unwrap();
     for (toml, field) in [
         (
             "[engine]\nfile_timeout_seconds=-1.0",
@@ -149,10 +147,7 @@ fn check_rejects_bad_config_before_starting_parser_or_touching_data() {
     ] {
         fs::write(root.join("config.toml"), toml).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_dsbot"));
-        command
-            .current_dir(root)
-            .env_clear()
-            .env("DSBOT_PYTHON", root.join("missing-python"));
+        command.current_dir(root).env_clear();
         for key in ["SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PATH"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);

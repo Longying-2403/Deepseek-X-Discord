@@ -1,8 +1,0 @@
-# 读 PDF 和点歌用的 Python 库。构建镜像时会装好。
-
-# 语音加密用的 davey 从 0.2 起换了用法，discord.py 2.7 不会用：头像会亮，别人却听不到声音。
-# 要升级就两个一起升，再跑 tests/test_voice_sound.py，看对面听不听得到。
-discord.py[voice]>=2.7,<2.8
-davey>=0.1.7,<0.2
-yt-dlp>=2025.1.1
-pypdf[crypto]>=5.0

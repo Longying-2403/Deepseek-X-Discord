@@ -130,7 +130,7 @@ docker compose logs --tail 50 -f dsbot
 | 启动不了，一直重启 | `docker compose logs --tail 50 dsbot`，常见的几种在[启动不了时](DEPLOYMENT.md#启动不了时) |
 | 上线了，@ 它没反应 | `/dsadmin 区域 查看` 看这个频道开没开，再看它有没有查看频道、发送消息的权限 |
 | 开了主动发言，它还是不说话 | 它隔几分钟才看一眼，而且多数时候选择不说。`/dsadmin 状态` 里有它上次是怎么想的 |
-| 歌放不出来 | 突然所有歌都放不了，多半是 B 站改版了，重新构建来更新 yt-dlp：`docker compose build --no-cache`，再 `docker compose up -d` |
+| 歌放不出来 | 突然所有歌都放不了，多半是 B 站改版了。先[更新到新版本](DEPLOYMENT.md#更新到新版本)，已经是最新的就提个 [issue](https://github.com/Longying-2403/Deepseek-X-Discord/issues) |
 
 更多的在[使用手册的常见问题](docs/guide.md#常见问题)里。
 
@@ -138,9 +138,8 @@ docker compose logs --tail 50 -f dsbot
 
 | 位置 | 是什么 |
 | --- | --- |
-| [rust/src](rust/src/) | 主程序。从 [main.rs](rust/src/main.rs) 看起：[discord](rust/src/discord/) 收发消息和处理命令，[engine](rust/src/engine/) 决定什么时候说话、怎么办事，[store](rust/src/store/) 存聊天记录、记忆和花费，[prompts](rust/src/prompts/templates.rs) 是给模型看的规则 |
-| [dsbot](dsbot/) | 读 PDF、Office 文档和点歌用的 Python 代码。主程序开子进程运行它们，那里碰不到密钥 |
-| [desktop_agent](desktop_agent/) | 桌面操作用的小程序，放在你自己的电脑上运行 |
+| [rust/src](rust/src/) | 主程序。从 [main.rs](rust/src/main.rs) 看起：[discord](rust/src/discord/) 收发消息和处理命令，[engine](rust/src/engine/) 决定什么时候说话、怎么办事，[store](rust/src/store/) 存聊天记录、记忆和花费，[files](rust/src/files/) 读附件，[music](rust/src/music/) 和 [voice](rust/src/voice/) 点歌，[prompts](rust/src/prompts/templates.rs) 是给模型看的规则 |
+| [desktop_agent](desktop_agent/) | 桌面操作用的小程序，用 Python 写的，放在你自己的电脑上运行 |
 | [rust/tests](rust/tests/)、[tests](tests/) | 测试。不连 Discord，也不用密钥 |
 
 怎么在本地跑测试、改代码要注意什么，见 [CONTRIBUTING.md](CONTRIBUTING.md)。打算做的事记在 [TODO.md](TODO.md)。

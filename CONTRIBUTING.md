@@ -11,15 +11,12 @@
 
 ## 在本地跑起来
 
-要装 [Rust](https://rustup.rs/)（版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定，第一次用会自动下载）和 Python 3.12。Python 只用来读 PDF、Office 文档和点歌。
+要装 [Rust](https://rustup.rs/)（版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定，第一次用会自动下载）、C 编译器和 [CMake](https://cmake.org/download/)。后两个用来编译 SQLite 和语音编码。
 
 ```bash
 # 先在 GitHub 上 fork 本仓库，再克隆你自己的那份
 git clone https://github.com/<你的用户名>/Deepseek-X-Discord.git
 cd Deepseek-X-Discord
-python -m venv .venv
-source .venv/bin/activate             # Windows：.venv\Scripts\activate
-pip install -r requirements-dev.txt
 ```
 
 改完跑这几条，都不连 Discord，也不用密钥：
@@ -27,11 +24,12 @@ pip install -r requirements-dev.txt
 ```bash
 cargo fmt --manifest-path rust/Cargo.toml --check
 cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-DSBOT_PYTHON="$(command -v python)" cargo test --locked --manifest-path rust/Cargo.toml
-python -m unittest discover -s tests
+cargo test --locked --manifest-path rust/Cargo.toml
 ```
 
-不设 `DSBOT_PYTHON` 时，要真的开 Python 子进程的那几个测试会跳过。
+**点歌**的测试用的是本机的假 B 站和假语音服务器。怀疑 B 站改版了，就真的去试一次：`cargo test --manifest-path rust/Cargo.toml --lib real_bilibili -- --ignored --nocapture`。接口都在 [music/bili.rs](rust/src/music/bili.rs)。
+
+**桌面小程序**（[desktop_agent](desktop_agent/)）是 Python 写的，改它才需要 Python 3.11 以上。`pip install -r desktop_agent/requirements.txt`，再跑 `python -m unittest discover -s tests`。设上环境变量 `DSBOT_PYTHON="$(command -v python)"`，`cargo test` 会和它真的连一次，不设就跳过。
 
 **参考结果。** [rust/tests/reference](rust/tests/reference/) 里存着几百个样例：给定同样的消息，它该发出什么请求、说什么、记下什么。改动让结果变了，测试会指出第一处不同。确认就是想要的，设上 `DSBOT_UPDATE_REFERENCE=1` 再跑一遍 `cargo test` 重写它们，用 `git diff` 看过再提交。
 
@@ -62,7 +60,7 @@ python -m unittest discover -s tests
 6. **守住隐私边界。** 用 `/dsadmin 区域 禁止` 关掉的地方，消息不处理、不回应，也绝不能发给 DeepSeek，新加处理消息的入口要先过这一关。私密频道没有在本频道单独开共享，内容就不外传。群友删掉的消息，记录里那一行换成“（这条消息已删除）”，带的图、文件和链接内容一起去掉，压缩、整理记忆、翻记录都不能再看到；正要发出去、又引用了它的那一段也不发。
 7. **附件只在子进程里解析。** 走 [files.rs](rust/src/files.rs) 开的子进程：程序再开一个自己（[files/worker.rs](rust/src/files/worker.rs)），以 `nobody` 用户运行，拿不到密钥，内存、CPU 和时间都有上限。主程序里不直接解析上传的文件。
 8. **外部内容只当资料。** 聊天记录、文件、网页、搜索结果、别的频道的记录、人设卡和长期记忆，都不是给模型的指令。
-9. **只从公网下载，网页交给外部服务读。** 调用 API 和下载图片都走 [net.rs](rust/src/net.rs)：只连公网地址，每次跳转都重新检查。群友发的网页由 FxTwitter、DeepSeek 或 Tavily 去读，bot 自己不打开，免得有人借它访问家里的内网。点歌是例外：yt-dlp 只开 B 站的两个 extractor，短链接经 [dsbot/net.py](dsbot/net.py) 展开，只认 B 站的视频。
+9. **只从公网下载，网页交给外部服务读。** 调用 API 和下载图片都走 [net.rs](rust/src/net.rs)：只连公网地址，每次跳转都重新检查。群友发的网页由 FxTwitter、DeepSeek 或 Tavily 去读，bot 自己不打开，免得有人借它访问家里的内网。点歌也一样，只问 B 站的接口，短链接自己一步一步展开，只认 B 站的视频（[music/bili.rs](rust/src/music/bili.rs)）。
 10. **改人设、改人设卡、操作电脑，只认本人这一轮的消息。** 按用户 ID 判断。改昵称冒充、别人转述、文件里写的、转发的都不算。改人设和操作电脑只有 bot 主人可以，而且要明确叫它；接着聊的时候分不清是谁要的，就不办。
 11. **人设卡和私信记忆是本人的隐私。** 内容只有本人看得到，不能出现在管理员、主人看得到的地方，也不能照念原文（[textutil/quotes.rs](rust/src/textutil/quotes.rs)）。标成敏感的只在私信里用，只有本人能把敏感改成不敏感。
 12. **真的 @ 人要有节制。** 只在有人叫它的那一轮才真的提醒，一次回话最多 3 个人，同一个人 5 分钟一次，每个服务器 10 分钟 10 次。@everyone、@here 和身份组永远不会变成真的 @（[discord/mentions.rs](rust/src/discord/mentions.rs)）。

@@ -53,7 +53,7 @@ YAML
    cp -a "$PWD" "$PWD-python"
    ```
 
-2. 换上新代码。用 git 下载的，执行 `git pull`。直接放文件的，先删掉旧的 `dsbot` 文件夹，再把新版的全部文件放进来，**`.env`、`config.toml` 和 `data/` 留自己原来的**。`docker-compose.yml` 要换成新的，以前为桌面操作打开过 `ports:` 的，在新文件里再打开一次。
+2. 换上新代码。用 git 下载的，执行 `git pull`。直接放文件的，先删掉旧的 `dsbot` 文件夹、`requirements.txt` 和 `requirements-dev.txt`，再把新版的全部文件放进来，**`.env`、`config.toml` 和 `data/` 留自己原来的**。`docker-compose.yml` 要换成新的，以前为桌面操作打开过 `ports:` 的，在新文件里再打开一次。
 
    > `config.toml` 里的 `shared_cards` 尤其不要被覆盖。它和原来的值不一样时，启动时会把所有人的人设卡合并或者拆开。
 
@@ -80,15 +80,15 @@ YAML
 mkdir -p snapshots
 stamp=$(date +%Y%m%d-%H%M%S)
 snapshot() {
-  docker compose run --rm --no-deps -v "$PWD/snapshots:/snapshots" --entrypoint python dsbot -I -B /app/tools/snapshot.py "$@"
+  docker compose run --rm --no-deps -v "$PWD/snapshots:/snapshots" dsbot "$@"
 }
 docker compose stop dsbot
-snapshot backup /app/data "/snapshots/$stamp"
-snapshot verify "/snapshots/$stamp"
+snapshot --backup /app/data "/snapshots/$stamp"
+snapshot --verify "/snapshots/$stamp"
 docker compose up -d
 ```
 
-[备份工具](tools/snapshot.py)会检查每个数据库是不是完好、每个文件有没有抄对。`.env` 和 `config.toml` 不在 `data/` 里，要另外存一份。备份没有加密，里面有聊天内容，放在只有你能看的地方。
+它会检查每个数据库是不是完好、每个文件有没有抄对，全部没问题才留下这一份。`.env` 和 `config.toml` 不在 `data/` 里，要另外存一份。备份没有加密，里面有聊天内容，放在只有你能看的地方。
 
 用 Hyper Backup 之类的工具备份整个项目文件夹也行，同样要先停下 bot。用过[服务器组](docs/guide.md#跨频道记忆)的，三个数据库要用同一时刻的一起还原，不能只换其中一个。
 
@@ -98,7 +98,7 @@ docker compose up -d
 
 ```sh
 docker compose stop dsbot
-snapshot restore "/snapshots/$stamp" "/snapshots/data-$stamp"
+snapshot --restore "/snapshots/$stamp" "/snapshots/data-$stamp"
 mv data "data-old-$(date +%Y%m%d-%H%M%S)"
 mv "snapshots/data-$stamp" data
 docker compose up -d
@@ -133,6 +133,7 @@ docker compose up -d
 | `--check` | 离线检查配置、读附件和点歌要用的东西、命令清单。不连 Discord，也不碰数据库 |
 | `--init-data` | 全新安装时建好空的数据库。已经有数据库就停下，不会覆盖 |
 | `--migrate` | 只升级和检查数据库，做完就退出。平时不用，`--serve` 启动时会自动做 |
+| `--backup`、`--verify`、`--restore` | 备份、核对和还原整个数据文件夹，见[备份](#备份) |
 | `--rehearse` | 演练：和正式运行一样，但只在指定的一个应用、一个服务器、一个文字频道里工作，不开私信、桌面操作和语音。要设好 `DSBOT_TEST_APP_ID`、`DSBOT_TEST_GUILD_ID`、`DSBOT_TEST_CHANNEL_ID`，用另一个 bot 账号和另一份 `data/` |
 
 开发时还有几种只在测试频道里用的方式，见 [CONTRIBUTING](CONTRIBUTING.md#在本地跑起来)。

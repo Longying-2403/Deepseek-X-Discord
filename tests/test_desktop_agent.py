@@ -8,8 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
-from helpers import ROOT
-
+ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "t" * 32
 
 

@@ -1,14 +1,9 @@
 # 只把编译和运行要用的文件交给 Docker。密钥、数据和备份都不会进镜像。
 **
-!requirements.txt
 !config.toml
-!dsbot/*.py
-!tools/snapshot.py
 !rust/Cargo.toml
 !rust/Cargo.lock
 !rust/src
 !rust/src/**
 **/.env*
 **/data
-**/__pycache__
-**/*.pyc
