@@ -260,6 +260,27 @@ async fn same_guild_uploads_are_acknowledged_promptly_and_saved_in_order() -> Te
     Ok(())
 }
 
+/// 不填名字时用文件原来的名字，不用 Discord 换成的那串乱码。
+#[tokio::test(flavor = "current_thread")]
+async fn an_unnamed_upload_takes_the_original_file_name() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (app, net) = setup(tmp.path())?;
+    let svc = Services::new(&net, &app.cfg, &app.parser, "fake", None);
+    let mut bot = paused_upload(&app, &net, &svc).await?;
+    let mut unnamed = upload(705, "later");
+    let data = &mut unnamed.data["data"];
+    let options = &mut data["options"][0]["options"][0]["options"];
+    options.as_array_mut().unwrap().pop();
+    let picture = &mut data["resolved"]["attachments"]["17"];
+    picture["filename"] = "3f95c1a15c67fb9f.png".into();
+    picture["title"] = "猫猫叹气".into();
+    bot.event(unnamed, now()).await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    assert!(library(&app).find(1, "猫猫叹气").is_some());
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
     for (iid, token, saved) in [(715, "rejected", true), (716, "later", false)] {

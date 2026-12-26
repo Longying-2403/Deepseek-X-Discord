@@ -5,6 +5,7 @@ mod media;
 pub use guild::{
     assets, channel_info, emoji_lookup, place, reaction, resolve_reaction, sticker_id,
 };
+pub(in crate::discord) use media::original_name;
 
 use super::id;
 use crate::{

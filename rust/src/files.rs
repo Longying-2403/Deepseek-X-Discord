@@ -289,7 +289,12 @@ impl Parser {
         if raw.len() > limit {
             return None;
         }
-        self.data_uri_bytes(raw, side).await
+        let size = raw.len() / 1024;
+        let uri = self.data_uri_bytes(raw, side).await;
+        if uri.is_none() {
+            crate::info!("有一张图处理不了（{size} KB）");
+        }
+        uri
     }
 
     pub async fn data_uri_bytes(&self, raw: Vec<u8>, max_side: usize) -> Option<String> {

@@ -143,7 +143,8 @@ fn animated(raw: &[u8]) -> bool {
         // 几张 JPEG 存在一起的（立体照片、HDR 增益图）看第一张，不是动图
         Ok(ImageFormat::Jpeg) => false,
         Ok(ImageFormat::Gif) => {
-            GifDecoder::new(source).is_ok_and(|gif| gif.into_frames().flatten().nth(1).is_some())
+            let more = |gif: GifDecoder<_>| gif.into_frames().flatten().nth(1).is_some();
+            GifDecoder::new(source).map_or(true, more)
         }
         Ok(ImageFormat::WebP) => WebPDecoder::new(source).map_or(true, |w| w.has_animation()),
         Ok(ImageFormat::Png) => PngDecoder::new(source)

@@ -2,7 +2,7 @@
 use super::{bits, id, reply, rows};
 use crate::{
     config::AppConfig,
-    discord::commands::Interaction,
+    discord::{commands::Interaction, incoming::original_name},
     files::{MemeLibrary, Parser},
     net::Http,
     textutil::discord_safe,
@@ -47,10 +47,11 @@ impl Edit {
             .as_str()
             .filter(|u| u.starts_with("https://"))
             .ok_or_else(|| reply("图片地址无效。"))?;
+        let original = original_name(a).unwrap_or_default();
         let name = i.options["名字"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| Path::new(a["filename"].as_str()?).file_stem()?.to_str())
+            .or_else(|| Path::new(&original).file_stem()?.to_str())
             .unwrap_or("")
             .to_owned();
         Ok(Self::Upload {

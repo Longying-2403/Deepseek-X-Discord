@@ -27,6 +27,7 @@
 - **连通频道**：连通之前会说明，只读频道里的发言也会进共用的记录。连通、断开时能看到哪些频道没收到说明、为什么。
 - **看图和扫描件**：手机竖着拍的照片先转正再看，以前可能是横着的。扫描版 PDF 整页画出来看，分成几条存的不会只看到一条，黑白扫描的不会变成全黑。文字转成了图形的 PDF 以前说读不了，现在也能看。
 - **老编码的文本**：不是 UTF-8 的文件认得更准，尤其是只有几个字的中文、日文、韩文，还有俄文、波兰文、土耳其文和西班牙文。
+- **中文文件名**：Discord 会把名字里的中文去掉，或者整个换成一串乱码，以前它看到的就是那样。现在用原来的名字，说“看看那个购物清单”它知道是哪个文件。上传表情包不填名字时也一样。
 
 **和 3.1.0 不一样的地方**
 
@@ -52,7 +53,7 @@
 - 原来由 Python 版现算的对照结果，存进了 `rust/tests/reference`。有意改了提示词或格式时，设上 `DSBOT_UPDATE_REFERENCE=1` 跑一遍测试就能更新。
 - 版本号只写在 `rust/Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。`tools/rust_migration.py` 改名叫 `tools/snapshot.py`，环境变量 `DSBOT_TEST_PYTHON` 改名叫 `DSBOT_PYTHON`。
 - README 重写，原来那份详细的说明搬到[使用手册](docs/guide.md)，升级和备份单独写成 [DEPLOYMENT.md](DEPLOYMENT.md)。
-- 测试共 737 个 Rust 的、166 个 Python 的。真实电脑上开关程序还没有试过。
+- 测试共 740 个 Rust 的、166 个 Python 的。真实电脑上开关程序还没有试过。
 
 ### English
 
@@ -73,6 +74,7 @@
 - **Linked channels**: the preview explains that messages from read-only channels still enter the shared history, and linking or unlinking reports which channels didn't get the notice and why.
 - **Photos and scans**: photos taken with the phone held upright are turned the right way up before the model sees them. Scanned PDFs are now drawn page by page, so a scan stored in strips no longer shows a single strip and black-and-white scans no longer turn solid black. PDFs whose text was converted to outlines used to be refused and can now be viewed.
 - **Text files in old encodings**: files that aren't UTF-8 are recognised more reliably, above all very short Chinese, Japanese and Korean ones, and Russian, Polish, Turkish and Spanish.
+- **Chinese file names**: Discord drops Chinese characters from file names or replaces the whole name with a random string, and that is what the bot used to see. It now uses the original name, so “look at the shopping list” finds the right file. Server memes uploaded without a name benefit too.
 
 **Different from 3.1.0**
 
@@ -98,7 +100,7 @@
 - Results that the tests used to compute with the Python edition are now stored in `rust/tests/reference`. After an intended change to prompts or formats, run the tests once with `DSBOT_UPDATE_REFERENCE=1` to update them.
 - The version number lives in `rust/Cargo.toml` only. `DSBOT_APP_ID` is optional and only checked when set. `tools/rust_migration.py` is now `tools/snapshot.py`, and the environment variable `DSBOT_TEST_PYTHON` is now `DSBOT_PYTHON`.
 - The README is new. The detailed manual moved to [docs/guide.md](docs/guide.md), and upgrades and backups have their own page, [DEPLOYMENT.md](DEPLOYMENT.md).
-- There are 737 Rust tests and 166 Python tests. Opening and closing programs on a real computer hasn't been tried yet.
+- There are 740 Rust tests and 166 Python tests. Opening and closing programs on a real computer hasn't been tried yet.
 
 ## [3.1.0] - 2026-12-11
 

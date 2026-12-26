@@ -148,6 +148,42 @@ fn only_discord_cdn_links_are_eligible_and_embeds_do_not_inject_readable_links()
     assert_eq!(m.images.last().unwrap().file.filename, "p.jpg");
 }
 
+/// 中文名字会被 Discord 改掉，要用原来的，不然它说不出是哪个文件，也对不上“看看那个购物清单”。
+#[test]
+fn attachments_keep_the_names_people_gave_them() {
+    let http = HttpClient::new().unwrap();
+    let ctx = Context {
+        http: &http,
+        bot_id: 999,
+        own_ids: &HashSet::new(),
+        parent: None,
+        category: None,
+        aliases: &[],
+        dm_guild: None,
+    };
+    let body = json!({"id":5,"channel_id":1,"guild_id":1,"author":{"id":7},"content":"",
+        "attachments":[
+            {"filename":"fc89a7bd9b7da3a3.pdf","title":"扫描的通知"},
+            {"filename":"-GBK.txt","title":"购物清单-GBK"},
+            {"filename":"main.rs"},
+            {"filename":"notes.TXT","title":"notes.txt"},
+            {"filename":"Dockerfile","title":""},
+            {"filename":"3f95c1a15c67fb9f.jpg","title":"竖着拍的菜单","content_type":"image/jpeg"}]});
+    let m = convert(&body, &ctx).unwrap();
+    let names: Vec<_> = m.files.iter().map(|f| f.filename.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "扫描的通知.pdf",
+            "购物清单-GBK.txt",
+            "main.rs",
+            "notes.txt",
+            "Dockerfile"
+        ]
+    );
+    assert_eq!(m.images[0].file.filename, "竖着拍的菜单.jpg");
+}
+
 #[test]
 fn public_requires_confirmed_permission_and_parent() {
     let mut g = guild();

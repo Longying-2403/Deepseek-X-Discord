@@ -27,27 +27,42 @@ fn media_url(v: &Value) -> Option<&str> {
     name(v).filter(|url| url.starts_with("https://") && check_url(url, Some(CDN)).is_ok())
 }
 
+/// 报的大小只用来决定下不下载，不当下载的上限：带拍摄信息的照片，Discord 会重新存一遍，
+/// 下载到的常比报的大好几倍。
+fn download_cap(size: u64) -> Option<usize> {
+    (size <= MAX_RAW_BYTES as u64).then_some(MAX_RAW_BYTES)
+}
+
 /// 保留签名链接在下载闭包内。只对已经通过校验的 CDN 地址创建入口，实际连接也逐跳检查。
 fn fetcher(http: &HttpClient, url: &str, size: u64) -> Option<AttachmentFetch> {
-    let cap = if size == 0 {
-        MAX_RAW_BYTES
-    } else {
-        usize::try_from(size).ok().filter(|&n| n <= MAX_RAW_BYTES)?
-    };
+    let cap = download_cap(size)?;
     let url = url.to_owned();
     let http = http.clone();
     Some(Arc::new(move || {
         let url = url.clone();
         let http = http.clone();
         Box::pin(async move {
-            let (bytes, _) = http.patient().fetch(&url, cap, Some(CDN)).await?;
+            let got = http.patient().fetch(&url, cap, Some(CDN)).await;
+            let (bytes, _) = got.inspect_err(|e| crate::info!("有一个附件没下载成：{e}"))?;
             Ok(bytes)
         })
     }))
 }
 
+/// 附件原来的名字。名字里有中文这类字时，Discord 会从 filename 里去掉，全是这类字的换成一串乱码，
+/// 原名另外放在 title 里，不带扩展名。
+pub(in crate::discord) fn original_name(att: &Value) -> Option<String> {
+    let stored = name(&att["filename"])?;
+    let Some(title) = name(&att["title"]) else {
+        return Some(stored.to_owned());
+    };
+    let ext = stored.rfind('.').map_or("", |i| &stored[i..]);
+    let complete = title.to_lowercase().ends_with(&ext.to_lowercase());
+    Some(format!("{title}{}", if complete { "" } else { ext }))
+}
+
 fn attachment(m: &mut IncomingMessage, att: &Value, http: &HttpClient) {
-    let Some(filename) = name(&att["filename"]) else {
+    let Some(filename) = original_name(att) else {
         return;
     };
     let size = number(&att["size"]).unwrap_or(0);
@@ -69,7 +84,7 @@ fn attachment(m: &mut IncomingMessage, att: &Value, http: &HttpClient) {
         .and_then(|url| fetcher(http, url, size));
     let file = FileAttachment {
         id: id(&att["id"]),
-        filename: filename.to_owned(),
+        filename,
         content_type,
         size,
         fetch,
@@ -251,5 +266,19 @@ pub(super) fn append(
                 ..Default::default()
             },
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 在真实的 Discord 里试出来的：181 KB 的照片，下载到的有 542 KB。
+    #[test]
+    fn the_reported_size_is_not_a_download_limit() {
+        for size in [0, 1, 181_278, MAX_RAW_BYTES as u64] {
+            assert_eq!(download_cap(size), Some(MAX_RAW_BYTES));
+        }
+        assert_eq!(download_cap(MAX_RAW_BYTES as u64 + 1), None);
     }
 }
