@@ -29,7 +29,15 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 **点歌**的测试用的是本机的假 B 站和假语音服务器。怀疑 B 站改版了，就真的去试一次：`cargo test --manifest-path rust/Cargo.toml --lib real_bilibili -- --ignored --nocapture`。接口都在 [music/bili.rs](rust/src/music/bili.rs)。
 
-**桌面小程序**（[desktop_agent](desktop_agent/)）是 Python 写的，改它才需要 Python 3.11 以上。`pip install -r desktop_agent/requirements.txt`，再跑 `python -m unittest discover -s tests`。设上环境变量 `DSBOT_PYTHON="$(command -v python)"`，`cargo test` 会和它真的连一次，不设就跳过。
+**桌面小程序**（[desktop_agent](desktop_agent/)）是单独的一个项目，给 Windows 用。签名的代码和 bot 是同一份：[signing.rs](rust/src/desktop/signing.rs)。
+
+```bash
+cd desktop_agent
+cargo test             # 在 Windows 上会真的打开、关掉一个小窗口
+cargo build --release  # 编译出 target/release/dsbot-desktop.exe
+```
+
+设上环境变量 `DSBOT_DESKTOP`，填编译好的小程序的完整路径，主程序的 `cargo test` 会和它真的连一次，不设就跳过。每次推送，GitHub 上的自动检查也会编译一个，在那次运行页面下方的 `dsbot-desktop` 里，发布新版本时把它附上。
 
 **参考结果。** [rust/tests/reference](rust/tests/reference/) 里存着几百个样例：给定同样的消息，它该发出什么请求、说什么、记下什么。改动让结果变了，测试会指出第一处不同。确认就是想要的，设上 `DSBOT_UPDATE_REFERENCE=1` 再跑一遍 `cargo test` 重写它们，用 `git diff` 看过再提交。
 
@@ -76,7 +84,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 - 新增可调参数：在 [config/specs.rs](rust/src/config/specs.rs) 加一项，同步更新 [config.toml](config.toml) 和[使用手册](docs/guide.md#参数说明)的参数表。管理员能调的，命令菜单 [commands/schema.json](rust/src/discord/commands/schema.json) 里也要加，漏了测试会提醒。
 - 新增或修改斜杠命令：改 `commands/schema.json`。有几种做法时（查看、添加、删除……）做成子命令，不要用“操作”一栏再加几个选填的栏，必填的栏 Discord 才拦得住。文档里提到命令时把写法写全，写错了测试会提醒。
 - 给模型看的标记（比如 `#12 名字：内容`、`〔@你〕`）读历史时还会被解析回来。改 [render](rust/src/render/) 里的标记，提示词里的说明要一起改。
-- 发新版：改 [rust/Cargo.toml](rust/Cargo.toml) 的版本号（`Cargo.lock` 跟着变），在 [CHANGELOG.md](CHANGELOG.md) 最上面写这一版改了什么，再把给群友看的几句话写进 [announce.rs](rust/src/discord/announce.rs) 的 `NOTES`。
+- 发新版：改 [rust/Cargo.toml](rust/Cargo.toml) 的版本号（`Cargo.lock` 跟着变），桌面小程序有改动的，[它的](desktop_agent/Cargo.toml)也改；在 [CHANGELOG.md](CHANGELOG.md) 最上面写这一版改了什么，再把给群友看的几句话写进 [announce.rs](rust/src/discord/announce.rs) 的 `NOTES`。
 
 ## 几个分支
 

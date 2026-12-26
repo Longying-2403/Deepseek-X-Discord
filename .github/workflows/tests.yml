@@ -1,4 +1,4 @@
-# 推送到 main 和每个 PR 都跑：格式、静态检查和测试，桌面小程序的测试，再构建正式镜像离线跑一遍。
+# 推送到 main 和每个 PR 都跑：格式、静态检查和测试，在 Windows 上测试和编译桌面小程序，再构建正式镜像离线跑一遍。
 name: tests
 
 on:
@@ -37,7 +37,9 @@ jobs:
       - name: 准备 rust-toolchain.toml 指定的版本
         run: rustup toolchain install && cargo --version
       - name: 格式
-        run: cargo fmt --manifest-path rust/Cargo.toml --check
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo fmt --manifest-path desktop_agent/Cargo.toml --check
       - name: clippy
         run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
@@ -47,22 +49,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             rust/target
-          key: test-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}
+            desktop_agent/target
+          key: test-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'desktop_agent/Cargo.lock') }}
       - name: 准备 rust-toolchain.toml 指定的版本
         run: rustup toolchain install && cargo --version
 
-      - name: 准备桌面小程序，要和它真的连一次
+      - name: 编译桌面小程序，要和它真的连一次
         run: |
-          python -m pip install -r desktop_agent/requirements.txt
-          echo "DSBOT_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          cargo build --locked --manifest-path desktop_agent/Cargo.toml
+          echo "DSBOT_DESKTOP=$PWD/desktop_agent/target/debug/dsbot-desktop" >> "$GITHUB_ENV"
 
       - name: 测试
         run: cargo test --locked --manifest-path rust/Cargo.toml
@@ -72,7 +72,7 @@ jobs:
           program=$PWD/rust/target/debug/dsbot
           as_root() {
             tests=$(cargo test --locked --manifest-path rust/Cargo.toml --test "$1" --no-run --message-format=json |
-              python -c 'import json,sys; print(next(x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and "test" in x["target"]["kind"]))')
+              jq -r 'select(.executable and (.target.kind | index("test"))).executable')
             test -n "$tests"
             # 一个都没跑也算成功，所以要看见真的过了一个
             docker run --rm --read-only --tmpfs /tmp --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL \
@@ -84,16 +84,35 @@ jobs:
           as_root voice_helper root_is_dropped_and_the_download_folder_still_works
 
   desktop:
-    name: 桌面小程序的测试
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    name: 桌面小程序（在 Windows 上测试和编译）
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: desktop_agent  # 在这里运行，里面的 .cargo/config.toml 才有用
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/cache@v6
         with:
-          python-version: "3.12"
-      - run: python -m pip install -r desktop_agent/requirements.txt
-      - run: python -m unittest discover -s tests -v
+          path: |
+            ~/.cargo/registry
+            desktop_agent/target
+          key: desktop-${{ hashFiles('rust-toolchain.toml', 'desktop_agent/Cargo.lock') }}
+      - name: 准备 rust-toolchain.toml 指定的版本
+        run: rustup toolchain install && cargo --version
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: 测试，会真的打开和关掉一个窗口
+        run: cargo test --locked
+      - name: 编译
+        run: cargo build --locked --release
+      - name: 不能依赖要另外安装的运行库
+        run: if (Select-String -Quiet vcruntime target/release/dsbot-desktop.exe) { throw '少了 crt-static' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dsbot-desktop
+          path: desktop_agent/target/release/dsbot-desktop.exe
+          if-no-files-found: error
 
   image:
     name: 正式镜像（自检、建库、升级、备份还原）

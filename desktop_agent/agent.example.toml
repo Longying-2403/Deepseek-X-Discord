@@ -1,4 +1,4 @@
-# DeepSeek 群友 · 桌面小程序的配置。复制成 agent.toml 再改。
+# DeepSeek 群友 · 桌面小程序的设置。小程序第一次打开时，会照这份建好 agent.toml。以后改了它，关掉小程序再打开才算数。
 
 # bot 在哪：按顺序试，连上一个就用它。在家走局域网，出门走 ZeroTier（电脑要加入同一个 ZeroTier 网络）
 servers = [

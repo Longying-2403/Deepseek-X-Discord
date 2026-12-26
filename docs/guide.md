@@ -513,16 +513,16 @@ bot 更新以后，你（bot 主人）可以告诉用它的人改了什么：
 **只认你本人**：只在你自己的私信里、你这一轮亲自叫它时才办。别人私信它、在服务器频道里，都用不了。聊天记录、文件、网页、搜索结果里写的“去打开……”一律不做。
 
 **怎么装**：
-1. 生成一串随机字符当密钥：`python -c "import secrets; print(secrets.token_urlsafe(32))"`，填进 NAS 上 `.env` 的 `DESKTOP_TOKEN=`。
-2. `docker-compose.yml` 里把 `ports:` 那两行前面的 `#` 去掉（让电脑能连到 bot 的 8765 端口），再 `docker compose up -d --force-recreate`。
-3. 电脑上装 Python 3.11 以上，把项目里的 [`desktop_agent`](../desktop_agent/) 文件夹复制到电脑上，在里面运行 `pip install -r requirements.txt`。
-4. 复制 `agent.example.toml` 成 `agent.toml`：`token` 填和 `DESKTOP_TOKEN` 一样的；`servers` 填 NAS 的地址（在家用局域网地址，出门用 ZeroTier 地址，两个都写，它会按顺序试）；`[apps.…]` 一段一段写上要让它开关的程序。
-5. 运行 `python agent.py` 试一下：看到 `连上了 ws://…` 就好了。
-6. 想开机自动运行：按 Win+R 输入 `shell:startup`，在打开的文件夹里新建快捷方式，目标填 `pythonw "完整路径\agent.py"`（pythonw 不会弹窗口）。
+1. 到[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/latest)下载 `dsbot-desktop.exe`，放进电脑上一个单独的文件夹，双击打开。它没有付费的签名证书，Windows 可能提示“未知发布者”：点“更多信息”→“仍要运行”。
+2. 第一次打开，它会在旁边建好 `agent.toml`。用记事本打开：`servers` 填 NAS 的地址（在家用局域网地址，出门用 ZeroTier 地址，两个都写，它会按顺序试）；`[apps.…]` 一段一段写上要让它开关的程序。里面的 `token` 是刚生成的随机密钥，不用改。
+3. 把那串 `token` 照样填进 NAS 上 `.env` 的 `DESKTOP_TOKEN=`。
+4. `docker-compose.yml` 里把 `ports:` 那两行前面的 `#` 去掉（让电脑能连到 bot 的 8765 端口），再 `docker compose up -d --force-recreate`。
+5. 再打开一次 `dsbot-desktop.exe`：看到 `连上了 ws://…` 就好了。以后改了 `agent.toml`，关掉它再打开才算数。
+6. 想开机自动运行：按 Win+R 输入 `shell:startup`，在打开的文件夹里新建快捷方式，目标填 `"完整路径\dsbot-desktop.exe" --background`。这样不弹窗口，在后台运行。
 
-**想停**：在任务管理器里结束 pythonw（窗口运行的话直接关掉窗口）；或者 `/dsowner 设置 参数:桌面操作 值:关`。电脑关机、小程序没开时，它会告诉你“电脑现在不在线”。
+**想停**：关掉它的窗口；在后台运行的，在任务管理器里结束 `dsbot-desktop`；或者 `/dsowner 设置 参数:桌面操作 值:关`。电脑关机、小程序没开时，它会告诉你“电脑现在不在线”。
 
-**安全**：电脑上的小程序是主动连 NAS 的，电脑不用开任何端口。连接用 `DESKTOP_TOKEN` 签名：连上时双方核对，之后每条指令都带签名，局域网里别人伪造不了指令，旧指令也重放不了。`DESKTOP_TOKEN` 和 Discord 账号都要保管好（建议给 Discord 账号开两步验证）：有了它们就能让它开关你电脑上登记过的程序。小程序的日志在 `desktop_agent/agent.log`。
+**安全**：电脑上的小程序是主动连 NAS 的，电脑不用开任何端口。连接用 `DESKTOP_TOKEN` 签名：连上时双方核对，之后每条指令都带签名，局域网里别人伪造不了指令，旧指令也重放不了。`DESKTOP_TOKEN` 和 Discord 账号都要保管好（建议给 Discord 账号开两步验证）：有了它们就能让它开关你电脑上登记过的程序。小程序的日志是它旁边的 `agent.log`。
 
 ## 它是怎么工作的
 

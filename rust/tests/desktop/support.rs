@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-const TOKEN: &str = "tttttttttttttttttttttttttttttttt";
+pub const TOKEN: &str = "tttttttttttttttttttttttttttttttt";
 const LIMIT: Duration = Duration::from_secs(5);
 pub type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -55,12 +55,12 @@ impl Server {
     }
     pub async fn connect(&self, apps: Value) -> (Client, String) {
         let (mut ws, nonce) = self.handshake().await;
-        write(
-            &mut ws,
-            json!({"type":"auth","mac":sign(&format!("auth\n{nonce}")),"apps":apps}),
-        )
-        .await;
-        assert_eq!(read(&mut ws).await, json!({"type":"ready"}));
+        let mac = sign(&format!("auth\n{nonce}"));
+        let auth = json!({"type":"auth","mac":mac,"nonce":"小程序出的","apps":apps});
+        write(&mut ws, auth.clone()).await;
+        // bot 也要证明自己，签的是刚才那一整段
+        let ready = json!({"type":"ready","mac":sign(&format!("ready\n{auth}"))});
+        assert_eq!(read(&mut ws).await, ready);
         assert!(self.hub.online());
         (ws, nonce)
     }

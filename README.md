@@ -139,8 +139,8 @@ docker compose logs --tail 50 -f dsbot
 | 位置 | 是什么 |
 | --- | --- |
 | [rust/src](rust/src/) | 主程序。从 [main.rs](rust/src/main.rs) 看起：[discord](rust/src/discord/) 收发消息和处理命令，[engine](rust/src/engine/) 决定什么时候说话、怎么办事，[store](rust/src/store/) 存聊天记录、记忆和花费，[files](rust/src/files/) 读附件，[music](rust/src/music/) 和 [voice](rust/src/voice/) 点歌，[prompts](rust/src/prompts/templates.rs) 是给模型看的规则 |
-| [desktop_agent](desktop_agent/) | 桌面操作用的小程序，用 Python 写的，放在你自己的电脑上运行 |
-| [rust/tests](rust/tests/)、[tests](tests/) | 测试。不连 Discord，也不用密钥 |
+| [desktop_agent](desktop_agent/) | 桌面操作用的小程序，单独编译成一个 exe，放在你自己的电脑上运行 |
+| [rust/tests](rust/tests/) | 测试。不连 Discord，也不用密钥 |
 
 怎么在本地跑测试、改代码要注意什么，见 [CONTRIBUTING.md](CONTRIBUTING.md)。打算做的事记在 [TODO.md](TODO.md)。
 

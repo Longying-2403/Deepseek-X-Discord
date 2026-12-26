@@ -1,0 +1,3 @@
+# 发给别人的 exe 要自带运行库，别的电脑上不一定装了
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -209,72 +209,57 @@ async fn cancelled_request_ignores_late_result_and_keeps_session() {
     );
 }
 
-/// 可选的跨语言实测。使用真实的 Python WebSocket 客户端，但用回显函数代替系统操作。
+/// 和真的小程序连一次。`DSBOT_DESKTOP` 是编译好的小程序，没设就跳过。
+/// 登记的程序只是一条往临时文件夹里写字的命令。
+#[cfg(unix)]
 #[tokio::test]
-async fn python_agent_interoperates_without_opening_real_programs() {
-    let Some(python) = std::env::var_os("DSBOT_PYTHON") else {
+async fn the_real_helper_does_only_what_is_listed() {
+    let Some(helper) = std::env::var_os("DSBOT_DESKTOP") else {
         return;
     };
     let server = Server::start().await;
-    let client = r#"
-import asyncio, importlib.util, os, sys
-if importlib.util.find_spec("aiohttp") is None:
-    sys.exit(77)
-sys.path.insert(0, os.getcwd())
-from desktop_agent.agent import AppEntry, Config, serve
-
-class Echo:
-    def do(self, op, target):
-        return (op == "open", f"模拟 {op} {target}")
-
-app = AppEntry("demo", "桌面测试", aliases=["示例"])
-cfg = Config([sys.argv[1]], "t" * 32, {"demo": app})
-asyncio.run(serve(cfg, Echo(), once=True))
-"#;
-    let mut command = tokio::process::Command::new(python);
-    command
-        .env_clear()
-        .args(["-I", "-B", "-X", "utf8", "-c", client, &server.url])
-        .current_dir(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap(),
-        )
-        .kill_on_drop(true);
-    for key in ["PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    let mut child = command.spawn().unwrap();
-    let ready = timeout(Duration::from_secs(15), async {
+    let folder = tempfile::tempdir().unwrap();
+    let config = folder.path().join("agent.toml");
+    let written = folder.path().join("打开过");
+    let text = format!(
+        r#"servers = ["ws://127.0.0.1:1/desktop", "{}"]
+token = "{}"
+[apps.demo]
+name = "桌面测试"
+aliases = ["示例"]
+open = "/bin/sh"
+args = ["-c", 'printf "%s" "$1" > "$0"', "{}", "$(不会执行)"]
+"#,
+        server.url,
+        support::TOKEN,
+        written.display(),
+    );
+    std::fs::write(&config, text).unwrap();
+    let mut helper = tokio::process::Command::new(helper);
+    let helper = helper.arg("--background").arg(&config).kill_on_drop(true);
+    let _helper = helper.spawn().unwrap();
+    timeout(Duration::from_secs(15), async {
         while !server.hub.online() {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert_eq!(status.code(), Some(77));
-                return false;
-            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        true
     })
     .await
     .unwrap();
-    if !ready {
-        return;
-    }
-    assert_eq!(server.hub.resolve("示例").as_deref(), Some("demo"));
-    for op in ["open", "close"] {
-        assert_eq!(
-            server.hub.run(op, "demo").await,
-            (op == "open", format!("模拟 {op} demo"))
-        );
-    }
-    server.server.abort();
-    assert!(
-        timeout(LIMIT, child.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
+    let key = server.hub.resolve("示例").unwrap();
+    assert_eq!(key, "demo");
+    let hub = &server.hub;
+    let opened = hub.run("open", &key).await;
+    assert_eq!(opened, (true, "打开了「桌面测试」".into()));
+    timeout(LIMIT, async {
+        while std::fs::read_to_string(&written).ok().as_deref() != Some("$(不会执行)") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let closed = hub.run("close", &key).await;
+    assert_eq!(closed, (false, "「桌面测试」没登记进程名，不能关".into()));
+    // 只有 Windows 上才打得开
+    let visited = hub.run("url", "https://example.com").await;
+    assert_eq!(visited, (false, "系统浏览器未能打开这个网址".into()));
 }

@@ -14,6 +14,7 @@
 
 - **几条线合在一起**：3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的一次回 1～5 条和 3.0.7 的长回复修复，这一版都有。
 - **接着聊的时候让它办事**：开了主动发言时，它答过话会接着留意这场聊天。以前没 @ 它、接着说“放首歌”“半小时后提醒我”，它其实办不了，却可能回一句“点好了”。现在当成叫了它，真的去点歌、设提醒、记长期记忆或看文件，几个人一起说也各算各的。旁边还有别人说话、分不清是谁要的，就不办，也不会说办好了。改人设、改人设卡、取消提醒和操作电脑仍要明确叫它。
+- **操作电脑的小程序不用装 Python 了**：换成一个 `dsbot-desktop.exe`，双击就能用，`agent.toml` 的写法不变。连上时也会核对对方真的是你的 bot，有人录下以前的连接再放一遍，骗不了它。
 
 **修复**
 
@@ -45,18 +46,20 @@
 - `.env`、`config.toml` 和 `data/` 留自己原来的，不用改。`docker-compose.yml` 要换成新的。`config.toml` 里的 `shared_cards` 别被仓库的覆盖，值变了会合并或拆开所有人的人设卡。
 - 数据库在第一次启动时自动升级。
 - system prompt 有几处小改动，升级后第一轮对话的缓存会重新建立。
+- 用桌面操作的：旧的 Python 小程序照样能连，不急着换。要换就先更新 bot，再把 `dsbot-desktop.exe` 放进原来那个文件夹，`agent.toml` 接着用；先停掉旧的 `pythonw`，开机启动的快捷方式也要改（见[操作你的电脑](docs/guide.md#操作你的电脑)）。
 - 英文版没有更新，还是 v2.0.0（Python）。
 
 **开发**
 
-- `main` 从这一版起全部是 Rust，`dsbot/` 和 `requirements.txt` 都没有了，镜像里也不再带 Python 和 ffmpeg。只有放在自己电脑上的桌面小程序还是 Python。
+- `main` 从这一版起全部是 Rust，`dsbot/` 和 `requirements.txt` 都没有了，镜像里也不再带 Python 和 ffmpeg。
+- 桌面小程序在 `desktop_agent` 里单独编译，每次推送都在 Windows 上测试和编译一遍。和 bot 之间的签名两边用同一份代码。
 - 读附件和点歌都在子进程里：主程序用 `--decode`、`--voice` 再开一个自己，换成 `nobody` 用户运行，拿不到密钥。读附件的还限制内存、CPU 和时间。
 - 编译要多装一个 CMake，语音编码用的 Opus 靠它编译。
 - 只有一份 `Dockerfile` 和一份 `docker-compose.yml`，直接 `docker compose up` 就是 Rust 版。容器的根目录只读，只留四项权限。
 - 原来由 Python 版现算的对照结果，存进了 `rust/tests/reference`。有意改了提示词或格式时，设上 `DSBOT_UPDATE_REFERENCE=1` 跑一遍测试就能更新。
-- 版本号只写在 `rust/Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。备份工具 `tools/rust_migration.py` 换成程序自带的 `--backup`、`--verify` 和 `--restore`，以前做的备份照样能核对和还原。环境变量 `DSBOT_TEST_PYTHON` 改名叫 `DSBOT_PYTHON`，只在测桌面小程序时用。
+- 版本号只写在 `rust/Cargo.toml` 里，桌面小程序的在它自己的 `Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。备份工具 `tools/rust_migration.py` 换成程序自带的 `--backup`、`--verify` 和 `--restore`，以前做的备份照样能核对和还原。测桌面小程序用的环境变量 `DSBOT_TEST_PYTHON` 换成 `DSBOT_DESKTOP`，填编译好的小程序在哪。
 - README 重写，原来那份详细的说明搬到[使用手册](docs/guide.md)，升级和备份单独写成 [DEPLOYMENT.md](DEPLOYMENT.md)。
-- 测试共 837 个 Rust 的，桌面小程序另有 4 个 Python 的。真实电脑上开关程序还没有试过。
+- 测试：主程序 839 个，桌面小程序 23 个，在 Windows 上会真的打开、关掉一个窗口。从 Discord 叫它开关电脑上的程序，还没有整条试过。
 
 ### English
 
@@ -64,6 +67,7 @@
 
 - **Several lines in one**: this version includes proactive link reading from 3.1.0, per-user DM prompts from 3.0.5, replies of one to five messages from 3.0.6 and the fix for cut-off long replies from 3.0.7.
 - **Asking for something mid-conversation**: with conversation starters on, the bot keeps following a chat after it has answered. If someone then said “play a song” or “remind me in half an hour” without mentioning it, the bot couldn't do it, yet it might claim it had. Such a request now counts as calling the bot, so it really plays the song, sets the reminder, saves the note or reads the file, and several people can ask at once. If others are talking too and it can't tell who asked, it doesn't act and doesn't claim it did. Changing the persona or a persona card, cancelling a reminder and controlling the owner's computer still need an explicit mention.
+- **The desktop helper no longer needs Python**: it is now a single `dsbot-desktop.exe` that starts with a double click and reads the same `agent.toml`. It also checks that it is really talking to your bot, so replaying a recorded connection doesn't fool it.
 
 **Fixed**
 
@@ -95,18 +99,20 @@
 - Keep your own `.env`, `config.toml` and `data/`; nothing in them needs changing. Take the new `docker-compose.yml`. Don't let the repository's `shared_cards` value replace yours, because a different value merges or splits everyone's persona cards.
 - The databases are upgraded automatically on the first start.
 - A few sentences of the system prompt changed, so the prompt cache is rebuilt on the first round.
+- If you use desktop control: the old Python helper still connects, so there is no rush. To switch, update the bot first, then put `dsbot-desktop.exe` into the same folder and keep your `agent.toml`; stop the old `pythonw` first and update the startup shortcut (see [操作你的电脑](docs/guide.md#操作你的电脑)).
 - The English edition wasn't updated and stays at v2.0.0 (Python).
 
 **Development**
 
-- `main` is entirely Rust from this version on. `dsbot/` and `requirements.txt` are gone, and the image no longer ships Python or ffmpeg. Only the desktop helper that runs on your own computer is still Python.
+- `main` is entirely Rust from this version on. `dsbot/` and `requirements.txt` are gone, and the image no longer ships Python or ffmpeg.
+- The desktop helper lives in `desktop_agent` as its own package, tested and built on Windows on every push. The bot and the helper compile the same signing code.
 - Attachments and music are handled in child processes: the bot starts itself again with `--decode` or `--voice` as the `nobody` user, without access to the keys. The one that reads attachments is also limited in memory, CPU and time.
 - Building needs CMake as well, for the Opus voice codec.
 - There is one `Dockerfile` and one `docker-compose.yml`, and a plain `docker compose up` runs the Rust version. The container's root filesystem is read-only and only four capabilities remain.
 - Results that the tests used to compute with the Python edition are now stored in `rust/tests/reference`. After an intended change to prompts or formats, run the tests once with `DSBOT_UPDATE_REFERENCE=1` to update them.
-- The version number lives in `rust/Cargo.toml` only. `DSBOT_APP_ID` is optional and only checked when set. The backup tool `tools/rust_migration.py` is now built in as `--backup`, `--verify` and `--restore`, and existing backups can still be verified and restored. The environment variable `DSBOT_TEST_PYTHON` is now `DSBOT_PYTHON` and is only used to test the desktop helper.
+- The version number lives in `rust/Cargo.toml` only; the desktop helper has its own `Cargo.toml`. `DSBOT_APP_ID` is optional and only checked when set. The backup tool `tools/rust_migration.py` is now built in as `--backup`, `--verify` and `--restore`, and existing backups can still be verified and restored. To test the desktop helper, set `DSBOT_DESKTOP` to the compiled program; it replaces `DSBOT_TEST_PYTHON`.
 - The README is new. The detailed manual moved to [docs/guide.md](docs/guide.md), and upgrades and backups have their own page, [DEPLOYMENT.md](DEPLOYMENT.md).
-- There are 837 Rust tests, plus 4 Python tests for the desktop helper. Opening and closing programs on a real computer hasn't been tried yet.
+- Tests: 839 for the bot and 23 for the desktop helper, which really opens and closes a window on Windows. Asking the bot in Discord to open and close programs hasn't been tried end to end yet.
 
 ## [3.1.0] - 2026-12-11
 

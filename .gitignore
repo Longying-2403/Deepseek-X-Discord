@@ -1,9 +1,7 @@
 .env
 data/
-__pycache__/
-*.pyc
-.venv/
 /rust/target/
+/desktop_agent/target/
 test-data/
 /snapshots/
 /data-rollback/

@@ -1,6 +1,7 @@
 //! 桌面小程序主动连接的 WebSocket 服务。引擎验证主人当轮私信，
 //! 此处只转发白名单内的操作，程序路径与参数始终留在小程序端。
 mod protocol;
+mod signing;
 
 use crate::textutil::is_space;
 use caseless::Caseless;
@@ -140,11 +141,8 @@ pub struct Hub(Arc<Shared>);
 
 impl Hub {
     pub fn new(token: &str) -> Self {
-        let token = token.trim_matches(is_space);
-        let key = (token.chars().count() >= 16)
-            .then(|| hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes()));
         Self(Arc::new(Shared {
-            key,
+            key: signing::key(token),
             state: Mutex::default(),
             serial: tokio::sync::Mutex::new(()),
         }))
