@@ -33,13 +33,15 @@ fn required(name: &str) -> Result<u64> {
         .ok_or_else(|| format!("请指定有效的 {name}").into())
 }
 
+/// 正式环境里是 /app，开发时是仓库的最外层。
+fn root() -> PathBuf {
+    let here = Path::new("config.toml").is_file();
+    let here = env::current_dir().ok().filter(|_| here);
+    here.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
 fn config(deployed: bool) -> Result<(AppConfig, Parser)> {
-    let root = if Path::new("dsbot/files.py").is_file() {
-        env::current_dir()?
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-    };
-    let path = root.join("config.toml");
+    let path = root().join("config.toml");
     if !path.is_file() {
         return Err("缺少 config.toml，请检查只读配置挂载".into());
     }
@@ -56,15 +58,14 @@ fn config(deployed: bool) -> Result<(AppConfig, Parser)> {
         cfg.bot.meme_dir = "test-data/memes".into();
         cfg.bot.server_meme_dir = "test-data/servers".into();
     }
-    let python = env::var_os("DSBOT_PYTHON").unwrap_or_else(|| "python".into());
     let parser = Parser::new(
         env::current_exe()?,
-        python,
-        root,
         Duration::try_from_secs_f64(cfg.engine.file_timeout_seconds)
             .map_err(|_| "config.toml 里 [engine] file_timeout_seconds 无效")?,
     );
-    parser.probe()?;
+    if parser.probe().is_none() {
+        return Err("读附件的子进程启动不了，请检查 dsbot 程序的权限，要让所有用户都能运行".into());
+    }
     Ok((cfg, parser))
 }
 
@@ -231,7 +232,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         if cfg.bot.music {
             let folder = env::temp_dir().join("dsbot-music-check");
             let (gateway, events) = (mpsc::channel(1).0, mpsc::channel(8));
-            match Voice::launch(1, parser.project(), &folder, gateway, events.0).await {
+            match Voice::launch(1, &root(), &folder, gateway, events.0).await {
                 Ok(_) => println!("点歌可以用，只能放 B站的"),
                 Err(why) => println!("点歌用不了：{why}"),
             }
@@ -321,7 +322,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
             return Err("演练时不连语音".into());
         }
         let cache = Path::new(if deployed { "data" } else { "test-data" }).join("music-cache");
-        Voice::launch(r.application, parser.project(), &cache, voice_tx, events).await
+        Voice::launch(r.application, &root(), &cache, voice_tx, events).await
     };
     let events = tx.clone();
     let mut rx = rx;

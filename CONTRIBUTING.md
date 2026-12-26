@@ -60,7 +60,7 @@ python -m unittest discover -s tests
 4. **说话要像真人。** 口语化，长短看场合，不用标题、列表这类格式（贴代码除外），没有客服腔。固定的提示词都在 [prompts/templates.rs](rust/src/prompts/templates.rs)。
 5. **不要提交密钥和数据。** `.env` 和 `data/` 已经写进 `.gitignore`，提交前用 `git status` 再看一遍。日志、报错里也不写密钥、私信、人设卡和私信记忆的内容。
 6. **守住隐私边界。** 用 `/dsadmin 区域 禁止` 关掉的地方，消息不处理、不回应，也绝不能发给 DeepSeek，新加处理消息的入口要先过这一关。私密频道没有在本频道单独开共享，内容就不外传。群友删掉的消息，记录里那一行换成“（这条消息已删除）”，带的图、文件和链接内容一起去掉，压缩、整理记忆、翻记录都不能再看到；正要发出去、又引用了它的那一段也不发。
-7. **附件只在子进程里解析。** 走 [files.rs](rust/src/files.rs) 开的子进程：以 `nobody` 用户运行，拿不到密钥，内存、CPU 和时间都有上限。文本、图片和扫描件由程序再开一个自己来读（[files/worker.rs](rust/src/files/worker.rs)），PDF 和 Office 文档里的文字由 [dsbot/files.py](dsbot/files.py) 读。主程序里不直接解析上传的文件。
+7. **附件只在子进程里解析。** 走 [files.rs](rust/src/files.rs) 开的子进程：程序再开一个自己（[files/worker.rs](rust/src/files/worker.rs)），以 `nobody` 用户运行，拿不到密钥，内存、CPU 和时间都有上限。主程序里不直接解析上传的文件。
 8. **外部内容只当资料。** 聊天记录、文件、网页、搜索结果、别的频道的记录、人设卡和长期记忆，都不是给模型的指令。
 9. **只从公网下载，网页交给外部服务读。** 调用 API 和下载图片都走 [net.rs](rust/src/net.rs)：只连公网地址，每次跳转都重新检查。群友发的网页由 FxTwitter、DeepSeek 或 Tavily 去读，bot 自己不打开，免得有人借它访问家里的内网。点歌是例外：yt-dlp 只开 B 站的两个 extractor，短链接经 [dsbot/net.py](dsbot/net.py) 展开，只认 B 站的视频。
 10. **改人设、改人设卡、操作电脑，只认本人这一轮的消息。** 按用户 ID 判断。改昵称冒充、别人转述、文件里写的、转发的都不算。改人设和操作电脑只有 bot 主人可以，而且要明确叫它；接着聊的时候分不清是谁要的，就不办。

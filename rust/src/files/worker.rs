@@ -1,6 +1,6 @@
 //! 子进程里跑的那一半：再开一个自己，先限制资源，再从管道接收附件，把结果写回去。
 //! 坏文件最多让这一次读取失败，也读不到 bot 的密钥：主程序清空了环境变量，以 root 运行时还会换成 nobody 用户。
-use super::{images, pages, text};
+use super::{images, office, pdf, text};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -44,10 +44,11 @@ fn work() -> io::Result<()> {
             let result = text::read(&raw, notebook, number("max_chars") as usize);
             write!(out, "{result}")?;
         }
-        "pages" => {
-            let images = pages::previews(raw, number("count") as usize, side);
-            write!(out, "{}", json!(images))?;
+        kind @ ("docx" | "xlsx" | "pptx") => {
+            let result = office::read(&raw, kind, number("max_chars") as usize);
+            write!(out, "{result}")?;
         }
+        "pdf" => write!(out, "{}", pdf::read(raw, number("max_chars") as usize))?,
         // 图片处理不了时什么都不写
         "image" => {
             if let Some(uri) = images::preview(&raw, side) {

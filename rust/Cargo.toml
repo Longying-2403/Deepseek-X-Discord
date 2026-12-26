@@ -15,13 +15,16 @@ fast_image_resize = "6"
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jpeg-encoder = "0.7"
+quick-xml = "0.43"
 rand = "0.9"
 regex = "1"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "system-proxy", "multipart"] }
+roxmltree = "0.21"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+skrifa = "0.50"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time", "macros", "net", "io-util", "sync", "signal", "process"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
@@ -29,6 +32,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 toml = { version = "0.9", features = ["preserve_order"] }
 unicode-normalization = "0.1"
 url = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

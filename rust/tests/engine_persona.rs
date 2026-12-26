@@ -397,7 +397,7 @@ impl Http for Offline {
 async fn after_reading_a_file_it_can_still_change_the_persona_once() -> Test {
     let f = Fixture::new()?;
     let limit = std::time::Duration::from_secs(30);
-    let parser = Parser::new(env!("CARGO_BIN_EXE_dsbot"), "python", ".", limit);
+    let parser = Parser::new(env!("CARGO_BIN_EXE_dsbot"), limit);
     let svc = Services::new(&Offline, &f.cfg, &parser, "test", None);
     let mut e = f.engine()?.with_tools(&svc);
     let mut card = msg(500, 11, "");

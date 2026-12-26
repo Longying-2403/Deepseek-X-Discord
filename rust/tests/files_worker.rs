@@ -1,5 +1,4 @@
-//! 真的开子进程读附件。文本、图片和扫描件用不着 Python，读 PDF 和 Office 文档的几个用例要设置 DSBOT_PYTHON，
-//! 指向装有运行依赖的解释器，不设就跳过。
+//! 真的开子进程读附件：分类、大小、超时、降权。各种格式怎么读，在 rust/src/files 里测。
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dsbot::{
     files::{
@@ -9,8 +8,6 @@ use dsbot::{
 };
 use image::{Frame, Rgba, RgbaImage, codecs::gif::GifEncoder, codecs::png::PngEncoder};
 use std::{
-    path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -33,31 +30,8 @@ startxref
 %%EOF
 ";
 
-fn project() -> PathBuf {
-    std::env::var_os("DSBOT_TEST_PROJECT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
-}
-fn python() -> Option<PathBuf> {
-    std::env::var_os("DSBOT_PYTHON").map(PathBuf::from)
-}
 fn parser() -> Parser {
-    let python = python().unwrap_or("python".into());
-    Parser::new(PROGRAM, python, project(), Duration::from_secs(30))
-}
-fn fixture(code: &str) -> Vec<u8> {
-    let result = Command::new(python().unwrap())
-        .args(["-I", "-B", "-X", "utf8", "-c", code])
-        .current_dir(project())
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(!result.stdout.is_empty());
-    result.stdout
+    Parser::new(PROGRAM, Duration::from_secs(30))
 }
 
 #[test]
@@ -134,12 +108,10 @@ async fn failed_download_and_oversized_attachments_are_not_parsed() {
     assert_eq!(p.attachment(&file, 20, 400).await.error, "拿不到这个文件");
 }
 
-/// 子进程起不来时不在主程序里读，也说得出该检查什么。
+/// 子进程起不来时不在主程序里读。
 #[test]
 fn no_fallback_to_parent_even_for_text() {
-    let missing = project().join("no-such-program");
-    let limit = Duration::from_secs(20);
-    let parser = Parser::new(&missing, &missing, project(), limit);
+    let parser = Parser::new("no-such-program", Duration::from_secs(20));
     for name in ["text.py", "file.docx"] {
         let got = parser.read_file(b"must not parse", name, None, 1000);
         assert!(got.transient && got.text.is_empty(), "{name}");
@@ -150,40 +122,27 @@ fn no_fallback_to_parent_even_for_text() {
             .read_file(b"ignored", "movie.mp4", None, 100)
             .transient
     );
-    assert!(parser.probe().unwrap_err().contains("dsbot 程序的权限"));
-    let parser = Parser::new(PROGRAM, &missing, project(), limit);
-    assert!(parser.probe().unwrap_err().contains("DSBOT_PYTHON"));
+    assert!(parser.probe().is_none());
 }
 
 #[test]
-fn root_is_dropped_and_workers_can_read() {
-    let must_drop = std::env::var_os("DSBOT_TEST_ROOT").is_some();
-    let p = parser();
-    let text = p.read_file("子进程里读的".as_bytes(), "text.txt", None, 4096);
-    assert_eq!(text.text, "子进程里读的");
-    if python().is_none() {
-        assert!(!must_drop);
-        return;
-    }
-    let probes = p.probe().expect("两种子进程都要读得到代码和依赖");
-    assert_eq!(probes[1]["isolated"], true);
-    for probe in probes {
-        if cfg!(not(target_os = "linux")) {
-            continue;
-        }
+fn root_is_dropped_and_the_worker_can_read() {
+    let probe = parser().probe().expect("子进程起不来");
+    if cfg!(target_os = "linux") {
         assert_eq!(probe["clean_env"], true);
         assert_ne!(probe["uid"], 0);
         assert!(probe["memory_bytes"].as_u64().unwrap() <= 1024 * 1024 * 1024);
         assert!(probe["cpu_seconds"].as_u64().unwrap() <= 60);
         assert_eq!(probe["core_bytes"], 0);
-        if must_drop {
+        // 真的以 root 运行时，才看得出有没有换成 nobody
+        if std::env::var_os("DSBOT_TEST_ROOT").is_some() {
             assert_eq!(probe["uid"], 65534);
             assert_eq!(probe["gid"], 65534);
             assert_eq!(probe["groups"], serde_json::json!([]));
         }
     }
-    let scan = p.read_file(SCAN.as_bytes(), "scan.pdf", None, 4096);
-    assert_eq!(scan.images.len(), 1);
+    let text = parser().read_file("子进程里读的".as_bytes(), "text.txt", None, 4096);
+    assert_eq!(text.text, "子进程里读的");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -208,34 +167,46 @@ async fn large_text_and_odd_names_go_through_the_pipe() {
 
 #[test]
 fn timeout_covers_a_blocked_pipe_and_reaps_the_child() {
-    let python = python().unwrap_or("python".into());
-    let timed = Parser::new(PROGRAM, python, project(), Duration::from_millis(1));
-    for name in ["big.txt", "big.pdf"] {
-        let start = Instant::now();
-        let got = timed.read_file(&vec![b'a'; 4 * 1024 * 1024], name, None, 999);
-        // 没装 Python 时，读 PDF 的进程根本起不来
-        assert!(got.error.contains("读了太久") || got.transient, "{name}");
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
+    let timed = Parser::new(PROGRAM, Duration::from_millis(1));
+    let start = Instant::now();
+    let got = timed.read_file(&vec![b'a'; 4 * 1024 * 1024], "big.txt", None, 999);
+    assert!(got.error.contains("读了太久") && !got.transient);
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
-fn word_pdf_scans_and_malformed_files() {
-    if python().is_none() {
-        return;
-    }
+fn documents_scans_and_malformed_files() {
     let p = parser();
-    let word = fixture(
-        r#"import sys,io,zipfile
-s=io.BytesIO()
-with zipfile.ZipFile(s,'w') as z:
-    z.writestr('word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>子进程正文</w:t></w:r></w:p></w:body></w:document>')
-sys.stdout.buffer.write(s.getvalue())"#,
-    );
-    let got = p.read_file(&word, "test.docx", None, 300);
-    assert_eq!(got.kind, "Word 文档");
-    assert_eq!(got.text, "子进程正文");
-
+    for (raw, name, kind, want) in [
+        (
+            &include_bytes!("fixtures/word.docx")[..],
+            "a.docx",
+            "Word 文档",
+            "登录页",
+        ),
+        (
+            include_bytes!("fixtures/sheet.xlsx"),
+            "b.XLSX",
+            "Excel 表格",
+            "火锅",
+        ),
+        (
+            include_bytes!("fixtures/slides.pptx"),
+            "c.pptx",
+            "PPT",
+            "要点一",
+        ),
+        (
+            include_bytes!("fixtures/text.pdf"),
+            "d.pdf",
+            "PDF",
+            "Hello PDF",
+        ),
+    ] {
+        let got = p.read_file(raw, name, None, 2000);
+        assert_eq!(got.kind, kind, "{}", got.error);
+        assert!(got.text.contains(want) && got.images.is_empty());
+    }
     // 扫描件没有文字：附上页面的图
     let scan = p.read_file(SCAN.as_bytes(), "scan.pdf", None, 300);
     assert_eq!((scan.kind.as_str(), scan.text.as_str()), ("PDF", ""));
@@ -248,19 +219,6 @@ sys.stdout.buffer.write(s.getvalue())"#,
     let page = page.into_rgb8();
     let [left, right] = [200, 600].map(|x| page.get_pixel(x, 200).0);
     assert!(left[0] > 150 && left[2] < 60 && right[0] < 60 && right[2] > 150);
-
-    let pdf = fixture(
-        r#"import io,sys
-from pypdf import PdfWriter
-w=PdfWriter()
-w.add_blank_page(100,100)
-s=io.BytesIO()
-w.write(s)
-sys.stdout.buffer.write(s.getvalue())"#,
-    );
-    let blank = p.read_file(&pdf, "blank.pdf", None, 300);
-    assert_eq!(blank.error, "PDF（共 1 页）里没有能读的文字");
-    assert!(!blank.transient);
     for name in ["broken.docx", "broken.xlsx", "broken.pptx", "broken.pdf"] {
         let result = p.read_file(b"not a document", name, None, 1000);
         assert!(!result.error.is_empty() && !result.transient);

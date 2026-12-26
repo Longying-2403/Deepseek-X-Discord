@@ -1,11 +1,11 @@
 //! 读上传的文件和图片，管理表情包。
-//! 这里只分派附件、核对大小，内容一律交给受限的子进程去读：文本、图片和扫描件由程序再开一个自己来读，
-//! PDF 和 Office 文档里的文字由 Python 读。
+//! 这里只分派附件、核对大小，内容一律交给受限的子进程去读：程序再开一个自己，见 worker.rs。
 mod charset;
 mod classify;
 mod images;
 mod memes;
-mod pages;
+mod office;
+mod pdf;
 mod process;
 #[cfg(test)]
 mod tests;
@@ -16,66 +16,43 @@ use crate::models::{FileAttachment, FileText, ImageAttachment, Picture};
 pub use classify::{SNIFF_MAX_BYTES, classify, max_bytes_for, precheck, sniff_mime};
 use classify::{error, too_large};
 pub use memes::{Meme, MemeLibrary, clean_name, name_key};
-use process::{Failure, Reader};
+use process::Failure;
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 pub use worker::{DECODE, serve};
 
 pub const MAX_RAW_BYTES: usize = 20 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
-/// 扫描件附上前几页的图，每张最长边多少像素。
-const SCAN_PAGES: usize = 3;
-const PAGE_SIDE: usize = 1400;
 const UNAVAILABLE: &str = "bot 这边解析文件的进程启动不了，暂时读不了文件";
 
 #[derive(Clone)]
 pub struct Parser {
     program: PathBuf,
-    python: PathBuf,
-    project: PathBuf,
     timeout: Duration,
     docs: Arc<Semaphore>,
     images: Arc<Semaphore>,
     cancelled: Arc<AtomicBool>,
 }
 
+/// 用正在运行的这个程序，限时 30 秒。
 impl Default for Parser {
     fn default() -> Self {
-        let python = if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        };
-        Self::new(
-            std::env::current_exe().unwrap_or_default(),
-            python,
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
-            Duration::from_secs(30),
-        )
+        let program = std::env::current_exe().unwrap_or_default();
+        Self::new(program, Duration::from_secs(30))
     }
 }
 
 /// 子进程读的是外面来的文件，它返回的东西也要核对：给模型看的只能是内嵌的 JPEG，不能是网址。
 fn is_preview(uri: &str) -> bool {
     uri.starts_with("data:image/jpeg;base64,")
-}
-
-impl From<Failure> for FileText {
-    fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::Timeout => error("文件太复杂，读了太久没读完", false),
-            Failure::Unavailable => error(UNAVAILABLE, true),
-            Failure::Damaged => error("文件太复杂或者损坏了，没读出来", false),
-        }
-    }
 }
 
 struct Cancel(Arc<AtomicBool>);
@@ -86,17 +63,10 @@ impl Drop for Cancel {
 }
 
 impl Parser {
-    /// program 是 dsbot 程序自己。python 建议使用解释器的绝对路径，project 为包含 dsbot 包的可信目录。
-    pub fn new(
-        program: impl Into<PathBuf>,
-        python: impl Into<PathBuf>,
-        project: impl Into<PathBuf>,
-        timeout: Duration,
-    ) -> Self {
+    /// program 是 dsbot 程序自己。
+    pub fn new(program: impl Into<PathBuf>, timeout: Duration) -> Self {
         Self {
             program: program.into(),
-            python: python.into(),
-            project: project.into(),
             timeout,
             docs: Arc::new(Semaphore::new(2)),
             images: Arc::new(Semaphore::new(2)),
@@ -104,29 +74,10 @@ impl Parser {
         }
     }
 
-    /// 包含 dsbot 包的目录，点歌的辅助进程也从这里取代码。
-    pub fn project(&self) -> &Path {
-        &self.project
-    }
-
-    /// 按正式解析时的权限各开一次，看代码和依赖读不读得到。返回两种子进程实际的身份和资源限制，
-    /// 起不来时返回该检查什么。
-    pub fn probe(&self) -> Result<[Value; 2], &'static str> {
-        let probe = |reader, hint| {
-            let body = self.run(reader, json!({"op":"probe"}), &[]);
-            let limits = body.ok().and_then(|b| serde_json::from_slice(&b).ok());
-            limits.ok_or(hint)
-        };
-        Ok([
-            probe(
-                Reader::Own,
-                "读图片和文本的子进程启动不了，请检查 dsbot 程序的权限，要让所有用户都能运行",
-            )?,
-            probe(
-                Reader::Python,
-                "读文档的子进程启动不了，请检查 DSBOT_PYTHON 指向的 Python 和 requirements.txt 里的库",
-            )?,
-        ])
+    /// 照正式读附件的样子开一次子进程，返回它实际的身份和资源限制。起不来就是 None。
+    pub fn probe(&self) -> Option<Value> {
+        let body = self.run(json!({"op":"probe"}), &[]).ok()?;
+        serde_json::from_slice(&body).ok()
     }
 
     pub fn read_file(
@@ -145,55 +96,15 @@ impl Parser {
         {
             return too_big;
         }
-        let start = Instant::now();
-        let result = if matches!(kind, "text" | "sniff") {
-            let notebook = filename.to_lowercase().ends_with(".ipynb");
-            let args = json!({"op":"text","notebook":notebook,"max_chars":max_chars});
-            self.run(Reader::Own, args, raw)
-        } else {
-            let args = json!({"op":"file","kind":kind,"max_chars":max_chars});
-            self.run(Reader::Python, args, raw)
-        };
-        let result = match result {
-            Ok(data) => serde_json::from_slice::<Value>(&data).unwrap_or_default(),
-            Err(failure) => return failure.into(),
-        };
-        let file = FileText::from_dict(&result);
-        if result["scan"] == true {
-            let left = self.timeout.saturating_sub(start.elapsed());
-            return self.with_pages(file, raw, left);
-        }
-        file
-    }
-
-    /// PDF 里文字很少：多半是扫描件，或者照片做成的，附上前几页的图。
-    fn with_pages(&self, file: FileText, raw: &[u8], left: Duration) -> FileText {
-        let viewer = Self {
-            timeout: left,
-            ..self.clone()
-        };
-        let args = json!({"op":"pages","count":SCAN_PAGES,"side":PAGE_SIDE});
-        let result = viewer.run(Reader::Own, args, raw);
-        let images = match &result {
-            Ok(data) => serde_json::from_slice::<Vec<String>>(data).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        let images = images.into_iter().filter(|uri| is_preview(uri));
-        let images: Vec<_> = images.take(SCAN_PAGES).collect();
-        match (images.len(), result) {
-            (0, Err(failure @ Failure::Timeout)) if file.text.is_empty() => failure.into(),
-            (0, _) if file.text.is_empty() => {
-                error(&format!("PDF（{}）里没有能读的文字", file.detail), false)
-            }
-            (0, _) => file,
-            (n, _) => FileText {
-                detail: format!(
-                    "{}，文字很少（可能是扫描件），附上前 {n} 页的图",
-                    file.detail
-                ),
-                images,
-                ..file
-            },
+        // 不认识的先当文本看
+        let op = if kind == "sniff" { "text" } else { kind };
+        let notebook = filename.to_lowercase().ends_with(".ipynb");
+        let args = json!({"op":op,"notebook":notebook,"max_chars":max_chars});
+        match self.run(args, raw) {
+            Ok(data) => FileText::from_dict(&serde_json::from_slice(&data).unwrap_or_default()),
+            Err(Failure::Timeout) => error("文件太复杂，读了太久没读完", false),
+            Err(Failure::Unavailable) => error(UNAVAILABLE, true),
+            Err(Failure::Damaged) => error("文件太复杂或者损坏了，没读出来", false),
         }
     }
 
@@ -202,7 +113,7 @@ impl Parser {
             return None;
         }
         let args = json!({"op":"image","side":max_side});
-        let uri = self.run(Reader::Own, args, raw).ok()?;
+        let uri = self.run(args, raw).ok()?;
         String::from_utf8(uri).ok().filter(|uri| is_preview(uri))
     }
     /// 网络候选图必须是静态图。缩略图与实际上传图使用同样的白底。
@@ -212,7 +123,7 @@ impl Parser {
             return None;
         }
         let args = json!({"op":"picture","max_bytes":max_bytes,"side":max_side});
-        let payload = self.run(Reader::Own, args, raw).ok()?;
+        let payload = self.run(args, raw).ok()?;
         let (info, data) = payload.split_at(payload.iter().position(|&b| b == b'\n')?);
         let data = data.get(1..)?;
         let meta: Value = serde_json::from_slice(info).ok()?;

@@ -94,7 +94,7 @@ fn flatten(image: DynamicImage) -> (RgbImage, bool) {
 }
 
 /// 存成 JPEG，最长边超过 side 的先缩小。边长超过 65535 的存不了，返回 None。
-pub(super) fn jpeg(image: &RgbImage, side: u32, quality: u8) -> Option<Vec<u8>> {
+pub(in crate::files) fn jpeg(image: &RgbImage, side: u32, quality: u8) -> Option<Vec<u8>> {
     let (width, height) = image.dimensions();
     let longest = width.max(height);
     if longest <= side {
@@ -120,7 +120,7 @@ fn encode(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub(super) fn data_uri(jpeg: &[u8]) -> String {
+pub(in crate::files) fn data_uri(jpeg: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg))
 }
 

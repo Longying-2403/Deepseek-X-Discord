@@ -80,10 +80,9 @@ impl Http for Mock {
     }
 }
 
-/// 文本和图片由程序自己读，用不着 Python。
 fn parser() -> Parser {
     let program = env!("CARGO_BIN_EXE_dsbot");
-    Parser::new(program, "python", ".", Duration::from_secs(30))
+    Parser::new(program, Duration::from_secs(30))
 }
 fn config(tmp: &TempDir) -> AppConfig {
     let mut cfg = AppConfig::default();

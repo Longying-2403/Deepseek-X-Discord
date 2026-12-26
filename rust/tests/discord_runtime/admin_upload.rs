@@ -98,7 +98,7 @@ fn setup(dir: &Path) -> Result<(App, Network), Box<dyn std::error::Error>> {
     app.cfg.engine.typing_min_seconds = 0.;
     app.cfg.engine.typing_max_seconds = 0.;
     let program = env!("CARGO_BIN_EXE_dsbot");
-    app.parser = Parser::new(program, "python", ".", Duration::from_secs(30));
+    app.parser = Parser::new(program, Duration::from_secs(30));
     let net = Network {
         mock: app.mock.clone(),
         manager: Rc::new(Cell::new(true)),

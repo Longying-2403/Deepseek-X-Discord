@@ -282,7 +282,7 @@ async fn retry_search_once_on_throttling_and_clip_payload() {
 async fn image_worker_prepares_and_deduplicates_uploads_and_attaches_x_photos() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let limit = std::time::Duration::from_secs(30);
-    let parser = Parser::new(env!("CARGO_BIN_EXE_dsbot"), "python", ".", limit);
+    let parser = Parser::new(env!("CARGO_BIN_EXE_dsbot"), limit);
     let mut http = Fake::new(vec![
         (
             200,

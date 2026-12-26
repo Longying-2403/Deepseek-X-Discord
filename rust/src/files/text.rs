@@ -33,8 +33,17 @@ pub(super) fn read(raw: &[u8], notebook: bool, max_chars: usize) -> Value {
     json!({"kind":"文本","text":body,"detail":detail,"truncated":truncated})
 }
 
+/// 正文里最后一个“[第 N 页]”是第几页，一个都没有时算第 1 页。
+pub(super) fn last_page(body: &str) -> usize {
+    let marks = body.lines().rev().filter_map(|line| {
+        let number = line.strip_prefix("[第 ")?.strip_suffix(" 页]")?;
+        number.parse().ok()
+    });
+    marks.into_iter().next().unwrap_or(1)
+}
+
 /// 统一换行，去掉行尾空白，合并多余的空行。
-fn tidy(text: &str) -> String {
+pub(super) fn tidy(text: &str) -> String {
     static GAPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.replace('\0', "");
@@ -48,7 +57,7 @@ fn tidy(text: &str) -> String {
 }
 
 /// 截到 max_chars 个字，尽量截在换行处。
-fn cut(text: &str, max_chars: usize) -> &str {
+pub(super) fn cut(text: &str, max_chars: usize) -> &str {
     let Some((end, _)) = text.char_indices().nth(max_chars) else {
         return text;
     };

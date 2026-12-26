@@ -1,5 +1,5 @@
-//! 编码、文本、图片和扫描件：直接测读法。子进程、超时和降权在 rust/tests/files_worker.rs 里测。
-use super::{charset::decode, images, pages, text};
+//! 编码、文本和图片：直接测读法。子进程、超时和降权在 rust/tests/files_worker.rs 里测。
+use super::{charset::decode, images, text};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use encoding_rs::*;
 use image::{
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RED: Rgb<u8> = Rgb([200, 10, 10]);
+pub(super) const RED: Rgb<u8> = Rgb([200, 10, 10]);
 const WHITE: Rgb<u8> = Rgb([255; 3]);
 
 // ── 编码 ──
@@ -336,7 +336,7 @@ fn save(image: impl Into<DynamicImage>, format: ImageFormat) -> Vec<u8> {
     image.into().write_to(&mut out, format).unwrap();
     out.into_inner()
 }
-fn solid(width: u32, height: u32, color: Rgb<u8>) -> RgbImage {
+pub(super) fn solid(width: u32, height: u32, color: Rgb<u8>) -> RgbImage {
     RgbImage::from_pixel(width, height, color)
 }
 fn animation() -> Vec<u8> {
@@ -350,11 +350,11 @@ fn animation() -> Vec<u8> {
     out
 }
 /// 解开给模型看的那一份。
-fn open(uri: &str) -> RgbImage {
+pub(super) fn open(uri: &str) -> RgbImage {
     let data = uri.strip_prefix("data:image/jpeg;base64,").unwrap();
     image::load_from_memory(&sample(data)).unwrap().into_rgb8()
 }
-fn near(got: Rgb<u8>, want: Rgb<u8>) -> bool {
+pub(super) fn near(got: Rgb<u8>, want: Rgb<u8>) -> bool {
     got.0.iter().zip(want.0).all(|(a, b)| a.abs_diff(b) < 12)
 }
 
@@ -540,118 +540,4 @@ fn huge_pictures_are_skipped_by_their_header() {
     assert!(images::preview(&jpeg(600, 400), 64).is_some());
     assert!(images::preview(&jpeg(8000, 5001), 64).is_none());
     assert!(images::picture(&jpeg(4001, 4000), 1_000_000, 64).is_none());
-}
-
-// ── 扫描件 ──
-
-/// 拼一个 PDF。每页是 (宽, 高, 转多少度, 画什么)，后面是图：(宽, 高, 存法, 内容)。
-fn pdf(pages: &[(u32, u32, u32, &str)], pictures: &[(u32, u32, &str, Vec<u8>)]) -> Vec<u8> {
-    let first_picture = 3 + 2 * pages.len();
-    let names: String = (0..pictures.len())
-        .map(|i| format!("/I{i} {} 0 R ", first_picture + i))
-        .collect();
-    let kids: String = (0..pages.len())
-        .map(|i| format!("{} 0 R ", 3 + 2 * i))
-        .collect();
-    let mut objects = vec![
-        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
-        format!("<</Type/Pages/Kids[{kids}]/Count {}>>", pages.len()).into_bytes(),
-    ];
-    for (i, (width, height, turn, draw)) in pages.iter().enumerate() {
-        objects.push(
-            format!(
-                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]/Rotate {turn}\
-                 /Resources<</XObject<<{names}>>>>/Contents {} 0 R>>",
-                4 + 2 * i
-            )
-            .into_bytes(),
-        );
-        let length = draw.len();
-        objects.push(format!("<</Length {length}>>stream\n{draw}\nendstream").into_bytes());
-    }
-    for (width, height, how, data) in pictures {
-        let head = format!(
-            "<</Type/XObject/Subtype/Image/Width {width}/Height {height}{how}/Length {}>>stream\n",
-            data.len()
-        );
-        objects.push([head.as_bytes(), data, b"\nendstream"].concat());
-    }
-    let mut out = b"%PDF-1.7\n".to_vec();
-    let mut table = String::from("0000000000 65535 f \n");
-    for (i, object) in objects.iter().enumerate() {
-        table += &format!("{:010} 00000 n \n", out.len());
-        out.extend(format!("{} 0 obj\n", i + 1).into_bytes());
-        out.extend(object);
-        out.extend(b"\nendobj\n");
-    }
-    let (start, size) = (out.len(), objects.len() + 1);
-    out.extend(
-        format!(
-            "xref\n0 {size}\n{table}trailer<</Size {size}/Root 1 0 R>>\n\
-             startxref\n{start}\n%%EOF\n"
-        )
-        .into_bytes(),
-    );
-    out
-}
-
-const RGB8: &str = "/ColorSpace/DeviceRGB/BitsPerComponent 8";
-
-#[test]
-fn scanned_pages_are_drawn_whole_and_upright() {
-    let blue = Rgb([10, 10, 200]);
-    let photo = |color| images::jpeg(&solid(40, 20, color), 40, 90).unwrap();
-    let jpeg = format!("{RGB8}/Filter/DCTDecode");
-    let palette = "/ColorSpace[/Indexed/DeviceRGB 1<0A0AC8C80A0A>]/BitsPerComponent 1";
-    let raw = pdf(
-        &[
-            // 上下两条拼成一页，有的扫描仪这样存
-            (
-                200,
-                100,
-                0,
-                "q 200 0 0 50 0 50 cm /I0 Do Q q 200 0 0 50 0 0 cm /I1 Do Q",
-            ),
-            // 横着存、标明要转 90 度：左边转到上面
-            (
-                200,
-                100,
-                90,
-                "q 100 0 0 100 0 0 cm /I0 Do Q q 100 0 0 100 100 0 cm /I1 Do Q",
-            ),
-            // 只有两种颜色的调色板图
-            (100, 200, 0, "q 100 0 0 200 0 0 cm /I2 Do Q"),
-            (200, 100, 0, "q 100 0 0 100 0 0 cm /I0 Do Q"),
-        ],
-        &[
-            (40, 20, &jpeg, photo(RED)),
-            (40, 20, &jpeg, photo(blue)),
-            // 每行 8 个像素占一个字节，上面两行红，下面两行蓝
-            (8, 4, palette, vec![0xff, 0xff, 0, 0]),
-        ],
-    );
-    let images = pages::previews(raw, 3, 100);
-    assert_eq!(images.len(), 3, "只看前三页");
-    for (uri, size) in images.iter().zip([(100, 50), (50, 100), (50, 100)]) {
-        let image = open(uri);
-        assert_eq!(image.dimensions(), size);
-        let (x, y) = (size.0 / 2, size.1 / 4);
-        let (top, bottom) = (*image.get_pixel(x, y), *image.get_pixel(x, 3 * y));
-        assert!(near(top, RED) && near(bottom, blue), "{top:?} {bottom:?}");
-    }
-}
-
-#[test]
-fn blank_or_unreadable_pages_have_no_picture() {
-    let picture = [(2, 1, RGB8, vec![200, 10, 10, 10, 10, 200])];
-    let draw = "q 30 0 0 30 0 0 cm /I0 Do Q";
-    let raw = pdf(&[(30, 30, 0, ""), (30, 30, 0, draw)], &picture);
-    let images = pages::previews(raw, 3, 1400);
-    assert_eq!(images.len(), 1, "空白页不算");
-    // 很小的页面不会放大到 1400
-    assert_eq!(open(&images[0]).dimensions(), (120, 120));
-
-    assert!(pages::previews(b"%PDF-1.4 junk".repeat(20), 3, 1400).is_empty());
-    let empty = pdf(&[(0, 0, 0, draw)], &picture);
-    assert!(pages::previews(empty, 3, 1400).len() <= 1);
 }
