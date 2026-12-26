@@ -2,7 +2,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dsbot::files::MemeLibrary;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const IMAGE: &str = "https://cdn.discordapp.com/attachments/100/17/card.png";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAEklEQVR4nGP8z4AdMOEQJ0MCAGSRAQfIidsoAAAAAElFTkSuQmCC";
@@ -97,12 +97,8 @@ fn setup(dir: &Path) -> Result<(App, Network), Box<dyn std::error::Error>> {
     app.cfg.bot.server_meme_dir = dir.join("servers").display().to_string();
     app.cfg.engine.typing_min_seconds = 0.;
     app.cfg.engine.typing_max_seconds = 0.;
-    if let Some(python) = std::env::var_os("DSBOT_PYTHON") {
-        let project = std::env::var_os("DSBOT_TEST_PROJECT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
-        app.parser = Parser::new(python, project, Duration::from_secs(30));
-    }
+    let program = env!("CARGO_BIN_EXE_dsbot");
+    app.parser = Parser::new(program, "python", ".", Duration::from_secs(30));
     let net = Network {
         mock: app.mock.clone(),
         manager: Rc::new(Cell::new(true)),
@@ -217,25 +213,18 @@ async fn a_paused_upload_does_not_block_another_guilds_commands_chat_or_reminder
     assert_eq!(app.db.reminder(rid)?.unwrap().status, "done");
     assert!(library(&app).find(1, "色卡").is_none());
 
-    if std::env::var_os("DSBOT_PYTHON").is_some() {
-        app.mock.paused.release.notify_one();
-        bot.drain().await?;
-        assert!(library(&app).find(1, "色卡").is_some());
-        assert!(library(&app).find(2, "色卡").is_none());
-        let calls = app.mock.calls.borrow();
-        assert!(calls.iter().any(|row| row[0] == "GET" && row[1] == MEMBER));
-        assert_eq!(calls.iter().filter(|row| row[0] == "PATCH").count(), 1);
-    } else {
-        bot.shutdown().await?;
-    }
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    assert!(library(&app).find(1, "色卡").is_some());
+    assert!(library(&app).find(2, "色卡").is_none());
+    let calls = app.mock.calls.borrow();
+    assert!(calls.iter().any(|row| row[0] == "GET" && row[1] == MEMBER));
+    assert_eq!(calls.iter().filter(|row| row[0] == "PATCH").count(), 1);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn same_guild_uploads_are_acknowledged_promptly_and_saved_in_order() -> Test {
-    if std::env::var_os("DSBOT_PYTHON").is_none() {
-        return Ok(());
-    }
     let tmp = tempfile::tempdir()?;
     let (app, net) = setup(tmp.path())?;
     let svc = Services::new(&net, &app.cfg, &app.parser, "fake", None);
@@ -273,9 +262,6 @@ async fn same_guild_uploads_are_acknowledged_promptly_and_saved_in_order() -> Te
 
 #[tokio::test(flavor = "current_thread")]
 async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
-    if std::env::var_os("DSBOT_PYTHON").is_none() {
-        return Ok(());
-    }
     for (iid, token, saved) in [(715, "rejected", true), (716, "later", false)] {
         let tmp = tempfile::tempdir()?;
         let (app, net) = setup(tmp.path())?;
@@ -319,9 +305,6 @@ async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
 
 #[tokio::test(flavor = "current_thread")]
 async fn loss_of_management_rights_or_original_channel_blocks_a_late_upload() -> Test {
-    if std::env::var_os("DSBOT_PYTHON").is_none() {
-        return Ok(());
-    }
     for change in ["member", "channel", "role"] {
         let tmp = tempfile::tempdir()?;
         let (app, net) = setup(tmp.path())?;

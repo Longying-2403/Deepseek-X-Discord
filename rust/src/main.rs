@@ -10,7 +10,7 @@ use dsbot::{
         rest::{Api, Rest},
     },
     engine::{Engine, Outgoing, tools::Services},
-    files::Parser,
+    files::{self, Parser},
     llm::{DeepSeekClient, RequestOptions, build_payload},
     models::{ChatMessage, Role},
     net::HttpClient,
@@ -58,17 +58,13 @@ fn config(deployed: bool) -> Result<(AppConfig, Parser)> {
     }
     let python = env::var_os("DSBOT_PYTHON").unwrap_or_else(|| "python".into());
     let parser = Parser::new(
+        env::current_exe()?,
         python,
         root,
         Duration::try_from_secs_f64(cfg.engine.file_timeout_seconds)
             .map_err(|_| "config.toml 里 [engine] file_timeout_seconds 无效")?,
     );
-    if parser.probe().is_none() {
-        return Err(
-            "读附件的子进程启动不了，请检查 DSBOT_PYTHON 指向的 Python 和 requirements.txt 里的库"
-                .into(),
-        );
-    }
+    parser.probe()?;
     Ok((cfg, parser))
 }
 
@@ -472,8 +468,19 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     done
 }
 
+fn main() -> ExitCode {
+    // 读附件的子进程也是这个程序，不读配置，也不联网
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|mode| mode == files::DECODE)
+    {
+        return files::serve();
+    }
+    start()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+async fn start() -> ExitCode {
     let (notify, shutdown) = tokio::sync::oneshot::channel();
     let task = run(shutdown);
     tokio::pin!(task);

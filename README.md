@@ -139,7 +139,7 @@ docker compose logs --tail 50 -f dsbot
 | 位置 | 是什么 |
 | --- | --- |
 | [rust/src](rust/src/) | 主程序。从 [main.rs](rust/src/main.rs) 看起：[discord](rust/src/discord/) 收发消息和处理命令，[engine](rust/src/engine/) 决定什么时候说话、怎么办事，[store](rust/src/store/) 存聊天记录、记忆和花费，[prompts](rust/src/prompts/templates.rs) 是给模型看的规则 |
-| [dsbot](dsbot/) | 读附件、处理图片和点歌用的 Python 代码。主程序开子进程运行它们，那里碰不到密钥 |
+| [dsbot](dsbot/) | 读 PDF、Office 文档和点歌用的 Python 代码。主程序开子进程运行它们，那里碰不到密钥 |
 | [desktop_agent](desktop_agent/) | 桌面操作用的小程序，放在你自己的电脑上运行 |
 | [rust/tests](rust/tests/)、[tests](tests/) | 测试。不连 Discord，也不用密钥 |
 

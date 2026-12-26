@@ -1,4 +1,4 @@
-//! 所有 API 和下载由本地假响应提供。指定 DSBOT_PYTHON 后额外经过真实图片子进程。
+//! 所有 API 和下载由本地假响应提供，图片真的开子进程处理。
 use dsbot::{
     files::Parser,
     net::{FetchError, Http},
@@ -281,17 +281,8 @@ async fn retry_search_once_on_throttling_and_clip_payload() {
 #[tokio::test(flavor = "current_thread")]
 async fn image_worker_prepares_and_deduplicates_uploads_and_attaches_x_photos() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::{
-        path::{Path, PathBuf},
-        time::Duration,
-    };
-    let Some(python) = std::env::var_os("DSBOT_PYTHON") else {
-        return;
-    };
-    let project = std::env::var_os("DSBOT_TEST_PROJECT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
-    let parser = Parser::new(python, project, Duration::from_secs(30));
+    let limit = std::time::Duration::from_secs(30);
+    let parser = Parser::new(env!("CARGO_BIN_EXE_dsbot"), "python", ".", limit);
     let mut http = Fake::new(vec![
         (
             200,

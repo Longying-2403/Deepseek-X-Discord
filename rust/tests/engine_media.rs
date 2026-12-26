@@ -12,7 +12,6 @@ use dsbot::{
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -81,12 +80,10 @@ impl Http for Mock {
     }
 }
 
-fn parser() -> Option<Parser> {
-    let python = std::env::var_os("DSBOT_PYTHON")?;
-    let project = std::env::var_os("DSBOT_TEST_PROJECT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
-    Some(Parser::new(python, project, Duration::from_secs(30)))
+/// 文本和图片由程序自己读，用不着 Python。
+fn parser() -> Parser {
+    let program = env!("CARGO_BIN_EXE_dsbot");
+    Parser::new(program, "python", ".", Duration::from_secs(30))
 }
 fn config(tmp: &TempDir) -> AppConfig {
     let mut cfg = AppConfig::default();
@@ -160,7 +157,7 @@ fn reject_image() -> Result<Completion, Failure> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn attachment_read_once_even_when_model_requests_same_message_again() -> Test {
-    let Some(p) = parser() else { return Ok(()) };
+    let p = parser();
     let tmp = tempdir()?;
     let cfg = config(&tmp);
     let db = Store::in_memory()?;
@@ -204,7 +201,7 @@ async fn attachment_read_once_even_when_model_requests_same_message_again() -> T
 /// 作废以后重新回答：叫它的那条带着的附件要照样看得到。
 #[tokio::test(flavor = "current_thread")]
 async fn asking_again_still_reads_the_attachment() -> Test {
-    let Some(p) = parser() else { return Ok(()) };
+    let p = parser();
     for edited in [true, false] {
         let tmp = tempdir()?;
         let cfg = config(&tmp);
@@ -237,7 +234,7 @@ async fn asking_again_still_reads_the_attachment() -> Test {
 
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_read_uses_visible_short_id_and_obeys_files_setting() -> Test {
-    let Some(p) = parser() else { return Ok(()) };
+    let p = parser();
     let tmp = tempdir()?;
     let cfg = config(&tmp);
     let http = Mock::default();
@@ -289,7 +286,7 @@ async fn explicit_read_uses_visible_short_id_and_obeys_files_setting() -> Test {
 #[tokio::test(flavor = "current_thread")]
 async fn dm_recent_multiple_callers_and_image_tool_followups_keep_excerpts_out_of_history() -> Test
 {
-    let Some(p) = parser() else { return Ok(()) };
+    let p = parser();
     let tmp = tempdir()?;
     let cfg = config(&tmp);
     let http = Mock::default();
@@ -365,7 +362,7 @@ async fn dm_recent_multiple_callers_and_image_tool_followups_keep_excerpts_out_o
 
 #[tokio::test(flavor = "current_thread")]
 async fn image_400_retries_with_text_only_without_download_or_history_duplication() -> Test {
-    let Some(p) = parser() else { return Ok(()) };
+    let p = parser();
     let tmp = tempdir()?;
     let cfg = config(&tmp);
     let db = Store::in_memory()?;
@@ -461,7 +458,7 @@ fn guild_meme_is_selected_from_prompt_and_disabled_images_do_not_send() -> Test 
 
 #[tokio::test(flavor = "current_thread")]
 async fn gallery_pick_sends_reviewed_image_but_retry_drops_unseen_candidates() -> Test {
-    let Some(p) = parser() else { return Ok(()) };
+    let p = parser();
     let tmp = tempdir()?;
     let cfg = config(&tmp);
     for rejected in [false, true] {

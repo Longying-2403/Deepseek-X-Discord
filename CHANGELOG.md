@@ -25,6 +25,8 @@
 - **聊天摘要**：写得太长时照旧截短了用。没写满字数就断了的，先保留旧摘要和原始消息，下次再压；连着两次都没写完就用它，不会每次回复都重复付一次压缩的钱。
 - **用量估算**：兼容接口没给用量时，先按已有的数字推算，只估算缺的部分。估算的也算进预算，状态和总览会标出有几笔是估的。
 - **连通频道**：连通之前会说明，只读频道里的发言也会进共用的记录。连通、断开时能看到哪些频道没收到说明、为什么。
+- **看图和扫描件**：手机竖着拍的照片先转正再看，以前可能是横着的。扫描版 PDF 整页画出来看，分成几条存的不会只看到一条，黑白扫描的不会变成全黑。文字转成了图形的 PDF 以前说读不了，现在也能看。
+- **老编码的文本**：不是 UTF-8 的文件认得更准，尤其是只有几个字的中文、日文、韩文，还有俄文、波兰文、土耳其文和西班牙文。
 
 **和 3.1.0 不一样的地方**
 
@@ -44,12 +46,13 @@
 
 **开发**
 
-- `main` 从这一版起是 Rust。`dsbot/` 只剩读附件、处理图片和点歌这几个文件，由主程序开子进程运行，镜像里仍然带着 Python 和 ffmpeg。
+- `main` 从这一版起是 Rust。`dsbot/` 只剩读 PDF、Office 文档和点歌这几个文件，由主程序开子进程运行，镜像里仍然带着 Python 和 ffmpeg。
+- 图片、扫描件和文本的编码改由 Rust 处理，`Pillow` 和 `charset-normalizer` 不用装了。主程序会用 `--decode` 再开一个自己来读，和读文档的 Python 子进程一样拿不到密钥，内存、CPU 和时间都有上限。
 - 只有一份 `Dockerfile` 和一份 `docker-compose.yml`，直接 `docker compose up` 就是 Rust 版。容器的根目录只读，只留四项权限。
 - 原来由 Python 版现算的对照结果，存进了 `rust/tests/reference`。有意改了提示词或格式时，设上 `DSBOT_UPDATE_REFERENCE=1` 跑一遍测试就能更新。
 - 版本号只写在 `rust/Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。`tools/rust_migration.py` 改名叫 `tools/snapshot.py`，环境变量 `DSBOT_TEST_PYTHON` 改名叫 `DSBOT_PYTHON`。
 - README 重写，原来那份详细的说明搬到[使用手册](docs/guide.md)，升级和备份单独写成 [DEPLOYMENT.md](DEPLOYMENT.md)。
-- 测试共 721 个 Rust 的、194 个 Python 的。真实电脑上开关程序还没有试过。
+- 测试共 737 个 Rust 的、166 个 Python 的。真实电脑上开关程序还没有试过。
 
 ### English
 
@@ -68,6 +71,8 @@
 - **Chat summaries**: an overlong summary is cut to size, as before. One that stops short keeps the previous summary and the original messages until the next run, and is used if that happens twice in a row, so replies don't keep paying for the same summary.
 - **Usage estimates**: when a compatible API leaves out token counts, the bot derives what it can and estimates the rest. Estimates count toward the budgets and are marked in the reports.
 - **Linked channels**: the preview explains that messages from read-only channels still enter the shared history, and linking or unlinking reports which channels didn't get the notice and why.
+- **Photos and scans**: photos taken with the phone held upright are turned the right way up before the model sees them. Scanned PDFs are now drawn page by page, so a scan stored in strips no longer shows a single strip and black-and-white scans no longer turn solid black. PDFs whose text was converted to outlines used to be refused and can now be viewed.
+- **Text files in old encodings**: files that aren't UTF-8 are recognised more reliably, above all very short Chinese, Japanese and Korean ones, and Russian, Polish, Turkish and Spanish.
 
 **Different from 3.1.0**
 
@@ -87,12 +92,13 @@
 
 **Development**
 
-- `main` is written in Rust from this version on. `dsbot/` only keeps the Python code that parses attachments, prepares images and plays music. The bot runs it in child processes, so the image still ships Python and ffmpeg.
+- `main` is written in Rust from this version on. `dsbot/` only keeps the Python code that reads PDF and Office documents and plays music. The bot runs it in child processes, so the image still ships Python and ffmpeg.
+- Images, scanned pages and text encodings are handled in Rust, so `Pillow` and `charset-normalizer` are no longer installed. The bot starts itself again with `--decode` to read them. Like the Python process for documents, that child has no access to the keys and is limited in memory, CPU and time.
 - There is one `Dockerfile` and one `docker-compose.yml`, and a plain `docker compose up` runs the Rust version. The container's root filesystem is read-only and only four capabilities remain.
 - Results that the tests used to compute with the Python edition are now stored in `rust/tests/reference`. After an intended change to prompts or formats, run the tests once with `DSBOT_UPDATE_REFERENCE=1` to update them.
 - The version number lives in `rust/Cargo.toml` only. `DSBOT_APP_ID` is optional and only checked when set. `tools/rust_migration.py` is now `tools/snapshot.py`, and the environment variable `DSBOT_TEST_PYTHON` is now `DSBOT_PYTHON`.
 - The README is new. The detailed manual moved to [docs/guide.md](docs/guide.md), and upgrades and backups have their own page, [DEPLOYMENT.md](DEPLOYMENT.md).
-- There are 721 Rust tests and 194 Python tests. Opening and closing programs on a real computer hasn't been tried yet.
+- There are 737 Rust tests and 166 Python tests. Opening and closing programs on a real computer hasn't been tried yet.
 
 ## [3.1.0] - 2026-12-11
 

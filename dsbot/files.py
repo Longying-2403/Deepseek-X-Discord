@@ -1,19 +1,17 @@
-"""读取群友上传的文件：文本 / 代码、PDF、Word、Excel、PowerPoint。
+"""读出 PDF、Word、Excel、PowerPoint 里的文字。文本、图片和扫描件由 Rust 主程序自己读（rust/src/files）。
 
 DeepSeek 的接口只收图片，文档要先在这边转成文字。
 
-每个文件开一个子进程来解析，由 Rust 主程序启动（rust/src/files/worker.py）：先换成 nobody 用户，
-再限内存、限 CPU，超时就杀掉。坏文件或恶意文件最多让这一次读取失败，也读不到 bot 的密钥。
+每个文件开一个子进程来解析，由主程序启动（rust/src/files/worker.py）：以 nobody 用户运行，限内存、限 CPU，
+超时就杀掉。坏文件或恶意文件最多让这一次读取失败，也读不到 bot 的密钥。
 """
 
 from __future__ import annotations
 
-import codecs
 import io
 import json
 import logging
 import math
-import os
 import posixpath
 import re
 import sys
@@ -33,321 +31,10 @@ MAX_SHARED_STRINGS = 300_000
 MAX_PDF_PAGES = 300
 MAX_SHEETS = 10
 MAX_COLUMNS = 50
-SCAN_PAGES = 3  # 扫描版 PDF 最多附几页图
-DETECT_SAMPLE = 200_000
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # 设了密码的 Office 文件、老格式 .doc/.xls/.ppt
-
-TEXT_EXTS = set(
-    """
-    .txt .text .md .markdown .rst .log .csv .tsv .json .jsonl .ndjson .geojson .yaml .yml .toml .ini .cfg .conf
-    .properties .env .xml .svg .html .htm .xhtml .css .scss .sass .less .js .mjs .cjs .ts .tsx .jsx .vue .svelte
-    .py .pyw .pyi .ipynb .java .kt .kts .scala .groovy .gradle .go .rs .c .h .cpp .cc .cxx .hpp .hh .hxx .cs .fs
-    .fsx .swift .m .mm .rb .php .pl .pm .lua .r .sql .sh .bash .zsh .fish .ps1 .psm1 .bat .cmd .dart .ex .exs
-    .erl .hrl .hs .clj .cljs .edn .lisp .el .scm .vim .proto .graphql .gql .sol .asm .s .v .sv .vhd .vhdl .nim
-    .zig .jl .ml .mli .tf .hcl .nix .cmake .mk .dockerfile .diff .patch .srt .ass .ssa .vtt .lrc .tex .bib .sty
-    .cls .lock .gitignore .gitattributes .editorconfig .htaccess .reg .nfo
-    """.split()
-)
-TEXT_NAMES = {"dockerfile", "makefile", "readme", "license", "changelog", "procfile", "gemfile", "rakefile", "jenkinsfile"}
-TEXT_TYPES = {
-    "application/json",
-    "application/ld+json",
-    "application/x-ndjson",
-    "application/xml",
-    "application/javascript",
-    "application/x-javascript",
-    "application/x-sh",
-    "application/x-python",
-    "application/x-python-code",
-    "application/sql",
-    "application/x-yaml",
-    "application/yaml",
-    "application/toml",
-    "application/x-httpd-php",
-    "application/csv",
-}
-DOCX_TYPES = {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
-XLSX_TYPES = {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
-PPTX_TYPES = {"application/vnd.openxmlformats-officedocument.presentationml.presentation"}
-
-_UNSUPPORTED_GROUPS = {
-    "老版 Word 格式（.doc），另存为 .docx 或 PDF 再发": ".doc .dot .wps",
-    "老版 Excel 格式（.xls），另存为 .xlsx 或 CSV 再发": ".xls .xlt .et",
-    "老版 PPT 格式（.ppt），另存为 .pptx 或 PDF 再发": ".ppt .pot .dps",
-    "RTF 格式读不好，另存为 .docx 或 PDF 再发": ".rtf",
-    "压缩包，不会解压": ".zip .rar .7z .tar .gz .tgz .bz2 .xz .zst .lz .cab",
-    "音频，听不了": ".mp3 .wav .flac .m4a .aac .ogg .oga .opus .wma .amr .mid .midi",
-    "视频，看不了": ".mp4 .mov .mkv .avi .webm .flv .wmv .m4v .3gp .m2ts",
-    "程序或安装包": ".exe .msi .apk .ipa .dmg .pkg .deb .rpm .iso .img .bin .dll .so .dylib .jar .class .pyc .o",
-    "这种图片格式看不了，发 PNG 或 JPG 就行": ".heic .heif .avif .bmp .tif .tiff .psd .ai .raw .cr2 .nef .arw .dng .eps .xcf",
-    "这种格式读不了": ".pages .numbers .key .odt .ods .odp .epub .mobi .azw3 .xps .djvu .sqlite .db .ttf .otf .woff .woff2",
-}
-UNSUPPORTED_EXTS = {ext: reason for reason, exts in _UNSUPPORTED_GROUPS.items() for ext in exts.split()}
-
 
 class TooLarge(Exception):
     pass
-
-
-# ---------------------------------------------------------------------------
-# 分类
-# ---------------------------------------------------------------------------
-
-
-def classify(filename: str, content_type: str | None) -> tuple[str, str]:
-    """返回 (类型, 读不了的原因)。类型：text / pdf / docx / xlsx / pptx / sniff（不认识，下载下来看看）/ unsupported"""
-    name = (filename or "").lower()
-    base = name.rsplit("/", 1)[-1]
-    ext = os.path.splitext(base)[1] or (base if base.startswith(".") else "")
-    ctype = (content_type or "").split(";")[0].strip().lower()
-
-    if ext == ".pdf" or ctype == "application/pdf":
-        return "pdf", ""
-    if ext in (".docx", ".docm", ".dotx") or ctype in DOCX_TYPES:
-        return "docx", ""
-    if ext in (".xlsx", ".xlsm", ".xltx") or ctype in XLSX_TYPES:
-        return "xlsx", ""
-    if ext in (".pptx", ".pptm", ".ppsx", ".potx") or ctype in PPTX_TYPES:
-        return "pptx", ""
-    if ext in UNSUPPORTED_EXTS:
-        return "unsupported", UNSUPPORTED_EXTS[ext]
-    if ext in TEXT_EXTS or base in TEXT_NAMES or ctype.startswith("text/") or ctype in TEXT_TYPES:
-        return "text", ""
-    if ctype.startswith("audio/"):
-        return "unsupported", "音频，听不了"
-    if ctype.startswith("video/"):
-        return "unsupported", "视频，看不了"
-    if ctype.startswith("image/"):
-        return "unsupported", "这种图片格式看不了，发 PNG 或 JPG 就行"
-    return "sniff", ""
-
-
-# ---------------------------------------------------------------------------
-# 文本
-# ---------------------------------------------------------------------------
-
-_UTF16_32 = ["utf_16", "utf_16_be", "utf_16_le", "utf_32", "utf_32_be", "utf_32_le"]
-_HANGUL = re.compile(r"[\uac00-\ud7a3]")
-_KANA = re.compile(r"[\u3040-\u30ff]")  # 全角平假名、片假名
-_HALF_KANA = re.compile(r"[\uff61-\uff9f]")  # 半角片假名
-_HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-# 韩文里常用的音节（日常文本里九成以上的字都在这里面）。中文被误判成韩文编码时，解出来的音节大多不在里面
-_FREQUENT_HANGUL = frozenset(
-    "가각간갈감갔같개거건걸것게겠겨결경계고곤곧골곱곳공과곽관괄광괜괴굉교구국군권귀귄귤그극근글금긍기긴길김깃깅깊까깐깨꺼껏께꼭꼴꽃꿈꿔끔끝끼낌나낙난날남낮낯내낼냈냐냥너넌넓넘넣네넷녀녁년념녕노논놀놈농높놓"
-    "뇌누눈눌눠뉴늄느는늘능늦니닉닌님닙다닥단닫달닮담답닷당닿대댁댄댓더덕던덜덤덥데뎌도독돈돌돕동됐되된될됨됩두둘둥뒤뒷듈드득든듣들듯등디딘딩딱땅때땐떠떡떤떨떻떼또똑똥뚜뜨뜰뜻띄라락란랄람랍랐랑래랜랩랫략량"
-    "러런럼럽렀렇렉렌렘렛려렵렸령례로록론롤롭료루룹류르른를름릇릎리릭릴립링마막만많말맑맘맞매맥맨맵맷맹머먹먼멀멋메멘멤며면멸명모목몬몰몸못몽묘무묵문묻물뭇뭐뭔뭘뮤므미믹민밀밌밍및밑바박밖반받발밝밤밥방배백"
-    "뱀뱅버벅번벌범법벗벙벚베벤벨벼벽변별병보복볶본볼봄봉봐봤뵙부북분불붉붐붓붙뷔뷰브븐블비빈빌빗빙빛빠빨빵뺨뻐뻔뻗뼈뽀뽑뿌뿐삐사삭산살삶삼삽상새색샌샘생샤서석섞선설섬섭성세센셀셈셋셔셜셨소속손솔송쇄쇠쇼숍"
-    "수숙순술숨숫숲쉬쉰쉽슈슐스슨슬슴습슷승시식신실싫심십싱싶싸싼쌀쌍쌤써썸썼쏘쏟쑥쓰쓴씀씌씨씩아악안앉않알앓암압앗았앙앞애액앤앱야약얀양얘얜어억언얻얼엄업없엇었엉에엑엔엘엠여역연열엷염엽였영옆예옛오옥온올"
-    "옮옳옵옷와완왔왕왜외왼요욕용우욱운울움웃웅워원월웠웨웬웹위윈윗윙유육윤으은을음읍응의이익인일읽잃임입잇있잉잊잎자작잔잖잘잠잡잤장재잭쟁저적전절젊점접정젖제젝젠젤져졌조족존졸좀좁종좋좌죄죠주죽준줄줍중줘"
-    "쥐즈즉즐즘증지직진질짐집짓징짙짜짝짠짧째쩌쪽쫓쫙찌찍찜차착찬찮찰참창찾채책챙처척천철첨첫청체쳐초촌총최추축출춤충춰췄취츠측층치칙친칠침칭카칸칼캐캠캡커컨컬컴컵켓켜켰코콘콜콤콩쾌쿠퀘퀴큐크큰클큼키킨킬킹"
-    "타탁탄탈탑탓탕태택탭탱터턱턴털텀테텍텐텔템토톡톤톱통퇴투툼퉁튀튜트특튼틀틈티틴팀팁팅파판팔팝패팩팬팸팽퍼퍽펀펑페펙펜펴편펼평폐포폭폰폴퐁표푸풀품풍퓨퓰프픈플피픽핀필핏핑하학한할함합항해핸햇했행향허헌헐"
-    "험헤헬혀혁현혈협혔형혜호혹혼홀홍화확환활황회획효후훈훌훑훔훨휘휴흐흔흘흙흡흥희흰히힌힘"
-)
-
-
-_CHINESE = {"gb18030", "gbk", "gb2312", "hz", "big5", "big5hkscs", "cp950"}
-_PUA = re.compile(r"[\ue000-\uf8ff\ufffd]")
-_FAMILIES = {
-    "ko": ["cp949", "euc_kr", "johab"],
-    "ja-sjis": ["cp932", "shift_jis", "shift_jis_2004", "shift_jisx0213"],
-    "ja-euc": ["euc_jp", "euc_jis_2004", "euc_jisx0213"],
-}
-
-
-def _language_of(encoding: str) -> str:
-    e = encoding.lower().replace("-", "_")
-    if e.startswith("iso2022"):
-        return ""  # 7 位的转义编码，不会和 GBK / Big5 混淆
-    if e in ("cp949", "euc_kr", "johab", "uhc"):
-        return "ko"
-    if e.startswith("euc_j"):
-        return "ja-euc"
-    if "jis" in e or e == "cp932":
-        return "ja-sjis"
-    return ""
-
-
-def _plausible(text: str, language: str, *, min_hangul: int = 10) -> bool:
-    """检测说是韩文 / 日文编码时，看解出来的东西像不像真的韩文 / 日文。
-
-    中文文本（尤其是短的）常被误判成这几种编码，误判时解出来的东西有明显特征：
-    - 当成韩文：解出来的谚文音节一大半是不常用的，或者汉字占了三成以上；
-    - 当成 Shift_JIS：GBK / Big5 的首字节大多落在半角片假名区，解出来一大堆半角片假名；
-    - 当成 EUC-JP：GB2312 的字会变成另一些汉字，但几乎没有假名。
-    谚文太少（不到 10 个）的也不算，这个 bot 的用户主要说中文，拿不准就当中文。
-    language 是 zh-gb / zh-big5 时检查像不像中文（只在检测器没给出结果时用）。
-    """
-    han = len(_HAN.findall(text))
-    if language == "ko":
-        hangul = _HANGUL.findall(text)
-        if not hangul:
-            return False
-        frequent = sum(1 for c in hangul if c in _FREQUENT_HANGUL)
-        if len(hangul) < min_hangul:
-            # 字少的时候要求更严：没有汉字，而且每个音节都是常用的
-            return len(hangul) >= 4 and han == 0 and frequent == len(hangul)
-        return frequent >= len(hangul) * 0.75 and han <= len(hangul) * 0.3
-    kana = len(_KANA.findall(text))
-    if language == "ja-euc":
-        return kana > 0
-    if language == "ja-sjis":
-        half = len(_HALF_KANA.findall(text))
-        return kana + han > 0 and half <= (kana + han + half) * 0.3
-    # 中文（只在检测器放弃时用来挑编码）：绝大部分字是常用字，几乎没有假名、谚文、私用区字符
-    chars = _HAN.findall(text)
-    if not chars:
-        return False
-    junk = kana + len(_HANGUL.findall(text)) + len(_HALF_KANA.findall(text)) + len(_PUA.findall(text))
-    common = sum(1 for c in chars if _is_common_hanzi(c, language))
-    return junk <= len(chars) * 0.05 and common >= len(chars) * 0.6
-
-
-def _is_common_hanzi(char: str, language: str) -> bool:
-    """GB2312 一级字（3755 个常用简体字）/ Big5 常用字（5401 个）。"""
-    try:
-        if language == "zh-gb":
-            return 0xB0 <= char.encode("gb2312")[0] <= 0xD7
-        return 0xA440 <= int.from_bytes(char.encode("big5"), "big") <= 0xC67E
-    except UnicodeEncodeError:
-        return False
-
-
-def _sample(raw: bytes) -> bytes:
-    """检测编码用的开头一段。截在换行处，别把一个双字节字切成两半，否则检测会失败。"""
-    if len(raw) <= DETECT_SAMPLE:
-        return raw
-    sample = raw[:DETECT_SAMPLE]
-    newline = sample.rfind(b"\n")
-    return sample[: newline + 1] if newline > 0 else sample
-
-
-def _detect(sample: bytes) -> str | None:
-    try:
-        from charset_normalizer import from_bytes
-    except ImportError:
-        from_bytes = None
-    try:
-        return _choose_encoding(sample, from_bytes)
-    except Exception:
-        return None
-
-
-def _cjk_count(text: str) -> int:
-    return len(_HAN.findall(text)) + len(_KANA.findall(text)) + len(_HANGUL.findall(text))
-
-
-# 日文里很少见的假名：小写的あいうえお、ゎゐゑゔゕゖ、单独的浊点半浊点等。Big5 的常用字当成 EUC-JP 解时常冒出这些
-_RARE_KANA = re.compile(r"[\u3041\u3043\u3045\u3047\u3049\u308e\u3090\u3091\u3094-\u3096\u3099-\u309c\u30ee\u30f0\u30f1\u30f7-\u30fa]")
-
-
-def _clearly_japanese(text: str) -> bool:
-    kana = len(_KANA.findall(text))
-    return kana >= 3 and kana >= _cjk_count(text) * 0.3 and not _RARE_KANA.search(text)
-
-
-def _lenient(sample: bytes, encoding: str) -> str | None:
-    """宽松地解码：偶尔几个坏字节（比如 Big5 里的造字）不要紧，坏得多就算不是这个编码。"""
-    text = sample.decode(encoding, "replace")
-    bad = text.count("\ufffd")
-    non_ascii = len(text) - len(text.encode("ascii", "ignore"))
-    return None if bad > max(2, non_ascii * 0.01) else text
-
-
-def _choose_encoding(sample: bytes, from_bytes: Any) -> str | None:
-    """按 charset_normalizer 的排名挑编码，但不轻信“韩文 / 日文”的猜测（短的中文常被误判成它们）。"""
-    excluded = list(_UTF16_32)
-    trusted = True  # 还没否掉过韩文 / 日文的猜测时，检测结果照单全收
-    first_rejected: str | None = None  # 检测器最先猜的、被否掉的韩文 / 日文编码
-    weak_guess: str | None = None  # 像韩文，只是字太少、拿不准
-    chinese: list[str | None] = []
-
-    def chinese_reading() -> str | None:
-        """按中文（GB18030 / Big5）能不能读通，检测器说了算。只问一次。"""
-        if not chinese:
-            best = from_bytes(sample, cp_isolation=["gb18030", "big5"]).best()
-            chinese.append(best.encoding if best is not None else None)
-        return chinese[0]
-
-    if from_bytes is not None:
-        for _ in range(3):
-            results = from_bytes(sample, cp_exclusion=excluded)
-            if not results:
-                break
-            for match in results:  # 按可信度排好的
-                encoding = match.encoding
-                language = _language_of(encoding)
-                if not language:
-                    if trusted:
-                        return encoding
-                    if encoding in _CHINESE and chinese_reading():
-                        return chinese_reading()
-                    continue  # 否掉韩文 / 日文之后排在后面的其他编码不可信（按中文读不通时的 Big5-HKSCS、阿拉伯文之类）
-                text = sample.decode(encoding, "replace")
-                if _plausible(text, language):
-                    if (
-                        language == "ja-euc"
-                        and _cjk_count(text) < SHORT_TEXT
-                        and not _clearly_japanese(text)
-                        and chinese_reading()
-                    ):
-                        return chinese_reading()  # 短的 EUC-JP 和 Big5 光看字很难分，这里的用户多半说中文
-                    return encoding
-                if weak_guess is None and language == "ko" and _plausible(text, language, min_hangul=1):
-                    weak_guess = encoding
-                first_rejected = first_rejected or encoding
-                trusted = False
-                excluded += [e for e in _FAMILIES[language] if e not in excluded]
-            if chinese_reading():
-                return chinese_reading()  # 说是韩文 / 日文但解出来不像，按中文又读得通：多半是中文
-    # 检测器没给出能用的结果（比如符号很多的日文游戏脚本、有造字的 Big5 文件）：自己挨个试
-    for encoding, language in _FALLBACKS:
-        if language.startswith("zh") and first_rejected:
-            continue  # 检测器已经认定按中文读不通
-        text = _lenient(sample, encoding)
-        if text is not None and _plausible(text, language):
-            return encoding
-    # 还是没有：相信检测器最初的猜测（比如半角片假名很多的日文表格、汉字很多的韩文）
-    return weak_guess or first_rejected
-
-
-SHORT_TEXT = 40  # 中日韩文字少于这么多算短文本
-# 检测器放弃时挨个试的顺序。韩文的条件最严（中文几乎过不了）放最前；
-# EUC-JP 的假名在 Big5 里正好是一批常用字，所以 Big5 放在日文后面（Big5 解成 EUC-JP 会有大量坏字节，不会误认）
-_FALLBACKS = [
-    ("cp949", "ko"),
-    ("gb18030", "zh-gb"),
-    ("cp932", "ja-sjis"),
-    ("euc_jp", "ja-euc"),
-    ("big5", "zh-big5"),
-]
-
-
-def decode_text(raw: bytes) -> str | None:
-    """解码文本文件；看起来是二进制时返回 None。UTF-8 优先，老文件兼容 GBK/GB18030、Big5，以及日文、韩文的老编码。"""
-    if raw.startswith(codecs.BOM_UTF8):
-        return raw[len(codecs.BOM_UTF8) :].decode("utf-8", "replace")
-    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):  # 要先于 UTF-16 判断，它们的 BOM 开头一样
-        return raw.decode("utf-32", "replace")
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return raw.decode("utf-16", "replace")
-    if b"\x00" in raw[:DETECT_SAMPLE]:  # 二进制文件：开头一段里有 NUL（只看前 8 KB 会漏掉后面才出现的）
-        return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    encoding = _detect(_sample(raw))
-    if encoding:
-        try:
-            return raw.decode(encoding, "replace")
-        except LookupError:
-            pass
-    for encoding in ("gb18030", "big5"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace")
 
 
 def tidy(text: str) -> str:
@@ -367,41 +54,6 @@ def cut(text: str, max_chars: int) -> tuple[str, bool]:
     if newline > max_chars * 0.9:
         head = head[:newline]
     return head.rstrip(), True
-
-
-def _notebook(text: str) -> str:
-    """Jupyter 笔记本：只要单元格的代码和文字，不要输出（输出里常有大段 base64 图片）。"""
-    try:
-        cells = json.loads(text).get("cells") or []
-    except (ValueError, AttributeError):
-        return text
-    if not isinstance(cells, list):
-        return text  # 不像正常的笔记本：当普通文本读
-    out = []
-    for cell in cells:
-        if not isinstance(cell, dict):
-            continue
-        source = cell.get("source") or ""
-        source = "".join(str(s) for s in source) if isinstance(source, list) else str(source)
-        out.append(f"[{cell.get('cell_type', 'cell')}]\n{source}")
-    return "\n\n".join(out)
-
-
-def _text(raw: bytes, filename: str, max_chars: int) -> dict[str, Any]:
-    text = decode_text(raw)
-    if text is None:
-        return {"error": "不是文本文件，这种格式读不了"}
-    if filename.lower().endswith(".ipynb"):
-        text = _notebook(text)
-    text = text.lstrip()  # 开头一大段空白不算内容，也别占了下面那个窗口
-    window = max_chars * 2 + 10_000
-    work = tidy(text[:window])  # 只整理会用到的那一段
-    if not work:
-        return {"kind": "文本", "detail": "是空文件"}
-    body, truncated = cut(work, max_chars)
-    truncated = truncated or len(text) > window
-    detail = f"只读了前 {len(body)} 字（全文约 {len(text)} 字）" if truncated else ""
-    return {"kind": "文本", "text": body, "detail": detail, "truncated": truncated}
 
 
 # ---------------------------------------------------------------------------
@@ -448,42 +100,18 @@ def _pdf(raw: bytes, max_chars: int) -> dict[str, Any]:
             used += len(block) + 2
             real_chars += len(re.sub(r"\s", "", page_text))
 
-    images: list[str] = []
-    if real_chars < 20 * max(1, min(done, 3)):
-        # 文字很少：多半是扫描件或照片做成的 PDF，附上前几页的图
-        images = _pdf_page_images(reader, min(total, SCAN_PAGES))
     body, truncated = cut("\n\n".join(parts), max_chars)
-    if not body and not images:
-        return {"error": f"PDF（共 {total} 页）里没有能读的文字"}
     detail = f"共 {total} 页"
     if body and truncated:
         pages = re.findall(r"^\[第 (\d+) 页\]$", body, re.M)
         detail += f"，文字只读到第 {pages[-1] if pages else 1} 页"
     elif body and done < total:
         detail += f"，文字只读到第 {done} 页"
-    if images:
-        detail += f"，文字很少（可能是扫描件），附上前 {len(images)} 页的图"
-    return {"kind": "PDF", "text": body, "detail": detail, "images": images, "truncated": truncated or done < total}
-
-
-def _pdf_page_images(reader: Any, pages: int) -> list[str]:
-    from .images import to_data_uri
-
-    out = []
-    for index in range(pages):
-        best = b""
-        try:
-            for image in reader.pages[index].images:
-                data = image.data
-                if len(data) > len(best):
-                    best = data
-        except Exception:
-            continue
-        if best:
-            uri = to_data_uri(best, max_side=1400)
-            if uri:
-                out.append(uri)
-    return out
+    result = {"kind": "PDF", "text": body, "detail": detail, "truncated": truncated or done < total}
+    if real_chars < 20 * max(1, min(done, 3)):
+        # 文字很少：多半是扫描件或照片做成的 PDF，由主程序附上前几页的图
+        result["scan"] = True
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -932,17 +560,12 @@ def _clean_result(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def extract_bytes(raw: bytes, filename: str, content_type: str | None, max_chars: int) -> dict[str, Any]:
-    """纯函数：把文件内容转成文字。返回可以转成 FileText 的 dict。"""
-    kind, reason = classify(filename, content_type)
-    if kind == "unsupported":
-        return {"error": reason}
-    if kind in ("docx", "xlsx", "pptx") and raw.startswith(OLE_MAGIC):
+def extract_bytes(raw: bytes, kind: str, max_chars: int) -> dict[str, Any]:
+    """纯函数：把文件内容转成文字。kind 是 pdf / docx / xlsx / pptx。返回可以转成 FileText 的 dict。"""
+    if kind != "pdf" and raw.startswith(OLE_MAGIC):
         return {"error": "这个 Office 文件设了密码（或者其实是老格式），读不了"}
-    readers = {"text": _text, "sniff": _text, "pdf": _pdf, "docx": _docx, "xlsx": _xlsx, "pptx": _pptx}
+    readers = {"pdf": _pdf, "docx": _docx, "xlsx": _xlsx, "pptx": _pptx}
     try:
-        if kind in ("text", "sniff"):
-            return _clean_result(_text(raw, filename, max_chars))
         return _clean_result(readers[kind](raw, max_chars))
     except MemoryError:
         return {"error": "文件太复杂，读的时候内存不够"}
@@ -960,10 +583,6 @@ def extract_bytes(raw: bytes, filename: str, content_type: str | None, max_chars
 
 
 CHILD_READY = b"dsbot-child-ready\n"  # 管道协议固定用 LF，包括 Windows
-# 先导入这种文件用得到的库，装了却导入不了就算启动失败（classify 的类型 -> 库；没列的类型一个都不用）：文本不是 UTF-8 时
-# 要猜编码；PDF 要 pypdf，扫描件还要 Pillow 缩页面图；Office 文件只用标准库。全都导入的话，读一个文本、Word 文件也要多等
-# 一百多毫秒（NAS 上实测）
-_PRELOAD_FOR = {"text": ("charset_normalizer",), "sniff": ("charset_normalizer",), "pdf": ("pypdf", "PIL.Image")}
 
 
 class _CappedStderr(io.TextIOBase):
@@ -984,7 +603,7 @@ class _CappedStderr(io.TextIOBase):
         self.inner.flush()
 
 
-def parse_stdin(filename: str, content_type: str | None, max_chars: int) -> None:
+def parse_stdin(kind: str, max_chars: int) -> None:
     """子进程的主体：导入要用的库，报一声准备好了，再从标准输入读文件，把结果写到标准输出。"""
     import importlib.util
     import warnings
@@ -992,14 +611,14 @@ def parse_stdin(filename: str, content_type: str | None, max_chars: int) -> None
     sys.stderr = _CappedStderr(sys.stderr)
     warnings.simplefilter("ignore")
     logging.getLogger("pypdf").setLevel(logging.ERROR)
-    for name in _PRELOAD_FOR.get(classify(filename, content_type)[0], ()):
-        if importlib.util.find_spec(name.split(".")[0]) is not None:
-            importlib.import_module(name)  # 导入不了（比如没权限读）就在这里失败，不会打印下面这行
+    # 只有 PDF 要用别的库，Office 文件用标准库读：少等一百多毫秒（NAS 上实测）
+    if kind == "pdf" and importlib.util.find_spec("pypdf") is not None:
+        importlib.import_module("pypdf")  # 导入不了（比如没权限读）就在这里失败，不会打印下面这行
     output = sys.stdout.buffer
     output.write(CHILD_READY)  # 启动好了；文件内容到这之后才读
     output.flush()
     try:
-        result = extract_bytes(sys.stdin.buffer.read(), filename, content_type, max_chars)
+        result = extract_bytes(sys.stdin.buffer.read(), kind, max_chars)
     except MemoryError:
         result = {"error": "文件太复杂，读的时候内存不够"}
     except Exception as exc:

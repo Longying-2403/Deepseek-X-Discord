@@ -1,4 +1,4 @@
-"""Rust 端的单次解析子进程。先降权、限制资源，再从管道接收附件。"""
+"""读 PDF 和 Office 文档的单次子进程。先限制资源，再从管道接收附件。"""
 
 import json
 import os
@@ -8,12 +8,9 @@ import sys
 def restrict():
     if os.name != "posix":
         return {}
+    # 主程序以 root 运行时，会把这里换成 nobody 用户再启动
     if os.geteuid() == 0:
-        os.setgroups([])
-        os.setgid(65534)
-        os.setuid(65534)
-        if os.geteuid() != 65534 or os.getegid() != 65534 or os.getgroups():
-            raise PermissionError("worker identity")
+        raise PermissionError("worker identity")
     import resource
 
     limits = {}
@@ -30,34 +27,6 @@ def restrict():
     return dict(limits, uid=os.geteuid(), gid=os.getegid(), groups=os.getgroups())
 
 
-def image(args, images):
-    raw = sys.stdin.buffer.read(images.MAX_RAW_BYTES + 1)
-    if not raw or len(raw) > images.MAX_RAW_BYTES:
-        return
-    op = args["op"]
-    limit = int(args.get("max_bytes", 0))
-    side = int(args.get("side", 0))
-    cap = images.MAX_PIXELS
-    if op == "picture":
-        cap = images.FULL_DECODE_MAX_PIXELS
-        pixels = images.pixel_count(raw)
-        if pixels is None or pixels > cap or images.is_animated(raw):
-            return
-    uri = ""
-    if op in ("image", "picture"):
-        uri = images.to_data_uri(raw, side, max_pixels=cap)
-        if not uri:
-            return
-    mime, data = "", b""
-    if op in ("upload", "picture"):
-        result = images.upload_ready(raw, limit, max_pixels=cap)
-        if result is None:
-            return
-        data, mime = result
-    # 数据可能包含换行，因此只有第一行是元数据。图片二进制原样传回，避免再次 base64 编码。
-    sys.stdout.buffer.write(json.dumps({"mime": mime, "uri": uri}).encode("ascii") + b"\n" + data)
-
-
 def main():
     limits = restrict()
     sys.path.insert(0, os.getcwd())
@@ -67,24 +36,15 @@ def main():
     if len(line) > 32768 or not line.endswith(b"\n"):
         raise ValueError("worker header")
     args = json.loads(line)
-    op = args["op"]
-    if op == "file":
-        files.parse_stdin(args["filename"], args["content_type"], args["max_chars"])
+    if args["op"] == "file":
+        files.parse_stdin(args["kind"], args["max_chars"])
         return
-    from dsbot import images
-    from PIL import Image  # noqa: F401
+    # probe：看看身份、上限，库读不读得到
+    import pypdf  # noqa: F401
 
-    if op == "probe":
-        import charset_normalizer  # noqa: F401
-        import pypdf  # noqa: F401
-
-        limits["isolated"] = bool(sys.flags.isolated)
-        limits["clean_env"] = not {"DISCORD_TOKEN", "DEEPSEEK_API_KEY", "PYTHONPATH"}.intersection(os.environ)
-        sys.stdout.buffer.write(files.CHILD_READY + json.dumps(limits).encode("ascii"))
-        return
-    sys.stdout.buffer.write(files.CHILD_READY)
-    sys.stdout.buffer.flush()
-    image(args, images)
+    limits["isolated"] = bool(sys.flags.isolated)
+    limits["clean_env"] = not {"DISCORD_TOKEN", "DEEPSEEK_API_KEY", "PYTHONPATH"}.intersection(os.environ)
+    sys.stdout.buffer.write(files.CHILD_READY + json.dumps(limits).encode("ascii"))
 
 
 main()

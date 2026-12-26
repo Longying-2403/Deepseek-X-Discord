@@ -1,4 +1,4 @@
-# 第一步编译 Rust 主程序，第二步装上读附件、处理图片和点歌要用的 Python 和 ffmpeg。
+# 第一步编译 Rust 主程序，第二步装上读 PDF、Office 文档和点歌要用的 Python 和 ffmpeg。
 FROM rust:1.100.1-bookworm AS build
 WORKDIR /app
 COPY rust/Cargo.toml rust/Cargo.lock ./rust/
@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
-# 官方镜像删掉了标准库的 .pyc，上面又关掉了运行时写 .pyc。不先编译，每读一个附件都要从头编译一遍，NAS 上多花约 1 秒。
+# 官方镜像删掉了标准库的 .pyc，上面又关掉了运行时写 .pyc。不先编译，每读一份文档都要从头编译一遍，NAS 上多花约 1 秒。
 RUN python -m compileall -q -x site-packages "$(python -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" || true
 COPY --from=build /app/rust/target/release/dsbot /usr/local/bin/dsbot
 COPY dsbot/*.py ./dsbot/

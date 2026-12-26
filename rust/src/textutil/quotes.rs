@@ -100,10 +100,14 @@ pub(crate) fn names_secret(words: &[String]) -> bool {
         })
 }
 
+/// 繁体字换成简体，别的字不变。
+pub(crate) fn simplified(c: char) -> char {
+    T2S.get(&c).copied().unwrap_or(c)
+}
+
 /// 消息撤回保留原来的人称，避免把提问中的“我”当成引文里的“你”。繁体和简体算同一个字。
 pub(crate) fn message_tokens(text: &str) -> Vec<String> {
-    let simple = |c| T2S.get(&c).copied().unwrap_or(c);
-    let normalized: String = text.nfkc().default_case_fold().map(simple).collect();
+    let normalized: String = text.nfkc().default_case_fold().map(simplified).collect();
     TOKEN
         .find_iter(&normalized)
         .map(|m| m.as_str().to_owned())
@@ -114,7 +118,7 @@ pub fn quote_tokens(text: &str) -> Vec<String> {
     let normalized: String = text
         .nfkc()
         .default_case_fold()
-        .map(|c| match T2S.get(&c).copied().unwrap_or(c) {
+        .map(|c| match simplified(c) {
             '我' | '你' | '妳' | '您' | '她' | '它' | '牠' | '祂' => '他',
             c => c,
         })

@@ -8,7 +8,7 @@ pub use quotes::{
     QUOTE_GRAM, QUOTE_MIN, QUOTE_RUN, QUOTE_TOTAL, Said, quote_tokens, quoted_cards, quotes_card,
     touches_card,
 };
-pub(crate) use quotes::{message_tokens, names_secret, recognizable};
+pub(crate) use quotes::{message_tokens, names_secret, recognizable, simplified};
 
 pub const DISCORD_LIMIT: usize = 2000;
 const FENCE: &str = "```";
