@@ -1,15 +1,9 @@
-//! DeepSeek 群友逐步迁移到 Rust 的核心逻辑。
+//! DeepSeek 群友：像群友一样待在 Discord 服务器里的聊天 Bot。
 
 #![forbid(unsafe_code)]
 
-/// 和 dsbot/__init__.py 的版本号一致，测试会核对。
-macro_rules! version {
-    () => {
-        "3.1.0"
-    };
-}
-pub(crate) use version;
-pub const VERSION: &str = version!();
+/// 版本号只写在 Cargo.toml 里。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod actions;
 pub mod config;

@@ -212,7 +212,7 @@ async fn cancelled_request_ignores_late_result_and_keeps_session() {
 /// 可选的跨语言实测。使用真实的 Python WebSocket 客户端，但用回显函数代替系统操作。
 #[tokio::test]
 async fn python_agent_interoperates_without_opening_real_programs() {
-    let Some(python) = std::env::var_os("DSBOT_TEST_PYTHON") else {
+    let Some(python) = std::env::var_os("DSBOT_PYTHON") else {
         return;
     };
     let server = Server::start().await;

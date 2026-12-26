@@ -2,17 +2,13 @@
 
 DeepSeek 的接口只收图片，文档要先在这边转成文字。
 
-所有文件都在子进程里解析：限内存、限 CPU，超时就杀掉，坏文件或恶意文件最多让这一次读取失败。
-bot 以 root 运行时（Docker 里默认就是），子进程会降成 nobody 用户，读不到 bot 进程的环境变量（token、API key）。
-
-单独运行（子进程入口）：python -m dsbot.files '{"filename": ..., "content_type": ..., "max_chars": ...}' < 文件
+每个文件开一个子进程来解析，由 Rust 主程序启动（rust/src/files/worker.py）：先换成 nobody 用户，
+再限内存、限 CPU，超时就杀掉。坏文件或恶意文件最多让这一次读取失败，也读不到 bot 的密钥。
 """
 
 from __future__ import annotations
 
-import asyncio
 import codecs
-import errno
 import io
 import json
 import logging
@@ -24,19 +20,13 @@ import sys
 import zipfile
 import zlib
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Iterator
 from xml.etree import ElementTree as ET
 
-from .models import FileText
 from .textutil import clean_text
 
 log = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CHILD_MEMORY_BYTES = 1024 * 1024 * 1024  # 子进程最多用 1 GB 内存
-CHILD_CPU_SECONDS = 60
-CHILD_UID = 65534  # nobody
 MAX_XML_BYTES = 25 * 1024 * 1024  # Word / PPT 里单个 XML 解压后的上限（防 zip 炸弹）
 MAX_SHEET_BYTES = 400 * 1024 * 1024  # Excel 工作表是边解压边解析、读够就停的，上限可以大一些
 MAX_SHARED_STRINGS = 300_000
@@ -44,7 +34,6 @@ MAX_PDF_PAGES = 300
 MAX_SHEETS = 10
 MAX_COLUMNS = 50
 SCAN_PAGES = 3  # 扫描版 PDF 最多附几页图
-SNIFF_MAX_BYTES = 2 * 1024 * 1024  # 不认识的扩展名：不超过这个大小才下载下来看看是不是文本
 DETECT_SAMPLE = 200_000
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # 设了密码的 Office 文件、老格式 .doc/.xls/.ppt
 
@@ -131,10 +120,6 @@ def classify(filename: str, content_type: str | None) -> tuple[str, str]:
     if ctype.startswith("image/"):
         return "unsupported", "这种图片格式看不了，发 PNG 或 JPG 就行"
     return "sniff", ""
-
-
-def max_bytes_for(kind: str, limit: int) -> int:
-    return min(limit, SNIFF_MAX_BYTES) if kind == "sniff" else limit
 
 
 # ---------------------------------------------------------------------------
@@ -974,227 +959,15 @@ def extract_bytes(raw: bytes, filename: str, content_type: str | None, max_chars
         return {"error": f"解析失败（{name}）"}
 
 
-def _import_paths() -> list[str]:
-    return [p for p in sys.path if p and os.path.exists(p)]
-
-
-def _child_env() -> dict[str, str]:
-    """子进程只拿最少的环境变量：解析不受信任的文件时，碰不到 token 和 API key。
-
-    PYTHONPATH 设成和 bot 一样的搜索路径：降成 nobody 后，装在 root 用户目录里的库也照样找得到。
-    """
-    keep = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")
-    env = {k: os.environ[k] for k in keep if k in os.environ}
-    env.update({"PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"})
-    env["PYTHONPATH"] = os.pathsep.join(_import_paths())
-    return env
-
-
-def _others_can_use(path: str | Path, *, read: bool) -> bool:
-    """其他用户（nobody）能不能用到这个路径：一路上的目录都能进，本身能读/能执行。"""
-    try:
-        target = Path(path).resolve()
-        mode = target.stat().st_mode
-        need = 0o005 if target.is_dir() else (0o004 if read else 0o001)
-        if mode & need != need:
-            return False
-        for parent in target.parents:
-            if parent.stat().st_mode & 0o001 == 0:
-                return False
-        return True
-    except OSError:
-        return False
-
-
-_drop_privileges: bool | None = None
-_NOBODY = {"user": CHILD_UID, "group": CHILD_UID, "extra_groups": []}
-_CHILD_LIBRARIES = ("pypdf", "charset_normalizer", "cryptography", "PIL")  # 子进程会用到的第三方库
-
-
-def _child_needs() -> list[tuple[str | Path, bool]]:
-    """子进程要用到的东西：(路径, 是要读还是要执行)。"""
-    import importlib.util
-
-    stdlib = Path(os.__file__).parent
-    needs: list[tuple[str | Path, bool]] = [(sys.executable, False), (stdlib, True), (PROJECT_ROOT, True)]
-    if (stdlib / "lib-dynload").exists():
-        needs.append((stdlib / "lib-dynload", True))
-    needs += [(f, True) for f in (PROJECT_ROOT / "dsbot").glob("*.py")]
-    for name in _CHILD_LIBRARIES:
-        try:
-            spec = importlib.util.find_spec(name)
-        except (ImportError, ValueError):
-            continue
-        if spec is not None and spec.origin:
-            needs.append((Path(spec.origin).parent, True))
-    return needs
-
-
-def _child_user() -> dict[str, Any]:
-    """bot 以 root 运行时（Docker 里默认如此），子进程降成 nobody，读不到 bot 进程的 /proc/…/environ（token、API key）。
-
-    只有 nobody 读得到 Python、bot 的代码和装的库时才降权；否则（比如库装在 /root 下）照常运行并提醒一次。
-    权限位看着没问题、实际上 nobody 还是启动不了（比如 ACL）时，由 _check_dropping 确认后改为不降权。
-    """
-    global _drop_privileges
-    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
-        return {}
-    if _drop_privileges is None:
-        _drop_privileges = all(_others_can_use(p, read=r) for p, r in _child_needs())
-        if not _drop_privileges:
-            log.warning(
-                "解析文件的子进程没法降成 nobody 运行（Python、bot 的代码或者装的库所在的目录其他用户读不到），"
-                "会以当前用户运行。用 Docker 部署就没有这个问题。"
-            )
-    return dict(_NOBODY) if _drop_privileges else {}
-
-
 CHILD_READY = b"dsbot-child-ready\n"  # 管道协议固定用 LF，包括 Windows
-_PRELOAD = ("pypdf", "charset_normalizer", "PIL.Image")  # 子进程启动时就导入（装了的话），导入不了算启动失败
-# 读文件时只先导入这种文件用得到的那几个（classify 的类型 -> 库；没列的类型一个都不用）：文本不是 UTF-8 时要猜编码；
-# PDF 要 pypdf，扫描件还要 Pillow 缩页面图；Office 文件只用标准库。全都导入的话，读一个文本、Word 文件也要多等一百多毫秒
-# （NAS 上实测）。不带文件、只看子进程能不能启动时（_probe）还是全部导入
+# 先导入这种文件用得到的库，装了却导入不了就算启动失败（classify 的类型 -> 库；没列的类型一个都不用）：文本不是 UTF-8 时
+# 要猜编码；PDF 要 pypdf，扫描件还要 Pillow 缩页面图；Office 文件只用标准库。全都导入的话，读一个文本、Word 文件也要多等
+# 一百多毫秒（NAS 上实测）
 _PRELOAD_FOR = {"text": ("charset_normalizer",), "sniff": ("charset_normalizer",), "pdf": ("pypdf", "PIL.Image")}
-_preload: list[str] | None = None
-_checking_drop = False
-
-
-def _preload_libraries(kind: str | None = None) -> list[str]:
-    """子进程启动时先导入的库（装了的）。kind：要读的文件是哪种（classify 的类型）；不填就是全部。"""
-    global _preload
-    if _preload is None:
-        import importlib.util
-
-        found = []
-        for name in _PRELOAD:
-            try:
-                if importlib.util.find_spec(name.split(".")[0]) is not None:
-                    found.append(name)
-            except (ImportError, ValueError):
-                pass
-        _preload = found
-    if kind is None:
-        return _preload
-    wanted = _PRELOAD_FOR.get(kind, ())
-    return [name for name in _preload if name in wanted]
-
-
-def _looks_like_permission_problem(stderr: bytes) -> bool:
-    """子进程在读文件之前就退出了：看是不是没权限读代码或库（这时还没碰文件内容，输出是可信的）。"""
-    text = stderr.decode("utf-8", "replace")
-    return any(s in text for s in ("PermissionError", "Permission denied", "ModuleNotFoundError", "ImportError"))
-
-
-def _child_args(kind: str | None = None, **extra: Any) -> str:
-    """给子进程的参数。kind：要读的文件是哪种（只先导入它用得到的库）；不填（只看能不能启动）就全部导入。"""
-    return json.dumps({**extra, "libs": _preload_libraries(kind)})  # 纯 ASCII
-
-
-async def _spawn(args: str, user: dict[str, Any], *, stdin: int) -> Any:
-    return await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "dsbot.files",
-        args,
-        stdin=stdin,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(PROJECT_ROOT),
-        env=_child_env(),
-        **user,
-    )
-
-
-async def _probe(user: dict[str, Any]) -> str:
-    """不给任何文件、只开一个子进程看能不能启动。返回 ok / permission / other。"""
-    try:
-        proc = await _spawn(_child_args(probe=True), user, stdin=asyncio.subprocess.DEVNULL)
-    except OSError as exc:
-        return "permission" if exc.errno in (errno.EACCES, errno.EPERM) else "other"
-    except (NotImplementedError, ValueError):
-        return "other"
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), 30)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        return "other"
-    if out.startswith(CHILD_READY):
-        return "ok"
-    return "permission" if _looks_like_permission_problem(err) else "other"
-
-
-async def _check_dropping(failure: str, detail: str) -> None:
-    """以 nobody 运行的子进程没启动起来。如果确实是 nobody 没权限（不带任何文件再试一次确认，当前用户能启动），
-    以后就不降权了；内存不够之类的暂时问题不算，下次照样降权。触发这次失败的文件不会改用当前用户去读。"""
-    global _checking_drop, _drop_privileges
-    if failure != "permission" or _checking_drop or not _drop_privileges:
-        return
-    _checking_drop = True
-    try:
-        if await _probe(dict(_NOBODY)) == "permission" and await _probe({}) == "ok":
-            _drop_privileges = False
-            log.warning("解析文件的子进程以 nobody 运行时没权限启动（%s），以后改用当前用户运行。", detail[-300:].strip())
-    finally:
-        _checking_drop = False
-
-
-async def _run_child(raw: bytes, filename: str, content_type: str | None, max_chars: int, timeout: float) -> dict[str, Any]:
-    user = _child_user()
-    # 子进程里 extract_bytes 也是照文件名和类型分的：这里按同一种先导入它用得到的库
-    args = _child_args(classify(filename, content_type)[0], filename=filename, content_type=content_type, max_chars=max_chars)
-    unavailable = {"error": "bot 这边解析文件的进程启动不了，暂时读不了文件", "transient": True}
-    try:
-        proc = await _spawn(args, user, stdin=asyncio.subprocess.PIPE)
-    except (OSError, NotImplementedError, ValueError) as exc:
-        log.warning("开不了解析文件的子进程：%r", exc)
-        if user:
-            permission = isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)
-            await _check_dropping("permission" if permission else "other", repr(exc))
-        if classify(filename, content_type)[0] in ("text", "sniff"):
-            # 纯文本的处理都是线性的，在主进程里做也安全
-            return await asyncio.to_thread(extract_bytes, raw, filename, content_type, max_chars)
-        return unavailable
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(raw), timeout)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        log.info("解析文件 %s 超时（%g 秒）", filename, timeout)
-        return {"error": "文件太复杂，读了太久没读完"}
-    if not out.startswith(CHILD_READY):
-        # 还没开始读文件就退出了：是 bot 这边的问题（缺库、没权限、内存不够），不是文件的问题
-        detail = err.decode("utf-8", "replace")[-500:]
-        log.error("解析文件的子进程启动不了：%s", detail)
-        if user:
-            await _check_dropping("permission" if _looks_like_permission_problem(err) else "other", detail)
-        return unavailable
-    out = out[len(CHILD_READY) :]
-    if proc.returncode != 0 or not out:
-        log.info("解析文件 %s 的子进程失败（返回码 %s）：%s", filename, proc.returncode, err.decode("utf-8", "replace")[-500:])
-        return {"error": "文件太复杂或者损坏了，没读出来"}
-    try:
-        return json.loads(out.decode("utf-8"))
-    except ValueError:
-        return {"error": "解析失败"}
-
-
-async def read_file(raw: bytes, filename: str, content_type: str | None, max_chars: int, timeout: float = 30.0) -> FileText:
-    """读一个已经下载好的文件（在子进程里解析）。"""
-    kind, reason = classify(filename, content_type)
-    if kind == "unsupported":
-        return FileText(error=reason)
-    return FileText.from_dict(await _run_child(raw, filename, content_type, max_chars, timeout))
 
 
 class _CappedStderr(io.TextIOBase):
-    """pypdf 遇到坏文件会刷大量警告；子进程只留开头一点，免得父进程攒一大堆。"""
+    """pypdf 遇到坏文件会刷大量警告；子进程只留开头一点，免得主程序攒一大堆。"""
 
     def __init__(self, inner: Any, limit: int = 20_000):
         self.inner = inner
@@ -1211,46 +984,25 @@ class _CappedStderr(io.TextIOBase):
         self.inner.flush()
 
 
-def _limit_resources() -> None:
-    try:
-        import resource
-    except ImportError:  # Windows
-        return
-    for limit, value in ((resource.RLIMIT_AS, CHILD_MEMORY_BYTES), (resource.RLIMIT_CPU, CHILD_CPU_SECONDS)):
-        try:
-            soft, hard = resource.getrlimit(limit)
-            value = value if hard == resource.RLIM_INFINITY else min(value, hard)
-            resource.setrlimit(limit, (value, hard))
-        except (ValueError, OSError):
-            pass
-
-
-def _child_main() -> None:
-    import importlib
+def parse_stdin(filename: str, content_type: str | None, max_chars: int) -> None:
+    """子进程的主体：导入要用的库，报一声准备好了，再从标准输入读文件，把结果写到标准输出。"""
+    import importlib.util
     import warnings
 
-    _limit_resources()
     sys.stderr = _CappedStderr(sys.stderr)
     warnings.simplefilter("ignore")
     logging.getLogger("pypdf").setLevel(logging.ERROR)
-    args = json.loads(sys.argv[1])  # bot 自己生成的参数
-    for name in args.get("libs") or []:
-        importlib.import_module(name)  # 装了的库先导入：导入不了（比如没权限读）就在这里失败，不会打印下面这行
+    for name in _PRELOAD_FOR.get(classify(filename, content_type)[0], ()):
+        if importlib.util.find_spec(name.split(".")[0]) is not None:
+            importlib.import_module(name)  # 导入不了（比如没权限读）就在这里失败，不会打印下面这行
     output = sys.stdout.buffer
     output.write(CHILD_READY)  # 启动好了；文件内容到这之后才读
     output.flush()
-    if args.get("probe"):
-        return
     try:
-        raw = sys.stdin.buffer.read()
-        result = extract_bytes(raw, str(args["filename"]), args.get("content_type"), int(args["max_chars"]))
+        result = extract_bytes(sys.stdin.buffer.read(), filename, content_type, max_chars)
     except MemoryError:
         result = {"error": "文件太复杂，读的时候内存不够"}
     except Exception as exc:
         result = {"error": f"解析失败（{type(exc).__name__}）"}
     output.write(json.dumps(result).encode("ascii"))
     output.flush()
-
-
-if __name__ == "__main__":
-    _child_main()

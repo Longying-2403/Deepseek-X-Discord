@@ -97,7 +97,7 @@ fn setup(dir: &Path) -> Result<(App, Network), Box<dyn std::error::Error>> {
     app.cfg.bot.server_meme_dir = dir.join("servers").display().to_string();
     app.cfg.engine.typing_min_seconds = 0.;
     app.cfg.engine.typing_max_seconds = 0.;
-    if let Some(python) = std::env::var_os("DSBOT_TEST_PYTHON") {
+    if let Some(python) = std::env::var_os("DSBOT_PYTHON") {
         let project = std::env::var_os("DSBOT_TEST_PROJECT")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
@@ -217,7 +217,7 @@ async fn a_paused_upload_does_not_block_another_guilds_commands_chat_or_reminder
     assert_eq!(app.db.reminder(rid)?.unwrap().status, "done");
     assert!(library(&app).find(1, "色卡").is_none());
 
-    if std::env::var_os("DSBOT_TEST_PYTHON").is_some() {
+    if std::env::var_os("DSBOT_PYTHON").is_some() {
         app.mock.paused.release.notify_one();
         bot.drain().await?;
         assert!(library(&app).find(1, "色卡").is_some());
@@ -233,7 +233,7 @@ async fn a_paused_upload_does_not_block_another_guilds_commands_chat_or_reminder
 
 #[tokio::test(flavor = "current_thread")]
 async fn same_guild_uploads_are_acknowledged_promptly_and_saved_in_order() -> Test {
-    if std::env::var_os("DSBOT_TEST_PYTHON").is_none() {
+    if std::env::var_os("DSBOT_PYTHON").is_none() {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
@@ -273,7 +273,7 @@ async fn same_guild_uploads_are_acknowledged_promptly_and_saved_in_order() -> Te
 
 #[tokio::test(flavor = "current_thread")]
 async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
-    if std::env::var_os("DSBOT_TEST_PYTHON").is_none() {
+    if std::env::var_os("DSBOT_PYTHON").is_none() {
         return Ok(());
     }
     for (iid, token, saved) in [(715, "rejected", true), (716, "later", false)] {
@@ -319,7 +319,7 @@ async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
 
 #[tokio::test(flavor = "current_thread")]
 async fn loss_of_management_rights_or_original_channel_blocks_a_late_upload() -> Test {
-    if std::env::var_os("DSBOT_TEST_PYTHON").is_none() {
+    if std::env::var_os("DSBOT_PYTHON").is_none() {
         return Ok(());
     }
     for change in ["member", "channel", "role"] {

@@ -1,17 +1,13 @@
-"""2.2.1：从播放队列里删歌、清空队列，/ds-music 删除 输入时列出队列里的歌，模型也知道有哪些斜杠指令。"""
+"""从播放队列里删歌、清空队列，以及 /ds-music 删除 输入时列出队列里的歌。"""
 
 import asyncio
-import json
 import unittest
 
 import test_music as tm
-from helpers import CHANNEL, GUILD
+from helpers import CHANNEL, GUILD, system_rules
 
 import dsbot.music as music
-from dsbot.actions import parse_actions
 from dsbot.music import Track, positions, title_matches
-from dsbot.prompts import SYSTEM_RULES
-from dsbot.render import assistant_text
 
 LABEL = "（UP主：UP） [3:20]"  # FakeSource 默认的 UP主和时长
 
@@ -248,46 +244,6 @@ class Choosing(RemoveCase):
 
 
 class Parsing(unittest.TestCase):
-    def parse(self, *items):
-        actions, ok = parse_actions(json.dumps({"actions": list(items)}, ensure_ascii=False))
-        self.assertTrue(ok)
-        return actions
-
-    def test_remove_shapes(self):
-        actions = self.parse(
-            {"type": "music", "op": "remove", "index": 2},
-            {"type": "music", "op": "删除", "index": [3, "第4首", 3]},
-            {"type": "music", "op": "remove", "query": "稻香"},
-            {"type": "music", "op": "remove", "index": "七里香"},
-            {"type": "music", "op": "delete", "query": "晴天", "index": 5},
-            {"type": "music", "op": "remove", "to": "#7"},
-        )
-        self.assertEqual(
-            [(a.op, a.index, a.query, a.to) for a in actions],
-            [
-                ("remove", 2, None, None),
-                ("remove", 3, None, None),
-                ("remove", None, "第4首", None),  # 原样交给点歌那边认（还是第 4 首，但不会被当成歌名《4》）
-                ("remove", None, "稻香", None),
-                ("remove", None, "七里香", None),
-                ("remove", None, "晴天", None),  # 写了歌名就按歌名删（编号可能是猜的）
-                ("remove", None, None, 7),
-            ],
-        )
-        self.assertEqual(actions[0].to_json(), {"type": "music", "op": "remove", "index": 2})
-        self.assertEqual(actions[3].to_json(), {"type": "music", "op": "remove", "query": "稻香"})
-        self.assertEqual(actions[6].to_json(), {"type": "music", "op": "remove", "to": 7})
-        said = assistant_text(json.dumps({"actions": [a.to_json() for a in actions[:1] + actions[3:4] + actions[6:]]}, ensure_ascii=False), "小D")
-        self.assertEqual(said.split("\n"), ["小D 从播放队列里删了第 2 首", "小D 从播放队列里删了「稻香」", "小D 从播放队列里删了刚点的歌"])
-
-    def test_limits_and_clear(self):
-        actions = self.parse(*[{"type": "music", "op": "remove", "index": list(range(1, 9))}] * 2, {"type": "music", "op": "remove", "index": list(range(9, 20))})
-        self.assertEqual([a.index for a in actions], list(range(1, 9)) + [9, 10])  # 一轮最多删 10 首，重复的不算
-        actions = self.parse({"type": "music", "op": "clear"}, {"type": "music", "op": "清空"}, {"type": "music", "op": "remove"}, {"type": "music", "op": "remove"})
-        self.assertEqual([a.op for a in actions], ["clear", "remove"])
-        self.assertEqual(actions[0].to_json(), {"type": "music", "op": "clear"})
-        self.assertEqual(assistant_text(json.dumps({"actions": [actions[0].to_json()]}), "小D"), "小D 清空了播放队列")
-
     def test_positions(self):
         cases = {
             "2": [2], "第2首": [2], "#3": [3], "2号": [2], "2.": [2], "第二首": [2], "第十二首": [12], "二十首": [20],
@@ -299,15 +255,6 @@ class Parsing(unittest.TestCase):
         for text, want in cases.items():
             self.assertEqual(positions(text), want, text)
 
-    def test_prompt(self):
-        self.assertIn('{"type": "music", "op": "remove"}', SYSTEM_RULES)
-        self.assertIn('{"type": "music", "op": "remove", "index": 2}', SYSTEM_RULES)
-        self.assertIn("clear（清空后面排着的，正在放的接着放）", SYSTEM_RULES)
-        self.assertIn("/ds-music 点歌：播放、切歌、暂停、继续、停止、队列、删除、清空", SYSTEM_RULES)
-        self.assertIn("## 斜杠指令", SYSTEM_RULES)
-        self.assertIn("会照你写的顺序一个一个办", SYSTEM_RULES)
-        self.assertIn("/ds-rp", SYSTEM_RULES.split("## 斜杠指令", 1)[1].split("##", 1)[0])
-
 
 class PromptExample(RemoveCase):
     async def test_example_matches_the_real_result(self):
@@ -317,119 +264,7 @@ class PromptExample(RemoveCase):
         await self.play(z, user=12, name="小雨")
         await self.play(y)
         out = await self.player.remove(GUILD, 12)
-        self.assertIn(f"（点歌：{out}）", SYSTEM_RULES)
-
-
-class InChatRemoveCase(tm.InChatCase):
-    async def fill(self, engine, n=5):
-        for i in range(n):
-            await engine.music.play(GUILD, CHANNEL, 11, "阿明", self.source.add(url(i), f"歌{i}"))
-        await tm.settle()
-
-    def make(self, outputs, **kw):
-        made = super().make(outputs, **kw)
-        self.source = made[5]
-        return made
-
-
-class InChatRemoving(InChatRemoveCase):
-
-    async def test_two_numbers_in_one_round(self):
-        remove = json.dumps({"actions": [{"type": "music", "op": "remove", "index": 2}, {"type": "music", "op": "remove", "index": 3}]})
-        reply = json.dumps({"actions": [{"type": "reply", "to": 1, "messages": ["删好了"]}]}, ensure_ascii=False)
-        engine, llm, transport, clock, voice, source = self.make([remove, reply])
-        await self.fill(engine)
-        await self.chat(engine, clock, 501, "@小D 把第2首和第3首删了")
-        result = llm.calls[1]["messages"][-1]["content"]
-        self.assertIn(
-            f"（点歌：从队列里删掉了 2 首：《歌2》{LABEL}（阿明 点的）、《歌3》{LABEL}（阿明 点的），后面还有 2 首）", result
-        )
-        self.assertEqual(transport.sent[-1][1], "删好了")
-        self.assertEqual([t.title for t in engine.music._guilds[GUILD].queue], ["歌1", "歌4"])
-
-    async def test_without_saying_which(self):
-        remove = json.dumps({"actions": [{"type": "music", "op": "remove"}]})
-        nothing = json.dumps({"actions": []})
-        engine, llm, transport, clock, voice, source = self.make([remove, nothing])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        await self.fill(engine, 2)
-        await engine.music.play(GUILD, CHANNEL, 12, "小雨", source.add(url(7), "点错的歌"))
-        await engine.music.play(GUILD, CHANNEL, 11, "阿明", source.add(url(8), "阿明的歌"))
-        await self.chat(engine, clock, 501, "@小D 刚才点错了，删掉", author=12, name="小雨")
-        self.assertIn(f"（点歌：从队列里删掉了《点错的歌》{LABEL}（小雨 点的），后面还有 2 首）", llm.calls[1]["messages"][-1]["content"])
-
-    async def test_numbers_count_from_the_start_of_the_round(self):
-        mixed = json.dumps({"actions": [
-            {"type": "music", "op": "skip"},
-            {"type": "music", "op": "play", "query": url(9)},
-            {"type": "music", "op": "remove", "index": 2},
-        ]})
-        engine, llm, transport, clock, voice, source = self.make([mixed, json.dumps({"actions": []})])
-        await self.fill(engine, 4)  # 在放歌0，后面排着歌1、歌2、歌3
-        source.add(url(9), "新歌")
-        await self.chat(engine, clock, 501, f"@小D 切歌，把第2首删了，再放 {url(9)}")
-        g = engine.music._guilds[GUILD]
-        self.assertEqual(g.current.title, "歌1")  # 删的是他说的时候的第 2 首（歌2），不是切歌之后的第 2 首
-        self.assertEqual([t.title for t in g.queue], ["歌3", "新歌"])
-
-    async def test_replace_a_wrong_song(self):
-        swap = json.dumps({"actions": [{"type": "music", "op": "remove"}, {"type": "music", "op": "play", "query": url(9)}]})
-        engine, llm, transport, clock, voice, source = self.make([swap, json.dumps({"actions": []})])
-        await self.fill(engine, 3)
-        source.add(url(9), "七里香")
-        await self.chat(engine, clock, 501, f"@小D 刚才那首点错了，换成 {url(9)}")
-        self.assertEqual([t.title for t in engine.music._guilds[GUILD].queue], ["歌1", "七里香"])  # 先删点错的歌2，再放新的
-
-    async def test_play_then_remove_removes_the_new_song(self):
-        """截图里那次：机器人刚离开语音，一句话“放一首歌，然后删除”。"""
-        both = json.dumps({"actions": [{"type": "music", "op": "play", "query": url(9)}, {"type": "music", "op": "remove"}]})
-        engine, llm, transport, clock, voice, source = self.make([both, json.dumps({"actions": []})])
-        source.add(url(9), "新歌")
-        await self.chat(engine, clock, 501, f"@小D 测试一下，放一首歌，然后删除 {url(9)}")
-        results = [line for line in llm.calls[1]["messages"][-1]["content"].split("\n") if line.startswith("（点歌")]
-        self.assertEqual(results, [f"（点歌：开始播放：《新歌》{LABEL}）", f"（点歌：跳过了正在放的《新歌》{LABEL}，后面没有歌了）"])
-        self.assertEqual(voice.playing, {})
-
-    async def test_play_then_remove_while_another_song_plays(self):
-        both = json.dumps({"actions": [{"type": "music", "op": "play", "query": url(9)}, {"type": "music", "op": "remove"}]})
-        engine, llm, transport, clock, voice, source = self.make([both, json.dumps({"actions": []})])
-        await self.fill(engine, 2)  # 他之前点的歌0 在放、歌1 排着
-        source.add(url(9), "新歌")
-        await self.chat(engine, clock, 501, f"@小D 放 {url(9)}，然后删掉")
-        g = engine.music._guilds[GUILD]
-        self.assertEqual((g.current.title, [t.title for t in g.queue]), ("歌0", ["歌1"]))  # 删的是刚点的新歌
-
-    async def test_failed_play_then_remove_removes_nothing(self):
-        both = json.dumps({"actions": [{"type": "music", "op": "play", "query": url(9)}, {"type": "music", "op": "remove"}]})
-        engine, llm, transport, clock, voice, source = self.make([both, json.dumps({"actions": []})])
-        await self.fill(engine, 2)  # url(9) 没有加进假的 B站：点不上
-        await self.chat(engine, clock, 501, f"@小D 放 {url(9)}，然后删掉")
-        g = engine.music._guilds[GUILD]
-        self.assertEqual((g.current.title, [t.title for t in g.queue]), ("歌0", ["歌1"]))
-        self.assertIn("（点歌：这次点的歌没点上，没有要删的）", llm.calls[1]["messages"][-1]["content"])
-
-    async def test_remove_the_playing_song_then_skip(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "remove"}, {"type": "music", "op": "skip"}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        await self.fill(engine, 3)
-        engine.music._guilds[GUILD].queue[1].requester_id = 12  # 阿明自己只剩正在放的歌0
-        engine.music._guilds[GUILD].queue[0].requester_id = 12
-        await self.chat(engine, clock, 501, "@小D 我点的这首删了，再切一首")
-        g = engine.music._guilds[GUILD]
-        self.assertEqual((g.current.title, [t.title for t in g.queue]), ("歌1", ["歌2"]))  # 只切掉了一首
-        self.assertIn("（点歌：要切的那首已经不在放了）", llm.calls[1]["messages"][-1]["content"])
-
-    async def test_slash_command_path(self):
-        engine, llm, transport, clock, voice, source = self.make([])
-        await self.fill(engine, 4)
-        view = engine.settings.view(GUILD, CHANNEL, None, None)
-        out = await engine.music_request(GUILD, CHANNEL, 11, "阿明", "remove", "2", view=view)
-        self.assertEqual(out, f"从队列里删掉了《歌2》{LABEL}（阿明 点的），后面还有 2 首")
-        out = await engine.music_request(GUILD, CHANNEL, 11, "阿明", "remove", view=view)  # 不填：他自己最近点的
-        self.assertEqual(out, f"从队列里删掉了《歌3》{LABEL}（阿明 点的），后面还有 1 首")
-        self.assertEqual(await engine.music_request(GUILD, CHANNEL, 11, "阿明", "clear", view=view), f"清掉了后面排着的 1 首，正在放的《歌0》{LABEL}放完就没了")
-        self.assertEqual(engine.music.queued(GUILD), 0)
-
+        self.assertIn(f"（点歌：{out}）", system_rules())
 
 
 class ReviewFixes(RemoveCase):
@@ -529,46 +364,6 @@ class ReviewFixes(RemoveCase):
         self.assertEqual(await self.player.clear(GUILD, 11, state=state), f"清掉了之前排着的 1 首，这次点的《新歌》{LABEL}留着")
 
 
-class ReviewParsing(unittest.TestCase):
-    def test_mixed_index_list(self):
-        actions, _ = parse_actions(json.dumps({"actions": [{"type": "music", "op": "remove", "index": [2, "稻香", True]}]}, ensure_ascii=False))
-        self.assertEqual([(a.index, a.query) for a in actions], [(2, None), (None, "稻香")])
-
-
-class ReviewChat(InChatRemoveCase):
-    async def test_two_people_remove_by_number_in_one_round(self):
-        remove = json.dumps({"actions": [
-            {"type": "music", "op": "remove", "index": 2, "to": 1},
-            {"type": "music", "op": "remove", "index": 3, "to": 2},
-        ]})
-        engine, llm, transport, clock, voice, source = self.make([remove, json.dumps({"actions": []})])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        await self.fill(engine)  # 在放歌0，后面排着歌1~歌4
-        await engine.handle_message(tm.msg(501, "@小D 删掉第2首", mentions_bot=True))
-        await engine.handle_message(tm.msg(502, "@小D 我要删第3首", author=12, name="小雨", mentions_bot=True))
-        await engine.drain()
-        self.assertEqual(len(llm.calls), 2)  # 两个人在同一轮里
-        self.assertEqual([t.title for t in engine.music._guilds[GUILD].queue], ["歌1", "歌4"])  # 第 3 首是说的时候的歌3
-
-    async def test_mine_and_a_number_in_one_round(self):
-        remove = json.dumps({"actions": [{"type": "music", "op": "remove"}, {"type": "music", "op": "remove", "index": 1}]})
-        engine, llm, transport, clock, voice, source = self.make([remove, json.dumps({"actions": []})])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        await self.fill(engine, 3)
-        await engine.music.play(GUILD, CHANNEL, 12, "小雨", source.add(url(7), "她点的"))
-        await self.chat(engine, clock, 501, "@小D 我刚点的不要了，第1首也删掉", author=12, name="小雨")
-        self.assertEqual([t.title for t in engine.music._guilds[GUILD].queue], ["歌2"])
-
-    async def test_play_then_clear_keeps_the_new_song(self):
-        mixed = json.dumps({"actions": [{"type": "music", "op": "play", "query": url(9)}, {"type": "music", "op": "clear"}]})
-        engine, llm, transport, clock, voice, source = self.make([mixed, json.dumps({"actions": []})])
-        await self.fill(engine, 3)
-        source.add(url(9), "新歌")
-        await self.chat(engine, clock, 501, f"@小D 放 {url(9)}，后面那些都不要了")
-        self.assertEqual([t.title for t in engine.music._guilds[GUILD].queue], ["新歌"])
-
-
-
 class SecondReviewFixes(RemoveCase):
     async def test_ranges_and_digits(self):
         await self.queue_up(["【2024跨年】周杰伦 晴天", "歌1", "歌2", "歌3", "Live 2013 青花瓷"])
@@ -595,87 +390,6 @@ class SecondReviewFixes(RemoveCase):
         self.assertEqual(self.player.choices(GUILD, "第2"), [("2. 歌2（阿明 点的）", "id:3")])
         self.assertEqual(self.player.choices(GUILD, "最后一首"), [("3. 歌3（阿明 点的）", "id:4")])
         self.assertEqual(self.player.choices(GUILD, "2 3"), [])
-
-
-class SecondReviewParsing(unittest.TestCase):
-    def test_decorated_index_is_not_a_title_number(self):
-        actions, _ = parse_actions(json.dumps({"actions": [{"type": "music", "op": "remove", "index": "第1874首"}]}, ensure_ascii=False))
-        self.assertEqual([(a.index, a.query) for a in actions], [(None, "第1874首")])
-
-
-class SecondReviewChat(InChatRemoveCase):
-    async def round(self, engine, *messages):
-        for mid, text, author, name in messages:
-            await engine.handle_message(tm.msg(mid, text, author=author, name=name, mentions_bot=True))
-        await engine.drain()
-
-    def state(self, engine):
-        g = engine.music._guilds.get(GUILD)
-        return (g.current.title if g and g.current else None), [t.title for t in g.queue] if g else []
-
-    async def test_skip_and_remove_of_the_same_song(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "skip"}, {"type": "music", "op": "remove"}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        await engine.music.play(GUILD, CHANNEL, 12, "小雨", source.add(url(0), "她的歌"))
-        await self.fill(engine, 3)  # 后面排着阿明的歌0、歌1、歌2
-        await self.round(engine, (501, "@小D 切了吧，我刚点错了，删掉", 12, "小雨"))
-        self.assertEqual(self.state(engine), ("歌0", ["歌1", "歌2"]))  # 只切掉了她那首
-        self.assertIn("（点歌：这首已经不在队列里了（可能刚放完，或者被删了））", llm.calls[1]["messages"][-1]["content"])
-
-    async def test_skip_and_remove_while_the_first_song_downloads(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "skip"}, {"type": "music", "op": "remove", "index": 1}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        source.gates[url(0)] = asyncio.Event()
-        await self.fill(engine, 3)  # 歌0 还在下载，后面排着歌1、歌2
-        await self.round(engine, (501, "@小D 切歌，第1首删了", 11, "阿明"))
-        self.assertEqual([t.title for t in engine.music._guilds[GUILD].queue], ["歌1", "歌2"])  # 只少了歌0
-
-    async def test_skip_then_clear_means_silence(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "skip"}, {"type": "music", "op": "clear"}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        await self.fill(engine, 3)
-        await self.round(engine, (501, "@小D 这首切了，后面排的也都清掉", 11, "阿明"))
-        self.assertEqual(self.state(engine), (None, []))
-
-    async def test_titles_are_pinned_too(self):
-        out = json.dumps({"actions": [
-            {"type": "music", "op": "remove", "index": 3, "to": 1},
-            {"type": "music", "op": "remove", "query": "晴天", "to": 2},
-        ]}, ensure_ascii=False)
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        sunny, rice = source.add(url(1), "晴天"), source.add(url(2), "稻香")
-        await self.fill(engine, 1)
-        for link in (sunny, rice, sunny):
-            await engine.music.play(GUILD, CHANNEL, 11, "阿明", link)
-        await self.round(engine, (501, "@小D 删掉第3首", 11, "阿明"), (502, "@小D 重复的晴天删一个", 12, "小雨"))
-        self.assertEqual(self.state(engine), ("歌0", ["晴天", "稻香"]))  # 两个人说的是同一首：只删掉一首晴天
-
-    async def test_ambiguous_title_stays_ambiguous(self):
-        out = json.dumps({"actions": [
-            {"type": "music", "op": "remove", "index": 1, "to": 1},
-            {"type": "music", "op": "remove", "query": "晴天", "to": 2},
-        ]}, ensure_ascii=False)
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        await self.fill(engine, 1)
-        for i, title in ((1, "晴天 MV"), (2, "晴天 钢琴版")):
-            await engine.music.play(GUILD, CHANNEL, 11, "阿明", source.add(url(i), title))
-        await self.round(engine, (501, "@小D 删掉第1首", 11, "阿明"), (502, "@小D 把晴天删了", 12, "小雨"))
-        self.assertEqual(self.state(engine), ("歌0", ["晴天 钢琴版"]))  # 小雨说的“晴天”本来就有两首：不替她猜
-        self.assertIn("有好几首对得上「晴天」", llm.calls[1]["messages"][-1]["content"])
-
-    async def test_a_later_stop_still_wins(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "play", "query": url(9), "to": 1}, {"type": "music", "op": "stop", "to": 2}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        voice.users[(GUILD, 12)] = tm.VOICE
-        source.add(url(9), "新歌")
-        await self.fill(engine, 2)
-        await self.round(engine, (501, f"@小D 放 {url(9)}", 12, "小雨"), (502, "@小D 别放了，停了吧", 11, "阿明"))
-        self.assertNotIn(GUILD, voice.bot)  # 照说话的顺序：后说的“停了吧”算数
-        self.assertEqual(self.state(engine), (None, []))
-
 
 
 class ThirdReviewFixes(RemoveCase):
@@ -747,24 +461,6 @@ class ThirdReviewFixes(RemoveCase):
         await self.play(self.source.add(url(8), "别人的歌"), user=12, name="小雨")  # 别的地方（/ds-music）刚点的
         out = await self.player.clear(GUILD, 11, state=state)
         self.assertEqual(out, f"清掉了之前排着的 2 首，这次点的《新歌》{LABEL}留着，后面还有别人刚点的 1 首")
-
-
-class ThirdReviewChat(InChatRemoveCase):
-    async def test_play_then_skip_when_nothing_was_playing(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "play", "query": url(9)}, {"type": "music", "op": "skip"}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        source.add(url(9), "新歌")
-        await self.chat(engine, clock, 501, f"@小D 放 {url(9)}，这首切了吧")
-        self.assertEqual(engine.music._guilds[GUILD].current.title, "新歌")
-
-    async def test_queue_view_shows_the_final_queue(self):
-        out = json.dumps({"actions": [{"type": "music", "op": "queue"}, {"type": "music", "op": "remove", "index": 2}]})
-        engine, llm, transport, clock, voice, source = self.make([out, json.dumps({"actions": []})])
-        await self.fill(engine, 4)
-        await self.chat(engine, clock, 501, "@小D 看看队列，把第2首删了")
-        results = [line for line in llm.calls[1]["messages"][-1]["content"].split("\n") if line.startswith("（点歌")]
-        self.assertTrue(results[0].startswith("（点歌：从队列里删掉了《歌2》"), results)
-        self.assertNotIn("歌2", results[1])  # 看到的是删完之后的队列
 
 
 if __name__ == "__main__":

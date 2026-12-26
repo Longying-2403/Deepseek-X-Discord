@@ -244,7 +244,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Message::Text(s)=>serde_json::from_str::<Value>(&s).map_err(|_|Exit::Reconnect)?,
                     Message::Close(frame)=>{
                         match frame.map(|f|u16::from(f.code)){
-                            Some(4004)=>return Err(Exit::Stop("Discord 拒绝登录，请核对独立测试 Bot 的凭据")),
+                            Some(4004)=>return Err(Exit::Stop("Discord 拒绝登录，请检查 DISCORD_TOKEN")),
                             Some(4010..=4014)=>return Err(Exit::Stop("Discord 拒绝网关配置，请核对 Message Content Intent 和分片要求")),
                             Some(4007|4009)=>*state=Session::default(),
                             _=>{}

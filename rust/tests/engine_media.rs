@@ -82,7 +82,7 @@ impl Http for Mock {
 }
 
 fn parser() -> Option<Parser> {
-    let python = std::env::var_os("DSBOT_TEST_PYTHON")?;
+    let python = std::env::var_os("DSBOT_PYTHON")?;
     let project = std::env::var_os("DSBOT_TEST_PROJECT")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));

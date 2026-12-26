@@ -186,7 +186,7 @@ async fn a_dead_helper_answers_everyone_leaves_voice_and_is_started_again_later(
 /// 真的启动一次辅助进程。装齐了就问一句、再关掉，缺东西就说清楚缺什么。没指定解释器时跳过。
 #[tokio::test(flavor = "current_thread")]
 async fn the_real_helper_answers_and_exits_or_says_what_is_missing() {
-    if std::env::var_os("DSBOT_TEST_PYTHON").is_none() {
+    if std::env::var_os("DSBOT_PYTHON").is_none() {
         return;
     }
     let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

@@ -69,12 +69,7 @@ def main():
     args = json.loads(line)
     op = args["op"]
     if op == "file":
-        # 沿用原解析器的 ready 握手、按需预加载以及各格式各自的上限。
-        kind = files.classify(args["filename"], args["content_type"])[0]
-        sys.argv = ["dsbot.files", files._child_args(
-            kind, filename=args["filename"], content_type=args["content_type"], max_chars=args["max_chars"]
-        )]
-        files._child_main()
+        files.parse_stdin(args["filename"], args["content_type"], args["max_chars"])
         return
     from dsbot import images
     from PIL import Image  # noqa: F401

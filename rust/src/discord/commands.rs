@@ -1,4 +1,4 @@
-//! Discord 交互的纯数据边界。命令清单来自 Python 对照版本，不需要在线注册就可以检查。
+//! Discord 交互的纯数据边界。命令清单写在 commands/schema.json，不需要在线注册就可以检查。
 //! 这里不接收 Discord 令牌，交互响应由外层一次性提交。
 mod interaction;
 mod personal;

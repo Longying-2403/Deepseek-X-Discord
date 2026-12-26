@@ -1,5 +1,5 @@
-// 由 dsbot/prompts.py 生成。修改原文后从仓库根目录运行
-// python -S tests/test_rust_prompts.py --sync-templates
+//! 给模型看的固定文字：默认人设、规则、整理记忆的要求，以及各种情况下的提示。
+//! 改了以后参考结果要跟着更新，见 rust/tests/reference/mod.rs。
 
 pub const DEFAULT_PERSONA: &str = r#"你是群里的一个普通群友，性格随和，有点幽默感，懂不少东西但不爱显摆。你不是客服，也不是助手，就是大家聊天时偶尔接话的那个人。"#;
 pub const PERSONA_MAX_CHARS: usize = 4000;

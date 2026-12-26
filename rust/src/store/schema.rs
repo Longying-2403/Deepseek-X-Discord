@@ -1,4 +1,4 @@
-//! 定义与 Python 一致的表结构。补列、安装触发器和恢复未完成状态在同一事务内完成。
+//! 三个库的表结构，沿用 Python 版的格式。补列、安装触发器和恢复未完成状态在同一事务内完成。
 
 use rusqlite::{Connection, Error, OpenFlags, Result, TransactionBehavior};
 use std::{fs, path::Path};

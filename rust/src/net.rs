@@ -73,12 +73,12 @@ const API_MAX_BYTES: usize = 10_000_000;
 const MAX_REDIRECTS: usize = 3;
 const AGENT: &str = concat!(
     "Deepseek-X-Discord/",
-    crate::version!(),
+    env!("CARGO_PKG_VERSION"),
     " (+https://github.com/Longying-2403/Deepseek-X-Discord)"
 );
 const IMAGE_AGENT: &str = concat!(
     "Mozilla/5.0 (compatible; Deepseek-X-Discord/",
-    crate::version!(),
+    env!("CARGO_PKG_VERSION"),
     "; +https://github.com/Longying-2403/Deepseek-X-Discord)"
 );
 const BROWSER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";

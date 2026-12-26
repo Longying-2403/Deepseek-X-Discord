@@ -1,4 +1,4 @@
-//! 对照 dsbot/textutil.py，在发送消息和写入记忆前检查是否照念了人设卡。
+//! 在发送消息和写入记忆前检查是否照念了人设卡。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -12,28 +12,16 @@ pub const QUOTE_RUN: usize = 16;
 pub const QUOTE_TOTAL: usize = 32;
 pub const QUOTE_MIN: usize = 10;
 
-// 两端共用一份来自 OpenCC 的字表。编译时嵌入源文本，运行时无需 Python。
+// 繁体字到简体字的字表，编译时放进程序里。
 static T2S: LazyLock<HashMap<char, char>> = LazyLock::new(|| {
-    let pairs = include_str!("../../../dsbot/hanzi.py")
-        .split_once("_PAIRS = (")
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .expect("缺少繁简字表 _PAIRS")
-        .0;
-    let mut chars = pairs
+    let mut chars = include_str!("hanzi.txt")
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .flat_map(|line| {
-            line.strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .expect("繁简字表应为双引号包围的连续字对")
-                .chars()
-        });
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(str::chars);
     let mut map = HashMap::new();
     while let Some(traditional) = chars.next() {
         map.insert(traditional, chars.next().expect("繁简字表应成对"));
     }
-    assert!(!map.is_empty());
     map
 });
 

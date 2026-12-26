@@ -1,4 +1,4 @@
-//! 与 Python 版兼容的三个 SQLite 库。只读打开不执行建表、升级及启动恢复。
+//! 三个 SQLite 库，沿用 Python 版的格式，旧数据可以直接打开。只读打开不执行建表、升级及启动恢复。
 
 use rusqlite::{Connection, Result, types::Type};
 use serde::{Serialize, de::DeserializeOwned};

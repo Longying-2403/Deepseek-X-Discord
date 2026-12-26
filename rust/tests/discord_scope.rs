@@ -61,12 +61,12 @@ async fn startup_authenticates_and_syncs_only_joined_controls_across_pages() -> 
         full_page: true,
         ..Default::default()
     };
-    assert!(production(&api, 998, 77, &[1]).await.is_err());
+    assert!(production(&api, Some(998), 77, &[1]).await.is_err());
     assert_eq!(api.calls.borrow().len(), 1);
     api.stale = true;
-    assert!(production(&api, 999, 77, &[1]).await.is_err());
+    assert!(production(&api, Some(999), 77, &[1]).await.is_err());
     api.stale = false;
-    let r = production(&api, 999, 77, &[1, 201, 202]).await?;
+    let r = production(&api, None, 77, &[1, 201, 202]).await?;
     assert_eq!(r.guilds.len(), 201);
     api.calls.borrow_mut().clear();
     sync_commands(&api, &r, true).await?;
@@ -124,7 +124,7 @@ async fn joined_guilds_follow_gateway_settings_and_owner_authorization() -> Test
     let parser = Parser::default();
     let http = HttpClient::new()?;
     let svc = Services::new(&http, &cfg, &parser, "unused", None);
-    let r = production(&api, 999, 77, &[2]).await?;
+    let r = production(&api, Some(999), 77, &[2]).await?;
     api.calls.borrow_mut().clear();
     let mut engine = Engine::new(&db, &cfg, Some(77))?.with_roll(|| 1.);
     engine
@@ -186,7 +186,7 @@ async fn private_interactions_reject_group_guild_or_someone_elses_channel() -> T
     let parser = Parser::default();
     let http = HttpClient::new()?;
     let svc = Services::new(&http, &cfg, &parser, "unused", None);
-    let r = production(&api, 999, 77, &[]).await?;
+    let r = production(&api, Some(999), 77, &[]).await?;
     api.calls.borrow_mut().clear();
     let mut engine = Engine::new(&db, &cfg, Some(77))?;
     engine.settings.set(Scope::Guild(1), "dm", &json!(false))?;

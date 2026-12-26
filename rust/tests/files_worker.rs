@@ -1,4 +1,4 @@
-//! 基础用例无需 Python。设置 DSBOT_TEST_PYTHON 为装有运行依赖的解释器绝对路径后运行真实进程测试。
+//! 基础用例无需 Python。设置 DSBOT_PYTHON 为装有运行依赖的解释器绝对路径后运行真实进程测试。
 use dsbot::{
     files::{
         MAX_RAW_BYTES, Parser, SNIFF_MAX_BYTES, classify, max_bytes_for, precheck, sniff_mime,
@@ -18,7 +18,7 @@ fn project() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
 }
 fn python() -> Option<PathBuf> {
-    std::env::var_os("DSBOT_TEST_PYTHON").map(PathBuf::from)
+    std::env::var_os("DSBOT_PYTHON").map(PathBuf::from)
 }
 fn parser() -> Option<Parser> {
     Some(Parser::new(python()?, project(), Duration::from_secs(30)))
@@ -75,7 +75,7 @@ fn file_type_precedence_and_sniff_limits() {
 }
 
 #[test]
-fn extension_and_mime_tables_match_python_precheck() {
+fn extension_and_mime_tables_match_the_parser() {
     if python().is_none() {
         return;
     }

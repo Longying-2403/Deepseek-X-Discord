@@ -1,9 +1,9 @@
-# 兼容不识别 Dockerfile 专用忽略文件的 NAS。密钥、数据、快照均不进入构建上下文。
+# 只把编译和运行要用的文件交给 Docker。密钥、数据和备份都不会进镜像。
 **
 !requirements.txt
 !config.toml
 !dsbot/*.py
-!tools/rust_migration.py
+!tools/snapshot.py
 !rust/Cargo.toml
 !rust/Cargo.lock
 !rust/src

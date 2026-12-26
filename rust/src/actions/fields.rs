@@ -44,7 +44,7 @@ pub(super) fn single_line(s: &str, limit: usize) -> String {
     out
 }
 
-/// Python 的 dict.get(key, fallback) 只有键缺失时才使用备用字段。
+/// 只有缺了前面的键才用后面的备用字段，值是 null 也算有。
 pub(super) fn first<'a>(item: &'a Value, names: &[&str]) -> &'a Value {
     names
         .iter()

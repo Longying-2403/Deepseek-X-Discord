@@ -34,7 +34,7 @@ fn required(name: &str) -> Result<u64> {
 }
 
 fn config(deployed: bool) -> Result<(AppConfig, Parser)> {
-    let root = if Path::new("dsbot/hanzi.py").is_file() {
+    let root = if Path::new("dsbot/files.py").is_file() {
         env::current_dir()?
     } else {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -56,7 +56,7 @@ fn config(deployed: bool) -> Result<(AppConfig, Parser)> {
         cfg.bot.meme_dir = "test-data/memes".into();
         cfg.bot.server_meme_dir = "test-data/servers".into();
     }
-    let python = env::var_os("DSBOT_TEST_PYTHON").unwrap_or_else(|| "python".into());
+    let python = env::var_os("DSBOT_PYTHON").unwrap_or_else(|| "python".into());
     let parser = Parser::new(
         python,
         root,
@@ -64,7 +64,10 @@ fn config(deployed: bool) -> Result<(AppConfig, Parser)> {
             .map_err(|_| "config.toml 里 [engine] file_timeout_seconds 无效")?,
     );
     if parser.probe().is_none() {
-        return Err("解析子进程自检失败，请检查 DSBOT_TEST_PYTHON 与 Python 依赖".into());
+        return Err(
+            "读附件的子进程启动不了，请检查 DSBOT_PYTHON 指向的 Python 和 requirements.txt 里的库"
+                .into(),
+        );
     }
     Ok((cfg, parser))
 }
@@ -266,9 +269,13 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         {
             return Err("正式服务不能混用测试范围，请使用 --rehearse".into());
         }
-        required("DSBOT_APP_ID")?
+        // 不填就用 Token 所属的应用。填了就核对，免得拿错 Token 启动了别的 Bot。
+        match env::var("DSBOT_APP_ID") {
+            Ok(v) if !v.trim().is_empty() => Some(required("DSBOT_APP_ID")?),
+            _ => None,
+        }
     } else {
-        required("DSBOT_TEST_APP_ID")?
+        Some(required("DSBOT_TEST_APP_ID")?)
     };
     if mode == "--voice-check" {
         required("DSBOT_TEST_VOICE_ID")?;
@@ -278,7 +285,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     }
     let s = config::load_secrets(None)?;
     if s.discord_proxy.is_some() {
-        return Err("Rust 入口暂不支持 DISCORD_PROXY，已停止连接".into());
+        return Err("不支持 DISCORD_PROXY，请在 .env 里把它清空".into());
     }
     let api = Rest::new(&s.discord_token)?;
     let r = tokio::select! {
@@ -286,9 +293,13 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         _=&mut shutdown=>return Ok(()),
         r=async {
             if production {
-                Ok::<_,Box<dyn std::error::Error>>(discord::production(&api,app,s.owner_id,&s.control_guild_ids).await?)
+                let hint = if app.is_some() { "，以及它和 DSBOT_APP_ID 是不是同一个应用" } else { "" };
+                discord::production(&api, app, s.owner_id, &s.control_guild_ids).await.map_err(|e| match e.status {
+                    Some(400 | 401) => format!("{e}。请检查 DISCORD_TOKEN{hint}").into(),
+                    _ => e.into(),
+                })
             } else {
-                verified(&api,&s,app,required("DSBOT_TEST_GUILD_ID")?,required("DSBOT_TEST_CHANNEL_ID")?).await
+                verified(&api,&s,required("DSBOT_TEST_APP_ID")?,required("DSBOT_TEST_GUILD_ID")?,required("DSBOT_TEST_CHANNEL_ID")?).await
             }
         }=>r?,
     };
@@ -314,7 +325,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
             return Err("演练时不连语音".into());
         }
         let cache = Path::new(if deployed { "data" } else { "test-data" }).join("music-cache");
-        Voice::launch(app, parser.project(), &cache, voice_tx, events).await
+        Voice::launch(r.application, parser.project(), &cache, voice_tx, events).await
     };
     let events = tx.clone();
     let mut rx = rx;
@@ -330,7 +341,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         };
         return tokio::select! {
             out=&mut listener=>out.map_err(Into::into),
-            out=launch::probe(&v,&mut rx,app,r.guilds[0],channel)=>out,
+            out=launch::probe(&v,&mut rx,r.application,r.guilds[0],channel)=>out,
             _=&mut shutdown=>tokio::select! {
                 out=&mut listener=>out.map_err(Into::into),
                 out=launch::close(&v,rx)=>out

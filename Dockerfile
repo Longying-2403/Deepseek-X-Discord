@@ -1,27 +1,39 @@
-FROM python:3.12-slim
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-
-# 点歌要用 ffmpeg：把下载的 B站音频转成 Discord 语音的格式
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
+# 第一步编译 Rust 主程序，第二步装上读附件、处理图片和点歌要用的 Python 和 ffmpeg。
+FROM rust:1.100.1-bookworm AS build
 WORKDIR /app
+COPY rust/Cargo.toml rust/Cargo.lock ./rust/
+COPY rust/src ./rust/src
+# 同时编译几个。NAS 内存小，开多了会不够用
+ARG CARGO_BUILD_JOBS=2
+RUN cargo build --locked --release --jobs "$CARGO_BUILD_JOBS" --manifest-path rust/Cargo.toml --bin dsbot
+
+FROM python:3.12-slim-bookworm AS runtime
+WORKDIR /app
+ENV DSBOT_PYTHON=/usr/local/bin/python \
+    PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-# 构建时就把标准库和 bot 的代码编译好。官方的 Python 镜像为了省地方把标准库的 .pyc 都删了，上面又关掉了运行时写 .pyc：
-# 不先编译的话，每次启动、每读一个文件（各开一个解析子进程）都要把用到的标准库和 bot 的代码从头编译一遍，大头是标准库。
-# NAS 上实测：解析子进程启动从 1 秒降到 0.2～0.3 秒，bot 启动时导入模块从 1.4 秒降到 0.6 秒。
-# 标准库只是为了快，编译不成也不拦着构建（放在装依赖后面：前面几层不用重新来）；pip 装的库安装时已经编译过，跳过
+RUN python -m pip install --no-cache-dir -r requirements.txt
+# 官方镜像删掉了标准库的 .pyc，上面又关掉了运行时写 .pyc。不先编译，每读一个附件都要从头编译一遍，NAS 上多花约 1 秒。
 RUN python -m compileall -q -x site-packages "$(python -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" || true
-
-COPY dsbot ./dsbot
-COPY config.toml ./config.toml
+COPY --from=build /app/rust/target/release/dsbot /usr/local/bin/dsbot
+COPY dsbot/*.py ./dsbot/
 RUN python -m compileall -q dsbot
-# 解析文件的子进程以 nobody 运行，要能读到代码（NAS 共享文件夹解压出来的权限有时很严）
-RUN chmod -R a+rX /app
+COPY tools/snapshot.py ./tools/
+RUN chmod 755 /app /app/dsbot /app/dsbot/__pycache__ /usr/local/bin/dsbot \
+    && chmod 644 /app/dsbot/*.py /app/dsbot/__pycache__/* /app/tools/snapshot.py
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/dsbot"]
 
-CMD ["python", "-m", "dsbot"]
+# 开发用（--target test）：自带默认配置，用普通用户运行，数据放在 /app/test-data
+FROM runtime AS test
+COPY config.toml ./config.toml
+RUN chmod 644 /app/config.toml && install -d -m 700 -o 10001 -g 10001 /app/test-data
+USER 10001:10001
+VOLUME ["/app/test-data"]
+CMD ["--check"]
+
+# 正式用，默认构建这个。配置和数据由 docker-compose.yml 挂进来
+FROM runtime AS deployment
+CMD ["--serve"]

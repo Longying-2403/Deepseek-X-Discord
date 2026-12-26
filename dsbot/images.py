@@ -116,11 +116,6 @@ def upload_ready(raw: bytes, max_bytes: int, *, max_pixels: int = MAX_PIXELS) ->
     return None
 
 
-def filename_for(mime: str, stem: str = "image") -> str:
-    ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}.get(mime, "png")
-    return f"{stem}.{ext}"
-
-
 def is_animated(raw: bytes) -> bool:
     """是不是动图（多帧的 GIF / WebP / PNG）。拿不准（没装 Pillow、打不开）时按动图算。"""
     try:

@@ -34,15 +34,17 @@ impl Restrictions {
     }
 }
 
-/// 写入命令之前，先核对应用身份和控制服交集。保留配置中的控制服用于后续入服鉴权。
+/// 写入命令之前，先问 Discord 这个 Token 是谁，指定了应用就核对是不是它。
+/// 保留配置中的控制服用于后续入服鉴权。
 pub async fn production(
     api: &impl Api,
-    application: u64,
+    application: Option<u64>,
     owner: u64,
     controls: &[u64],
 ) -> Result<Restrictions, DiscordError> {
     let me = api.call("GET", "/users/@me", None).await?;
-    if id(&me["id"]) != Some(application)
+    let own = id(&me["id"]).ok_or_else(DiscordError::invalid)?;
+    if application.is_some_and(|expected| expected != own)
         || me["bot"] != true
         || std::iter::once(&owner)
             .chain(controls)
@@ -74,7 +76,7 @@ pub async fn production(
         after = next;
     }
     Ok(Restrictions {
-        application,
+        application: own,
         owner,
         controls: controls.to_vec(),
         guilds,

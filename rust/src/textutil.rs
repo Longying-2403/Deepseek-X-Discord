@@ -127,7 +127,7 @@ pub fn clean_text(text: &str) -> &str {
     text
 }
 
-/// 合并连续空白。省略号占一个字符，与 Python 的 one_line 一致。
+/// 合并连续空白。省略号占一个字符。
 pub fn one_line(text: &str, limit: usize) -> String {
     let mut line = text
         .split(is_space)
@@ -135,7 +135,7 @@ pub fn one_line(text: &str, limit: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     if let Some((cut, _)) = line.char_indices().nth(limit) {
-        // limit 为 0 时 Python 的 [:-1] 去掉最后一个字符。
+        // limit 为 0 时只去掉最后一个字符。
         if limit != 0 {
             line.truncate(cut);
         }
@@ -175,7 +175,7 @@ pub fn typing_delay(text: &str, cps: f64, low: f64, high: f64) -> f64 {
     typing_delay_with_factor(text, cps, low, high, rand::random_range(0.8..=1.2))
 }
 
-/// 回放时传入与 Python 相同的随机系数，避免两种随机数生成器的差异。
+/// 随机系数由外面给，测试时结果就是固定的。
 pub fn typing_delay_with_factor(text: &str, cps: f64, low: f64, high: f64, factor: f64) -> f64 {
     let seconds = text.chars().count() as f64 / cps.max(0.1) * factor;
     low.max(high.min(seconds))

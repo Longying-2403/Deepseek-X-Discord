@@ -1,4 +1,4 @@
-//! 所有 API 和下载由本地假响应提供。指定 DSBOT_TEST_PYTHON 后额外经过真实图片子进程。
+//! 所有 API 和下载由本地假响应提供。指定 DSBOT_PYTHON 后额外经过真实图片子进程。
 use dsbot::{
     files::Parser,
     net::{FetchError, Http},
@@ -285,7 +285,7 @@ async fn image_worker_prepares_and_deduplicates_uploads_and_attaches_x_photos() 
         path::{Path, PathBuf},
         time::Duration,
     };
-    let Some(python) = std::env::var_os("DSBOT_TEST_PYTHON") else {
+    let Some(python) = std::env::var_os("DSBOT_PYTHON") else {
         return;
     };
     let project = std::env::var_os("DSBOT_TEST_PROJECT")

@@ -18,7 +18,7 @@ pub(super) async fn launch(
     cache: &Path,
     events: mpsc::Sender<Event>,
 ) -> Result<mpsc::Sender<Value>, String> {
-    let python = std::env::var_os("DSBOT_TEST_PYTHON").unwrap_or_else(|| "python".into());
+    let python = std::env::var_os("DSBOT_PYTHON").unwrap_or_else(|| "python".into());
     let absolute = |path: &Path| std::path::absolute(path).map_err(|_| "找不到项目目录".to_owned());
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B", "-X", "utf8", "-c", include_str!("worker.py")])

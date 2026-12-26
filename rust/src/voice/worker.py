@@ -1,7 +1,7 @@
 """点歌和语音的辅助进程。只接受 Rust 的 JSON 行，主网关由 Rust 持有。
 
 启动参数是 Bot ID、项目目录、下载目录。不传 Bot 令牌和任何密钥，也不加载 .env。
-找歌、下载、队列、放歌都是 dsbot/music.py，和 Python 版是同一份代码。
+找歌、下载、排队、放歌的逻辑在 dsbot/music.py。
 按歌名找歌用的联网搜索、每日次数和预算在 Rust 那边，见 Source.search。
 语音 WebSocket、UDP、DAVE、音频线程及重连由 discord.py 的 VoiceClient 管。
 """
@@ -12,7 +12,6 @@ import itertools
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
@@ -439,12 +438,12 @@ def source_type(worker):
     class Source(music.BiliSource):
         """按歌名找歌时先请 Rust 用 DeepSeek、Tavily 搜，都没有再用 B站自己的搜索。"""
 
-        async def search(self, query, *, paid=None, pay=True):
+        async def search(self, query):
             reply = await worker.ask("search", query=query[:200], **ASKING.get())
             if reply.get("refused"):
                 raise MusicError(str(reply["refused"]), retry=False)
             found = music.rank(query, [(str(url), str(title)) for url, title in reply.get("results") or []])
-            return found or music.rank(query, await self._call(self._bilisearch, query))
+            return found or await music.BiliSource.search(self, query)
 
     return Source, HttpClient
 

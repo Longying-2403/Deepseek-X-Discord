@@ -3,9 +3,7 @@
 这些库只是测试用来造文件的，bot 本身不依赖它们（Office 文件用标准库解析）。没装的话对应的测试会跳过。
 """
 
-import asyncio
 import datetime
-import errno
 import io
 import json
 import os
@@ -15,7 +13,7 @@ import zipfile
 import helpers  # noqa: F401  (设置 sys.path)
 
 from dsbot import files
-from dsbot.files import classify, decode_text, extract_bytes, read_file
+from dsbot.files import classify, decode_text, extract_bytes
 
 
 def need(module):
@@ -51,10 +49,6 @@ class Classify(unittest.TestCase):
         for (name, ctype), expected in cases.items():
             self.assertEqual(classify(name, ctype)[0], expected, name)
         self.assertIn(".docx", classify("old.doc", None)[1])  # 告诉对方怎么办
-
-    def test_sniff_size_limit(self):
-        self.assertEqual(files.max_bytes_for("sniff", 20_000_000), files.SNIFF_MAX_BYTES)
-        self.assertEqual(files.max_bytes_for("pdf", 20_000_000), 20_000_000)
 
 
 class Text(unittest.TestCase):
@@ -223,41 +217,7 @@ class Pdf(unittest.TestCase):
         self.assertEqual(extract_bytes(b"%PDF-1.4 junk" * 20, "a.pdf", None, 1000), {"error": "PDF 损坏了，打不开"})
 
 
-class Subprocess(unittest.IsolatedAsyncioTestCase):
-    async def test_office_and_pdf_go_through_child_process(self):
-        docx = need("docx")
-        d = docx.Document()
-        d.add_paragraph("子进程里读的")
-        buf = io.BytesIO()
-        d.save(buf)
-        result = await read_file(buf.getvalue(), "a.docx", None, 1000, timeout=30)
-        self.assertEqual((result.kind, result.text, result.error), ("Word 文档", "子进程里读的", ""))
-
-    async def test_timeout_kills_child(self):
-        result = await read_file(b"%PDF-1.4" + b"0" * 1000, "slow.pdf", None, 1000, timeout=0.001)
-        self.assertEqual(result.error, "文件太复杂，读了太久没读完")
-
-    async def test_child_does_not_get_secrets(self):
-        import os
-
-        os.environ["DISCORD_TOKEN"] = "do-not-leak"
-        try:
-            self.assertNotIn("DISCORD_TOKEN", files._child_env())
-        finally:
-            del os.environ["DISCORD_TOKEN"]
-
-    async def test_text_stays_in_process(self):
-        result = await read_file("你好".encode(), "a.txt", None, 100)
-        self.assertEqual((result.kind, result.text), ("文本", "你好"))
-
-    async def test_unsupported(self):
-        result = await read_file(b"x", "a.zip", None, 100)
-        self.assertEqual(result.error, "压缩包，不会解压")
-
-
-
 class ReviewFixes(unittest.TestCase):
-    """第二轮评审发现的问题。"""
 
     def test_long_runs_of_spaces_are_fast(self):
         import time
@@ -287,9 +247,6 @@ class ReviewFixes(unittest.TestCase):
         r = extract_bytes(nb.encode(), "a.ipynb", None, 1000)
         r["text"].encode("utf-8")  # 不会抛 UnicodeEncodeError
         json.dumps(r, ensure_ascii=False).encode("utf-8")
-        from dsbot.models import FileText
-
-        self.assertEqual(FileText.from_dict({"text": "a\udc80b"}).text, "a?b")
 
     def test_password_protected_office(self):
         r = extract_bytes(files.OLE_MAGIC + b"\x00" * 500, "secret.docx", None, 1000)
@@ -403,47 +360,6 @@ class ReviewFixes(unittest.TestCase):
         self.assertEqual(extract_bytes(buf.getvalue(), "a.pdf", None, 20000)["detail"], "共 3 页")
 
 
-class ChildIsolation(unittest.IsolatedAsyncioTestCase):
-    async def test_child_runs_as_nobody_when_root(self):
-        import os
-        import sys
-
-        if os.name != "posix" or os.geteuid() != 0:
-            self.skipTest("只有以 root 运行时才会降权")
-        if not all(files._others_can_use(path, read=read) for path, read in files._child_needs()):
-            # 和 _child_user() 一样：nobody 读不到 Python 或装的库（比如 venv 在 0700 的目录里）时 bot 本来就不降权
-            self.skipTest("nobody 读不到这里的 Python 或库，bot 不会降权")
-        kwargs = {"user": files.CHILD_UID, "group": files.CHILD_UID, "extra_groups": []}  # _child_user() 降权时给的参数
-        code = (
-            "import os\n"
-            "print(os.getuid())\n"
-            "try:\n"
-            "    open(f'/proc/{os.getppid()}/environ', 'rb').read(); print('leak')\n"
-            "except OSError:\n"
-            "    print('blocked')\n"
-        )
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", code, stdout=asyncio.subprocess.PIPE, env=files._child_env(), cwd="/", **kwargs
-        )
-        out, _ = await proc.communicate()
-        self.assertEqual(out.decode().split(), [str(files.CHILD_UID), "blocked"])
-
-    async def test_text_also_goes_through_child(self):
-        calls = []
-        original = files._run_child
-
-        async def spy(*args, **kw):
-            calls.append(args[1])
-            return await original(*args, **kw)
-
-        files._run_child = spy
-        try:
-            result = await read_file("你好".encode(), "a.txt", None, 100)
-        finally:
-            files._run_child = original
-        self.assertEqual((result.text, calls), ("你好", ["a.txt"]))
-
-
 class ThirdRoundFixes(unittest.TestCase):
     """第二轮修复后复查发现的问题。"""
 
@@ -536,9 +452,6 @@ class ThirdRoundFixes(unittest.TestCase):
         xlsx = ReviewFixes()._xlsx("".join(f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>第{i}行</t></is></c></row>' for i in range(1, 500)))
         self.assertTrue(extract_bytes(xlsx, "a.xlsx", None, 200)["truncated"])
         self.assertFalse(extract_bytes(xlsx, "a.xlsx", None, 20000)["truncated"])
-        from dsbot.models import FileText
-
-        self.assertTrue(FileText.from_dict({"text": "x", "truncated": True}).truncated)
 
     def test_corrupt_deflate_stream(self):
         import zlib
@@ -559,176 +472,15 @@ class ThirdRoundFixes(unittest.TestCase):
         self.assertEqual(extract_bytes(bytes(raw), "a.docx", None, 1000), {"error": "文件损坏了，打不开"})
 
 
-class _FakeProcess:
-    def __init__(self, returncode, stdout=b"", stderr=b""):
-        self.returncode = returncode
-        self._out = (stdout, stderr)
-
-    async def communicate(self, data=None):
-        return self._out
-
-    def kill(self):
-        pass
-
-    async def wait(self):
-        return self.returncode
-
-
-class ChildStartup(unittest.IsolatedAsyncioTestCase):
-    async def _read_with(self, process_factory, name="a.docx", raw=b"PK\x03\x04"):
-        from unittest import mock
-
-        async def fake_exec(*args, **kwargs):
-            return process_factory()
-
-        with mock.patch.object(files.asyncio, "create_subprocess_exec", fake_exec):
-            return await read_file(raw, name, None, 100)
-
-    async def test_child_that_cannot_start_is_a_temporary_problem(self):
-        stderr = b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'dsbot'\n"
-        with self.assertLogs("dsbot.files", "ERROR"):
-            result = await self._read_with(lambda: _FakeProcess(1, stderr=stderr))
-        self.assertTrue(result.transient)
-        self.assertIn("启动不了", result.error)
-
-    async def test_child_crash_is_a_problem_with_the_file(self):
-        started = files.CHILD_READY  # 启动好了、读文件的时候崩的
-        result = await self._read_with(lambda: _FakeProcess(-11, stdout=started, stderr=b"Segmentation fault"))
-        self.assertFalse(result.transient)
-        self.assertEqual(result.error, "文件太复杂或者损坏了，没读出来")
-
-    async def test_file_content_cannot_fake_a_startup_failure(self):
-        started = files.CHILD_READY
-        stderr = b"ModuleNotFoundError: PermissionError"  # 比如 PDF 里的字被 pypdf 打进了日志
-        result = await self._read_with(lambda: _FakeProcess(-9, stdout=started, stderr=stderr))
-        self.assertFalse(result.transient)
-
-    async def _with_nobody(self, fake_exec):
-        """假装 bot 以 root 运行、会降成 nobody，用假的子进程跑一次读文件。返回 (结果, 每次开子进程的 (用户, 是不是探测))。"""
-        from unittest import mock
-
-        calls = []
-
-        async def recording_exec(*args, **kwargs):
-            probe = bool(json.loads(args[3]).get("probe"))
-            calls.append((kwargs.get("user"), probe))
-            return await fake_exec(kwargs.get("user"), probe)
-
-        with mock.patch.object(files, "_drop_privileges", True), mock.patch.object(files, "_child_user", lambda: dict(files._NOBODY) if files._drop_privileges else {}):
-            with mock.patch.object(files.asyncio, "create_subprocess_exec", recording_exec):
-                result = await read_file(b"PK", "a.docx", None, 100)
-                dropping = files._drop_privileges
-        return result, calls, dropping
-
-    async def test_nobody_without_permission_stops_dropping_but_never_reads_the_file_as_root(self):
-        denied = b"PermissionError: [Errno 13] Permission denied: '/app/dsbot/files.py'"
-
-        async def fake_exec(user, probe):
-            if user is not None:
-                return _FakeProcess(1, stderr=denied)
-            self.assertTrue(probe, "触发失败的文件不能改用 root 去读")
-            return _FakeProcess(0, stdout=files.CHILD_READY)
-
-        with self.assertLogs("dsbot.files", "WARNING"):
-            result, calls, dropping = await self._with_nobody(fake_exec)
-        self.assertTrue(result.transient)
-        self.assertFalse(dropping)  # 确认是权限问题：以后改用当前用户
-        self.assertEqual(calls, [(files.CHILD_UID, False), (files.CHILD_UID, True), (None, True)])
-
-    async def test_out_of_memory_does_not_stop_dropping(self):
-        async def fake_exec(user, probe):
-            raise OSError(errno.ENOMEM, "Cannot allocate memory")
-
-        result, calls, dropping = await self._with_nobody(fake_exec)
-        self.assertTrue(result.transient)
-        self.assertTrue(dropping)
-        self.assertEqual(calls, [(files.CHILD_UID, False)])  # 不去探测，更不会改用 root
-
-    async def test_unconfirmed_permission_problem_keeps_dropping(self):
-        async def fake_exec(user, probe):
-            if probe:  # 再试一次就好了：不是稳定的权限问题
-                return _FakeProcess(0, stdout=files.CHILD_READY)
-            return _FakeProcess(1, stderr=b"ModuleNotFoundError: No module named 'dsbot'")
-
-        with self.assertLogs("dsbot.files", "ERROR"):
-            result, calls, dropping = await self._with_nobody(fake_exec)
-        self.assertTrue(dropping)
-        self.assertEqual(calls, [(files.CHILD_UID, False), (files.CHILD_UID, True)])
-
-    async def test_real_probe(self):
-        self.assertEqual(await files._probe({}), "ok")
-
-    def test_child_handshake_uses_lf_with_windows_text_newlines(self):
-        import subprocess
-        import sys
-
-        script = (
-            "import sys\n"
-            "from dsbot.files import _child_main\n"
-            "sys.stdout.reconfigure(newline='\\r\\n')\n"
-            "_child_main()\n"
-        )
-        probe = subprocess.run(
-            [sys.executable, "-c", script, json.dumps({"probe": True})],
-            cwd=files.PROJECT_ROOT, capture_output=True, timeout=30, check=True,
-        )
-        self.assertEqual(probe.stdout, b"dsbot-child-ready\n")
-
-    async def _libs_for(self, name=None, content_type=None):
-        """读这个文件时（不给文件名就是只看能不能启动）子进程先导入哪几个库。假装三个库都装了。"""
-        from unittest import mock
-
-        seen = []
-
-        async def fake_exec(*args, **kwargs):
-            seen.append(json.loads(args[3]))
-            return _FakeProcess(0, stdout=files.CHILD_READY + b'{"kind": "x", "text": "y"}')
-
-        with mock.patch.object(files, "_preload", list(files._PRELOAD)):
-            with mock.patch.object(files.asyncio, "create_subprocess_exec", fake_exec):
-                if name is None:
-                    self.assertEqual(await files._probe({}), "ok")
-                else:
-                    self.assertEqual((await read_file(b"x", name, content_type, 100)).text, "y")
-        self.assertEqual(len(seen), 1)
-        return seen[0]["libs"]
-
-    async def test_child_preloads_only_what_the_file_needs(self):
-        # 2.8.1：以前读什么文件都先导入全部三个库（NAS 上每读一个文件多等一百多毫秒）
-        self.assertEqual(await self._libs_for("a.txt"), ["charset_normalizer"])  # 不是 UTF-8 时猜编码
-        self.assertEqual(await self._libs_for("没见过的后缀.xyz"), ["charset_normalizer"])  # 下载下来当文本看看
-        self.assertEqual(await self._libs_for("a.pdf"), ["pypdf", "PIL.Image"])  # 扫描件要缩页面图
-        self.assertEqual(await self._libs_for("没有后缀", "application/pdf"), ["pypdf", "PIL.Image"])
-        for name in ("a.docx", "a.xlsx", "a.pptx"):
-            self.assertEqual(await self._libs_for(name), [], name)  # 只用标准库
-        # 不带文件、只看子进程能不能启动（降成 nobody 以后库读不读得到）：还是全部导入
-        self.assertEqual(await self._libs_for(), list(files._PRELOAD))
-
-    async def test_only_installed_libraries_are_preloaded(self):
-        from unittest import mock
-
-        seen = []
-
-        async def fake_exec(*args, **kwargs):
-            seen.append(json.loads(args[3])["libs"])
-            return _FakeProcess(0, stdout=files.CHILD_READY + b"{}")
-
-        with mock.patch.object(files, "_preload", ["charset_normalizer"]):  # 比如没装 pypdf、Pillow
-            with mock.patch.object(files.asyncio, "create_subprocess_exec", fake_exec):
-                await read_file(b"x", "a.pdf", None, 100)
-                await read_file(b"x", "a.txt", None, 100)
-        self.assertEqual(seen, [[], ["charset_normalizer"]])
-
+class Startup(unittest.TestCase):
     def test_preload_table_covers_what_the_readers_import(self):
-        """每种文件的读法真的会导入的第三方库，都在这种文件先导入的名单里：不然“库导入不了”要等读了文件才发现
-        （那时候的报错不能信，见 test_file_content_cannot_fake_a_startup_failure）。在另一个进程里看，免得别的测试已经导入过。"""
+        """每种文件的读法真的会导入的第三方库，都在这种文件先导入的名单里：不然“库导入不了”要等读了文件才发现，
+        主程序就会以为是文件坏了。在另一个进程里看，免得别的测试已经导入过。"""
         import subprocess
         import sys
 
         kinds = {"text", "sniff", "pdf", "docx", "xlsx", "pptx"}
         self.assertLessEqual(set(files._PRELOAD_FOR), kinds)
-        for libs in files._PRELOAD_FOR.values():
-            self.assertLessEqual(set(libs), set(files._PRELOAD))
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr(
@@ -772,43 +524,14 @@ class ChildStartup(unittest.IsolatedAsyncioTestCase):
                 allowed.add("cryptography")  # 加密的 PDF 才用到，pypdf 自己导入（没装就说少了解密组件）
             self.assertLessEqual(set(imported), allowed, (name, kind))
 
-    def test_privilege_drop_decision(self):
-        import os
-        from unittest import mock
 
-        if os.name != "posix" or os.geteuid() != 0:
-            self.skipTest("只有以 root 运行时才会降权")
-        needs = [str(p) for p, _ in files._child_needs()]
-        self.assertTrue(any(p.endswith("dsbot/files.py") for p in needs))
-        self.assertTrue(any("pypdf" in p for p in needs))
-        self.assertTrue(any(p.endswith("PIL") for p in needs))  # 扫描版 PDF 的页面图要用
-        with mock.patch.object(files, "_drop_privileges", None), mock.patch.object(files, "_others_can_use", lambda p, read: True):
-            self.assertEqual(files._child_user()["user"], files.CHILD_UID)
-        hidden = lambda p, read: "charset_normalizer" not in str(p)  # noqa: E731  比如装在 /root/.local 里
-        with mock.patch.object(files, "_drop_privileges", None), mock.patch.object(files, "_others_can_use", hidden):
-            with self.assertLogs("dsbot.files", "WARNING"):
-                self.assertEqual(files._child_user(), {})
+class OddFiles(unittest.TestCase):
+    def test_notebook_with_odd_cells_is_read_as_text(self):
+        self.assertEqual(files._notebook('{"cells": 5}'), '{"cells": 5}')
 
-    def test_child_finds_the_same_libraries(self):
-        import sys
-
-        paths = files._child_env()["PYTHONPATH"].split(os.pathsep)
-        self.assertTrue(all(p in sys.path for p in paths))
-
-    def test_no_privilege_drop_when_nobody_cannot_read_the_code(self):
-        import os
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-
-        if os.name != "posix" or os.geteuid() != 0:
-            self.skipTest("只有以 root 运行时才会降权")
-        with tempfile.TemporaryDirectory() as d:
-            os.chmod(d, 0o700)  # 比如项目放在 /root 下
-            with mock.patch.object(files, "PROJECT_ROOT", Path(d)), mock.patch.object(files, "_drop_privileges", None):
-                with self.assertLogs("dsbot.files", "WARNING"):
-                    self.assertEqual(files._child_user(), {})
-                self.assertEqual(files._child_user(), {})  # 只检查、提醒一次
+    def test_nul_after_the_first_8kb_means_binary(self):
+        self.assertIsNone(files.decode_text(b"a" * 10_000 + b"\x00" + b"b"))
+        self.assertEqual(files.decode_text(b"hello"), "hello")
 
 
 if __name__ == "__main__":

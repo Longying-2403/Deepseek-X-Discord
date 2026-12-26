@@ -378,7 +378,7 @@ impl State {
             self.revoke_member(gid, user);
         }
         self.probes.remove(&(gid, user));
-        // 问不到不等于不在：十分钟内确认过的照样算数，和 Python 版一样。
+        // 问不到不等于不在：十分钟内确认过的照样算数。
         if let Some(ok) = ok.filter(|_| self.guilds.contains_key(&gid)) {
             self.members.insert((gid, user), (Some(ok), now));
         }

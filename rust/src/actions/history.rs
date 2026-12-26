@@ -47,7 +47,7 @@ fn memory_fields(d: &mut Value, op: &MemoryOp, private: bool) {
 }
 
 impl Action {
-    /// 与 Python 的 Action.to_json 保持相同的字段顺序与缺省值。
+    /// 字段的顺序和缺省值不能变：它会写进聊天记录，变了就接不上已经缓存的前文。
     pub fn to_json(&self) -> Value {
         let mut d = json!({"type": self.kind()});
         match self {

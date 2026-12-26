@@ -1,4 +1,4 @@
-//! 管理命令列出来的内容，附上限和该注意的事。和 Python 版说的一样。
+//! 管理命令列出来的内容，附上限和该注意的事。
 use super::{Context, Room, Scope, id, memory_line, reminder_line, rows, status::on};
 use crate::{
     discord::naming::{others, safe},

@@ -1,4 +1,4 @@
-//! 与 Python test_links_images.PublicOnly 对应。所有拒绝案例都在发起连接之前完成。
+//! 只连公网地址。所有拒绝案例都在发起连接之前完成。
 use dsbot::net::{Http, HttpClient, address_is_public, check_url, host_of};
 
 #[test]

@@ -103,30 +103,19 @@ fn person(db: &Store, user: i64, guild: i64, days: f64) -> Test {
 }
 
 #[test]
-fn release_drafts_follow_the_python_version_and_respect_scope() {
-    let version = include_str!("../../dsbot/__init__.py")
-        .lines()
-        .find_map(|line| line.strip_prefix("__version__ = "))
-        .unwrap()
-        .trim_matches('"');
-    assert_eq!(default_title(), format!("更新公告 · v{version}"));
-    let notes = include_str!("../../dsbot/whatsnew.py")
-        .split(&format!("\"{version}\": ["))
-        .nth(1)
-        .unwrap()
-        .split("],")
-        .next()
-        .unwrap()
-        .lines()
-        .map(str::trim)
-        .collect::<String>()
-        .replace("\"\"", "");
-    for item in draft("all").lines() {
-        assert!(notes.contains(item.trim_start_matches("- ")));
+fn release_drafts_name_this_version_and_respect_scope() {
+    assert_eq!(default_title(), format!("更新公告 · v{}", dsbot::VERSION));
+    let [all, server, dm] = ["all", "server", "dm"].map(draft);
+    for text in [&all, &server, &dm] {
+        assert!(!text.is_empty() && text.lines().all(|line| line.starts_with("- ")));
     }
-    assert!(draft("server").contains("主动读链接"));
-    assert!(!draft("dm").contains("主动读链接"));
-    assert!(draft("dm").contains("个人提示词"));
+    assert!(
+        server
+            .lines()
+            .chain(dm.lines())
+            .all(|line| all.contains(line))
+    );
+    assert!(server.contains("放歌") && !dm.contains("放歌"));
     assert_eq!(
         compose(" 标题\n换行 ", " 正文 ", false),
         "📢 **标题 换行**\n正文"

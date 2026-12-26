@@ -1,8 +1,8 @@
 """B站点歌：找歌、下载音频、每个服务器一个播放队列。
 
-- 找歌：话里有 B站视频链接（BV 号、av 号、b23.tv 短链接，带不带 https:// 都行）就直接用；给的是歌名就上网找：
-  先用 DeepSeek 的 Search 接口只搜 bilibili.com（B站自己的搜索接口很容易被风控拦下来），没找到再用 Tavily
-  （填了 TAVILY_API_KEY 的话），最后才用 B站的搜索。找到的几个结果按标题排：歌名、歌手对得上的在前，
+- 找歌：话里有 B站视频链接（BV 号、av 号、b23.tv 短链接，带不带 https:// 都行）就直接用；给的是歌名就上网找。
+  先由 Rust 主程序用 DeepSeek 或 Tavily 只搜 bilibili.com（见 rust/src/voice/worker.py），都没有才用这里的 B站搜索：
+  B站自己的搜索接口很容易被风控拦下来。找到的几个结果按标题排：歌名、歌手对得上的在前，
   翻唱、伴奏、教学、合集之类往后（点歌时自己这么说的除外）；B站的搜索结果没有标题，照 B站的顺序。
 - 下载：分两步。先向 B站要视频信息（标题、时长，顺便确认不是直播、能放），马上就能告诉点歌的人；
   音频（不用登录，最高 192 kbps）在后台下载，下好了才放，放完、切掉、停止都会删掉。每个服务器只先下载
@@ -10,7 +10,7 @@
 - 播放：进点歌的人所在的语音频道。同一个语音频道里的人都能切歌、暂停、继续、停止、从队列里删歌、清空队列；
   在放什么谁都能问。放完了 5 分钟没人点歌、或者语音频道里只剩它 2 分钟，它就自己离开。不限时长，不限队列长短；直播不放。
 
-和 Discord 语音打交道的部分（进频道、播放、暂停）在 discord_app.DiscordVoice 里，这里只管逻辑，方便测试。
+和 Discord 语音打交道的部分（进频道、播放、暂停）在 rust/src/voice/worker.py 里，这里只管逻辑，方便测试。
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -565,9 +564,7 @@ def _track(info: Any, url: str) -> Track:
 
 
 class Source(Protocol):
-    # 按歌名找到的 B站视频（排好序）。paid：搜索按次算钱的话（DeepSeek 搜到了结果），每算一次叫一下；
-    # pay=False：今天的预算用完了，不用要花钱的搜索
-    async def search(self, query: str, *, paid: Callable[[], None] | None = None, pay: bool = True) -> list[str]: ...
+    async def search(self, query: str) -> list[str]: ...  # 按歌名找到的 B站视频（排好序）
 
     async def resolve(self, url: str) -> Track: ...  # 拿视频信息；放不了时抛 MusicError
 
@@ -581,26 +578,13 @@ class Redirects(Protocol):
 
 
 class BiliSource:
-    def __init__(
-        self, cache_dir: str | Path, tavily: Any | None = None, http: Redirects | None = None, *, tools: Any | None = None
-    ):
+    def __init__(self, cache_dir: str | Path, http: Redirects | None = None):
         self.cache = Path(cache_dir)
-        self.tools = tools  # DeepSeek 的 Search 接口（dstools.DeepSeekTools）
-        self.tavily = tavily
         self.http = http  # 展开 b23.tv 短链接用（net.HttpClient）
         self._downloads = asyncio.Semaphore(3)  # 所有服务器加起来同时最多下载三首（每个服务器一次一首）
         self._api = asyncio.Lock()  # 向 B站要信息、搜歌：一次一个，隔开一点（太密会被风控）
         self._last_api = 0.0
         self._seq = itertools.count(1)  # 下载的文件名：同时下载的几首不会撞名
-
-    @property
-    def paid_search(self) -> bool:
-        return self.tools is not None
-
-    def reset_cache(self) -> None:
-        """启动时清掉上次没来得及删的音频。"""
-        shutil.rmtree(self.cache, ignore_errors=True)
-        self.cache.mkdir(parents=True, exist_ok=True)
 
     async def _call(self, func: Callable[[str, _InfoLimit], Any], arg: str) -> Any:
         await self._api.acquire()
@@ -628,28 +612,9 @@ class BiliSource:
         finally:
             limit.stopped.set()
 
-    async def search(self, query: str, *, paid: Callable[[], None] | None = None, pay: bool = True) -> list[str]:
-        if self.tools is not None and pay:
-            try:
-                # Search 的 query 最多 128 个字：歌名留 100 个字，后面接上只搜 B站
-                hits, billed = await self.tools.search(f"{one_line(query, 100)} site:bilibili.com", count=10)
-            except Exception as exc:
-                log.warning("用 DeepSeek 找歌「%s」失败：%s", one_line(query, 40), exc)
-            else:
-                if billed and paid is not None:
-                    paid()
-                found = rank(query, [(hit.url, hit.title) for hit in hits])
-                if found:
-                    return found
-        if self.tavily is not None:
-            try:
-                found = rank(query, await self.tavily.links(query, domains=["bilibili.com"], max_results=10))
-            except Exception as exc:
-                log.warning("用 Tavily 找歌「%s」失败：%s", one_line(query, 40), exc)
-            else:
-                if found:
-                    return found
-        return rank(query, await self._call(self._bilisearch, query))  # 前面都没找到：用 B站自己的搜索
+    async def search(self, query: str) -> list[str]:
+        """用 B站自己的搜索找。"""
+        return rank(query, await self._call(self._bilisearch, query))
 
     def _bilisearch(self, query: str, limit: _InfoLimit) -> list[tuple[str, str]]:
         yt_dlp = load_ytdlp()
@@ -964,14 +929,9 @@ class MusicPlayer:
         user_name: str,
         query: str,
         *,
-        can_search: Callable[[], str | None] | None = None,
-        paid: Callable[[], None] | None = None,
-        pay: bool | AbstractContextManager[bool] = True,
         state: RoundState | None = None,
     ) -> str:
-        """点一首歌：query 是歌名或者 B站链接。can_search：按歌名找之前问一下还能不能搜（能搜就顺便记一次，返回 None；
-        不能搜返回原因）。paid：按歌名找歌按次算钱时叫一下（记账）；pay=False：超了预算，不用要花钱的搜索。
-        state：同一轮的记录（见 RoundState）。"""
+        """点一首歌：query 是歌名或者 B站链接。state：同一轮的记录（见 RoundState）。"""
         attempt = _Attempt(user_id)
         if state is not None:
             state.tried.append(attempt)
@@ -988,9 +948,7 @@ class MusicPlayer:
             return "没说要放什么"
         self._busy[guild_id] = self._busy.get(guild_id, 0) + 1
         try:
-            return await self._play(
-                guild_id, text_channel_id, channel, user_id, user_name, query, can_search, paid, pay, state, attempt
-            )
+            return await self._play(guild_id, text_channel_id, channel, user_id, user_name, query, state, attempt)
         finally:
             self._busy[guild_id] -= 1
             if not self._busy[guild_id]:
@@ -1004,9 +962,6 @@ class MusicPlayer:
         user_id: int,
         user_name: str,
         query: str,
-        can_search: Callable[[], str | None] | None,
-        paid: Callable[[], None] | None,
-        pay: bool | AbstractContextManager[bool],
         state: RoundState | None,
         attempt: _Attempt,
     ) -> str:
@@ -1017,23 +972,8 @@ class MusicPlayer:
             reason = unsupported(query)
             if reason:
                 return reason
-            refused = can_search() if can_search is not None else None
-            if refused:
-                return refused
             try:
-                with ExitStack() as hold:
-                    if isinstance(pay, bool):
-                        allowed = pay
-                    else:
-                        allowed = getattr(self.source, "paid_search", True) and hold.enter_context(pay)
-
-                    def charged() -> None:
-                        # 已经结算，后面即使还要等免费备用搜索也不再占着预留。
-                        hold.close()
-                        if paid is not None:
-                            paid()
-
-                    urls = await self.source.search(query, paid=charged, pay=allowed)
+                urls = await self.source.search(query)
             except MusicError as exc:
                 return str(exc)
             except Exception as exc:

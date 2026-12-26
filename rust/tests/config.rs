@@ -83,9 +83,16 @@ fn static_fields_reject_unsafe_ranges_and_redact_raw_values() {
 }
 
 #[test]
-fn version_matches_the_python_package() {
-    let python = include_str!("../../dsbot/__init__.py");
-    assert!(python.contains(&format!("__version__ = \"{}\"", dsbot::VERSION)));
+fn the_changelog_starts_with_this_version() {
+    let log = include_str!("../../CHANGELOG.md");
+    let latest = log
+        .lines()
+        .find_map(|line| line.strip_prefix("## ["))
+        .unwrap();
+    assert!(
+        latest.starts_with(&format!("{}]", dsbot::VERSION)),
+        "{latest}"
+    );
 }
 
 #[test]
@@ -120,7 +127,7 @@ fn check_rejects_bad_config_before_starting_parser_or_touching_data() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::create_dir(root.join("dsbot")).unwrap();
-    fs::write(root.join("dsbot/hanzi.py"), "").unwrap();
+    fs::write(root.join("dsbot/files.py"), "").unwrap();
     for (toml, field) in [
         (
             "[engine]\nfile_timeout_seconds=-1.0",
@@ -145,7 +152,7 @@ fn check_rejects_bad_config_before_starting_parser_or_touching_data() {
         command
             .current_dir(root)
             .env_clear()
-            .env("DSBOT_TEST_PYTHON", root.join("missing-python"));
+            .env("DSBOT_PYTHON", root.join("missing-python"));
         for key in ["SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PATH"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);

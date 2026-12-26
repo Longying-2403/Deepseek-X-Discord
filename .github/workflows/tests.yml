@@ -1,9 +1,9 @@
-# 中文版、英文版和 Rust 迁移分支都保留 Python 回归测试。
+# 推送到 main 和每个 PR 都跑：Rust 的格式、静态检查和测试，Python 辅助代码的测试，再构建正式镜像离线跑一遍。
 name: tests
 
 on:
   push:
-    branches: [main, english, rust]
+    branches: [main]
   pull_request:
   workflow_dispatch: # 也可以在 Actions 页面手动运行
 
@@ -42,7 +42,7 @@ jobs:
         run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
   rust:
-    name: Rust 测试（逐项对照 Python）
+    name: Rust 测试
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -59,15 +59,15 @@ jobs:
       - name: 准备 rust-toolchain.toml 指定的版本
         run: rustup toolchain install && cargo --version
 
-      - name: 安装解析和桌面协议互通测试依赖
+      - name: 安装读附件、处理图片和桌面协议要用的 Python 库
         run: |
           python -m pip install 'Pillow>=10.0' 'pypdf[crypto]>=5.0' 'charset-normalizer>=3.0' 'aiohttp>=3.9'
-          echo "DSBOT_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          echo "DSBOT_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
 
-      - name: 对照对话、记忆、工具、解析子进程与 SQLite 三库读写
-        run: python -S tests/compare_rust.py
+      - name: 测试
+        run: cargo test --locked --manifest-path rust/Cargo.toml
 
-      - name: 验证以 root 启动时解析子进程先降权再读取附件
+      - name: 以 root 启动时，读附件的子进程先降权再读
         run: |
           worker=$(cargo test --locked --manifest-path rust/Cargo.toml --test files_worker --no-run --message-format=json |
             python -c 'import json,sys; print(next(x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and x["target"]["name"]=="files_worker"))')
@@ -77,8 +77,26 @@ jobs:
             --security-opt no-new-privileges --pids-limit 64 --memory 1g \
             -v "$worker:/worker:ro" -v "$PWD/dsbot:/project/dsbot:ro" \
             -v "$libs:/usr/local/lib/python3.12/site-packages:ro" \
-            -e DSBOT_TEST_PYTHON=/usr/local/bin/python -e DSBOT_TEST_PROJECT=/project -e DSBOT_TEST_ROOT=1 \
+            -e DSBOT_PYTHON=/usr/local/bin/python -e DSBOT_TEST_PROJECT=/project -e DSBOT_TEST_ROOT=1 \
             python:3.12-slim-trixie /worker --exact root_is_dropped_and_worker_can_import_parsers
+
+  helpers:
+    name: Python 辅助代码的测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12" # 和镜像里的一样
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: 安装依赖（含测试用的库）
+        run: python -m pip install -r requirements-dev.txt
+      - name: 读附件、处理图片、点歌、备份工具和桌面小程序
+        run: python -m unittest discover -s tests -v
 
   image:
     name: 正式镜像（自检、建库、升级、备份还原）
@@ -103,29 +121,30 @@ jobs:
           test ! -e "$probe/export/data/example.sqlite3"
 
       - name: 构建正式镜像
-        run: docker build --target deployment -f rust/Dockerfile --build-arg CARGO_BUILD_JOBS=4 -t dsbot-rust:local .
+        run: docker build --build-arg CARGO_BUILD_JOBS=4 -t dsbot:ci .
 
       # 语音加密库升级后可能不配套：头像会亮，别人却听不到。放一段声音，在对面解密了听
       - name: 点歌放出来的声音对面听得到
         run: >-
           docker run --rm --network none --read-only --tmpfs /tmp -e DSBOT_NEED_SOUND=1 -e PYTHONDONTWRITEBYTECODE=1
           -v "$PWD/tests:/t/tests:ro" -v "$PWD/rust/src/voice:/t/rust/src/voice:ro" -w /t
-          --entrypoint python dsbot-rust:local -m unittest tests.test_voice_sound
+          --entrypoint python dsbot:ci -m unittest tests.test_voice_sound
 
-      - name: 用正式的 Compose 文件离线跑一遍
+      - name: 照 README 和升级说明离线跑一遍
         run: |
           work=$(mktemp -d)
           mkdir "$work/data" "$work/snapshots"
-          cp config.toml docker-compose.yml docker-compose.rust.yml "$work/"
+          cp config.toml docker-compose.yml "$work/"
           cd "$work"
-          printf 'DISCORD_TOKEN=ci-dummy\nDEEPSEEK_API_KEY=ci-dummy\nOWNER_ID=1\nDSBOT_APP_ID=2\n' > .env
-          printf 'services:\n  dsbot:\n    network_mode: none\n    volumes: ["./snapshots:/snapshots"]\n' > offline.yml
+          printf 'DISCORD_TOKEN=ci-dummy\nDEEPSEEK_API_KEY=ci-dummy\nOWNER_ID=1\n' > .env
+          # 用上面构建好的镜像，不连网
+          printf 'services:\n  dsbot:\n    image: dsbot:ci\n    network_mode: none\n' > offline.yml
           # NAS 上的文件夹多半属于自己的帐号，不属于容器里的 root
           sudo chown 1026:100 data snapshots
-          compose() { docker compose -f docker-compose.yml -f docker-compose.rust.yml -f offline.yml "$@"; }
+          compose() { docker compose -f docker-compose.yml -f offline.yml "$@"; }
           compose config -q
           bot() { compose run --rm --no-deps -T "$@"; }
-          snapshot() { bot --entrypoint python dsbot -I -B /app/tools/rust_migration.py "$@"; }
+          snapshot() { bot -v "$PWD/snapshots:/snapshots" --entrypoint python dsbot -I -B /app/tools/snapshot.py "$@"; }
           check=$(bot dsbot --check)
           echo "$check"
           grep -q '点歌可以用' <<< "$check"  # yt-dlp、ffmpeg、语音库都在，降权以后也起得来
@@ -139,39 +158,3 @@ jobs:
           snapshot restore /snapshots/before /snapshots/rollback
           refused=$(bot -e DSBOT_TEST_APP_ID=1 dsbot --serve 2>&1) && { echo '测试范围不该能启动正式服务'; exit 1; }
           grep -q '不能混用测试范围' <<< "$refused"  # 是因为这个才停的，不是别的错
-
-  test:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        # 3.11 是 README 写的最低版本；Docker 镜像用的是 3.12
-        python-version: ["3.11", "3.12", "3.13"]
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
-
-      - name: 安装依赖（含测试用的库）
-        run: python -m pip install -r requirements-dev.txt
-
-      - name: 单元测试
-        run: python -m unittest discover -s tests -v
-
-      - name: 离线自检（配置文件、读文件组件、斜杠命令定义）
-        # 填的都是假值，只为让自检走完整流程；自检不会连 Discord，也不会调用 DeepSeek
-        env:
-          DISCORD_TOKEN: ci-dummy-token
-          DEEPSEEK_API_KEY: ci-dummy-key
-          OWNER_ID: "1"
-          CONTROL_GUILD_ID: "1"
-        run: python -m dsbot --check

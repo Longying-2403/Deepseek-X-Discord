@@ -2,90 +2,97 @@
 
 每个版本的主要变化，中文在前、English below。
 
-## 未发布 · Unreleased
+## [4.0.0] - 2026-12-26
 
-- **提醒对象和确认时间**。发起人和收件人同名时，优先识别原消息里明确 @ 的人。仍有重名就请用户指定，明确说“我”仍提醒自己。设置提醒至少要提前 30 秒，确认卡有效期内只要还没到点就能确认。Rust 和 Python 均已更新。
-- **用量估算**。兼容接口缺少用量时，两版会先根据已返回的计数推算，只对缺失部分估算。费用计入预算，状态和总览会标出估算笔数，估算不参与缓存命中率。
-- **Rust 版消息编辑**。更换链接或同名附件时，会清除旧来源的解析内容，保留仍在原消息里的资料。
-- **Rust 版离线恢复**。网关断线和各服务器暂停分别计时。一个服务器离线超时不会清空其他服务器的待发回复。
-- **Rust 版撤回判断**。看相同的那一串字好不好认。“好”“可以”“？”这样的短消息、“今天晚上”“看电影”这样谁都会说的话、碰巧都有的 “with”，还有 4090、1080p 这样的型号，都不算引用。地址、人名、暗号、密码和号码，只说了一半也认得出来，繁体和简体算同一个字。
-- **Rust 版私信选服**。同名服务器暂时离线或名称还没同步时，手输名称不会切换服务器或清空私信。可以从列表选择或直接输入服务器 ID。
-- **Rust 版撤回**。新保存的近期摘录、翻记录结果和引用原话的回复会追踪消息来源。撤回原消息时，即使回答已经生成、Bot 重启过或频道已断开连通，也会清理对应历史。翻记录读到的间接引用也会在发送前复查。
-- **Rust 版待发回复和提醒**。在提交给 Discord 前撤回提问，会拦下对应的回复并清理未发出的文字。尚未发出的提醒确认卡随原指令取消，其他人的回复和提醒不受影响。
-- **聊天摘要**。摘要写得太长时照旧截短了用。没写满字数就断了的，先保留旧摘要和原始消息，下次再压。连着两次都没写完就用它，不会每次回复都重复付一次压缩的钱。Rust 和 Python 均已更新。
-- **Rust 版私信排队**。原服务器移除 Bot 后，删掉的排队私信也会取消。自动换服后仍会回复保留的私信，换服前的原文不会带到新服的群聊近况。
-- **Rust 版跨频道撤回**。检查短句、局部引用和经第三个频道转述的内容。原消息在模型回答前被删除时，只有要说的话、要办的事用到了它，才拿现在的记录重新问。没用到的照常说、照常办，搜到的资料和读过的文章也留在记录里。
-- **Rust 版编辑指令**。两个人显示名相同、取消点名后文字看起来没变，或只替换了附件时，Bot 也会重新核对指令。仅更新链接预览不影响原操作。
-- **Rust 版：等重试时不丢点名**。DeepSeek 出故障、正等着重试的时候，别的服务器改设置不再影响这边。这里改了设置或频道换了分类，会重新整理后再问，不会悄悄没了下文。
-- **Rust 版提醒编号**。`/dsadmin` 和 `/ds-dm` 的提醒按到期时间排列。查看、自动补全和取消时都用同一个固定编号，顺序变化也不会取消错条目。
-- **Rust 版频道连通**。连通前会说明只读频道的发言仍会进入共用记录。连通或断开时，主人能看到哪些频道跳过了通知、哪些发送失败、哪些还不能确认送达。
-- **Rust 版私信和总览**。成员查询没完成时，`/ds-dm 状态` 会提示稍后重试。重连后能区分 Bot 被移除和用户退服。`/dsowner 总览` 按服务器分页，每页顶部保留合计和模型暂停警告。
-- **Rust 版：改了要它办的事**。回答之前改了原话，就按改过的内容重新问一次，再设提醒、记记忆、改人设、点歌或操作电脑。最多重来 2 次，还在改就在消息上加 ⚠️。删掉的就不办。
-- **Rust 版：等待确认的私信**。清空私信或自己换了服务器，还在等成员验证的旧私信会失效。已经退出原来的服务器时，会一直查到下一个能用的再回答，实在查不到会请你过一会儿再发。
-- **Rust 版的隐私和历史**。发送前复查私信记忆和别的频道的消息。只有提到了刚删掉的内容的那一段不发，其余照常。整份都不能发时在消息上加 ⚠️。后台整理也会跳过已撤回的内容。Discord 重试前再次核对授权，回执不明的消息不会作为新消息重新排队。
-- **长回复**。Rust 和 Python 在修补被截断的输出时只保留完整的回复文字，避免因缺少范围等字段而误执行操作。没按格式写的长回答照样发出去。
-- 整合 3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的 1～5 条回复和 3.0.7 的长回复修复。沿用 3.1.0 版本号，启动时自动补齐缺少的个人提示词表。
-- **Rust 版：B 站点歌**。和 Python 版用同一份点歌代码，`/ds-music` 和聊天里点歌都能用。去掉了只能放本地文件、只能在一个频道用的旧做法，`DSBOT_MUSIC_DIR` 等四个环境变量不再使用。
-- **点歌有头像、没有声音**。语音加密用的 davey 从 0.2 起换了用法，discord.py 2.7 还不会用。重新构建镜像时装到新版，就会进得了频道、头像也亮，别人却听不到。现在固定用配套的版本。每次构建镜像后还会放一段声音，在对面解密了听。Rust 和 Python 均已更新。
-- **接着聊的时候让它办事**。开了主动发言时，它答过话会接着留意这场聊天。以前没 @ 它、接着说“放首歌”“半小时后提醒我”，它其实办不了，却可能回一句“点好了”。现在当成叫了它，真的去点歌、设提醒、记长期记忆或看文件，几个人一起说也各算各的。旁边还有别人说话、分不清是谁要的，就不办。点歌和提醒没办，也不会说办好了。改 Bot 的人设、改人设卡、取消提醒和操作电脑仍要明确叫它。私信里聊的和私信记忆，也只在真的叫了它时才带进群里。Rust 和 Python 均已更新。
-- **Rust 版：不再漏回**。以前有人改错字、删旧消息、别的频道记了记忆，或任何服务器改了设置，正在进行的回复都会作废，之后也不补。现在只有和这一轮有关的变化才作废，作废了会重新回答。
-- **Rust 版：断线、限流、服务器故障和归档帖子**都不再丢消息。某个频道一次出错也不再让整个 Bot 重启。
-- **Rust 版：补齐功能**。聊天里改人设、完整的 `/dsadmin 状态`、运行日志、上下文太长时自动压缩、按名字认得以前说过话的人。搜索、读文件等办不了时会说原因。
-- **Rust 版：命令的回复补上提醒和数字**。比如长期记忆记了几条、满没满，这里关着发图时表情包不会发，主动私信多久找你一次、为什么现在发不了，余额不足时 `/dsowner 总览` 会说，连组和连通之前说清楚会怎样。
-- **Rust 版：互相等的时候不再卡住**。Discord 要求同一类请求排队。以前处理一条消息时要排的队，可能正被后台的请求占着，两边都不动，整个 Bot 就停住了。现在后台照常往前走。回应按钮、发说明最多等 3 秒，没办完的转到后台。
-- **Rust 版：一个频道出错，不耽误别的频道**。同一次检查里的其他频道照常回答和整理。出错的频道歇一分钟，叫它的消息上加 ⚠️，不会反复重来、反复花钱。
-- **Rust 版：办过的事不重来，写好的回复不丢**。已经点了歌、操作了电脑、改了人设或正在发回复时，清空记忆、改设置、连通频道、连服务器组都不再打断它。资料查好了却没答上来，会记下已经查过，下一轮不再查一遍、再付一次钱。
-- **Rust 版：答不上来会说**。模型给不出能用的回答时，在消息上加 ⚠️。它自己选择不说话的不加。
-- **Rust 版：链接预览**。预览比消息晚到一两秒，先发链接再问它，也看得到标题和说明。
-- **Rust 版提醒**。说好到点发私信的，原来的频道删掉了、它退出了那个服务器也照样送到。对方关了私信才改在频道里说。只是发得太快就过一会儿再发，不会算成失败，也不会把私信的内容贴到频道里。
-- **Rust 版：归档的帖子**。有人在里面叫它，一时又查不到这是哪个频道时，消息先留着，过几秒再查。一分多钟都查不到才放弃，并在消息上加 ⚠️。
-- **Rust 版：关着的时候改掉、撤回的话**。频道关着时改的话、它暂时不在那个服务器时撤回的私信，记录也会跟着改。
-- **Rust 版：等着整理的聊天不再丢**。压缩过、还没整理进记忆的那部分，换设置、连服务器组、连通或断开频道以后照样会整理。
-- **Rust 版：冒泡找话题**。聊天停下来以后看一次大家对什么感兴趣，以前这一步一直没运行。
-- **Rust 版命令**。主人在私信里只给这段私信换的人设会真的用上。确认连通、断开时频道里正说着话，按钮会留着，过几秒再点一次就行。服务器关了私信时仍能在私信里改自己的人设卡。上传表情包最多等 60 秒下载。`/dsadmin 设置` 填到一半也有候选。发公告时 Discord 回话慢，不会漏发，也不会发两遍。
-- **Rust 版语音**。Bot 上线时已经在语音频道里的其他机器人，不再当成听歌的人。
-- **Rust 版部署**：`docker-compose.rust.yml` 多了三项。KILL 用来停掉超时的解析进程。DAC_OVERRIDE 让它能写不属于 root 的 `data` 文件夹，NAS 上多半是这种，没有它就启动不了。数据库文件属于别的帐号时也能用。停机时等 45 秒，把正在发的消息发完。镜像改用 `requirements.txt` 安装 Python 依赖。两个文件都要换成新的。启动时改动过旧数据的，会写进日志。
-- **Reminders.** Rust and Python use explicit mentions in the original request to distinguish people with the same name. A reminder still needs 30 seconds of lead time when created. The owner can confirm it until it is due or the card expires, whichever comes first.
-- **Usage estimates.** Both versions keep reported token counts, derive missing counts from totals when possible and estimate the remainder. Estimates count toward budgets and are marked in spending reports. Cache hit rates exclude estimated calls.
-- **Rust message edits.** Replacing a URL or attachment removes its old extracted content. Unchanged sources stay in history.
-- **Rust reconnects.** Each server has its own outage timer, separate from the gateway. A long outage on one server no longer discards another server’s queued replies.
-- **Rust quote detection.** What counts is how recognizable the shared words are. Very short messages, phrases anyone might use, a common word such as “with” and model numbers such as 4090 or 1080p no longer count as quotes. Addresses, names, passwords and codes are still caught, even when only part of the message is repeated, and Traditional and Simplified characters count as the same. Short numbers count too when the message says they are a password or PIN.
-- **Rust DM server selection.** When a server with the same or an unknown name is unavailable, typing a name preserves the current server and history. Select a server from the list or enter its ID to switch.
-- **Rust quote tracking.** Newly saved excerpts, history lookups and quoted replies track their sources across restarts and channel unlinking. Deleting the source cleans up those copies. Delivery checks also cover indirect quotes found through history lookups.
-- **Rust queued replies and reminders.** Deleting a request before submission to Discord drops the corresponding reply, removes unsent text from history and cancels pending confirmation cards for that request.
-- **Chat summaries.** In both versions an overlong summary is cut to size, as before. One that stops well short of its length keeps the previous summary and the original messages until the next run, and is used if that happens twice in a row, so replies don't keep paying for the same summary.
-- **Rust DM queue.** Deleting a queued DM cancels it even after the bot leaves the original server. DMs carried over during automatic reassignment can still receive a private answer without appearing in the new server’s recent chat excerpts.
-- **Rust cross-channel deletions.** Delivery checks now cover short, partial and indirect quotes. If a source disappears while the model is answering, the bot asks again only when its reply or action uses that message. Everything else goes ahead, and search results and articles it has read stay in history.
-- **Rust edited requests.** The bot rechecks the original text, mention IDs, bot mention and attachment IDs even when the displayed text is unchanged. Link preview updates alone leave the request intact.
-- **Rust: questions survive a retry.** While a failed DeepSeek call waits to be retried, a setting changed in another server no longer matters. If settings change here or the channel moves to another category, the bot prepares the question again instead of silently dropping it.
-- **Rust reminders.** Both `/dsadmin` and `/ds-dm` show the same reminder ID in lists, autocomplete and cancellation receipts, even when the order by due time changes.
-- **Rust channel links.** The preview explains that messages from read-only channels still enter shared history. Link and unlink receipts distinguish skipped notices, rejected messages and unconfirmed delivery.
-- **Rust DMs and spending.** Incomplete membership checks prompt a retry. After reconnecting, DM status distinguishes the bot's removal from the user's departure. Every spending overview page shows the total and any model pause warning at the top.
-- **Rust: edited requests.** If you edit a request before the bot answers, it asks the model again with the new wording before setting a reminder, saving a memory, changing the persona, playing a song or touching the desktop. After two more tries it marks the message with ⚠️. Deleting the request cancels it.
-- **Rust: DMs waiting for a check.** Clearing a DM or choosing another server discards messages still waiting for membership checks. If you have left the old server, the bot keeps checking until it finds another one you share, and asks you to try again later if it can't.
-- **Rust privacy and retries.** Before delivery the bot rechecks DM memories and messages from other channels. It leaves out only the parts that repeat something just deleted, and marks the message with ⚠️ if nothing is left to send. Background reviews skip withdrawn content. Discord retries recheck authorization and avoid requeuing a message as new when delivery is uncertain.
-- **Long replies.** Both editions recover only complete reply text from truncated JSON so missing fields cannot change the scope of an operation. A long answer in plain text is still sent.
-- This branch combines proactive link reading from 3.1.0 with per-user DM prompts from 3.0.5, flexible replies from 3.0.6 and the fix for cut-off long replies from 3.0.7. It keeps the 3.1.0 version number and creates the DM preferences table at startup if needed.
-- **Rust: music from Bilibili**, using the same code as the Python edition, through `/ds-music` or in chat. The local-library player and its four `DSBOT_MUSIC_*` variables are gone.
-- **Songs that nobody could hear.** Version 0.2 of davey, the voice encryption library, changed how it is used, and discord.py 2.7 doesn't support that yet. An image rebuilt with the new version joined the channel and lit up its avatar, but stayed silent for everyone. The two libraries are now pinned to versions that work together, and every image build plays a tone and checks that a listener can decrypt and hear it. Fixed in both editions.
-- **Asking for something mid-conversation.** With conversation starters on, the bot keeps following a chat after it has answered. If someone then said “play a song” or “remind me in half an hour” without mentioning it, the bot couldn't do it, yet it might claim it had. Such a request now counts as calling the bot, so it really plays the song, sets the reminder, saves the note to long-term memory or reads the file. Several people can ask at once. If others are talking too and it can't tell who asked, it doesn't act, and it won't claim that a song or a reminder was done. Changing the bot's persona or a persona card, cancelling a reminder and controlling the owner's computer still need an explicit mention. What you said to it in private, and its private notes about you, are only brought into a channel when you really call it. Fixed in both editions.
-- **Rust: replies are no longer dropped.** An edit, a deletion, a memory saved in another channel or a setting changed in any server used to cancel every reply in progress for good. Now only a change that affects the round cancels it, and the round is then answered again.
-- **Rust: reconnects, rate limits, server outages and archived threads** no longer lose messages, and a single error in one channel no longer restarts the whole bot.
-- **Rust: missing features added**: changing the persona in chat, the full `/dsadmin 状态` panel, logs, automatic compaction when the context is too long, and finding people by name who spoke earlier. When a search or a file read isn't possible, the bot says why.
-- **Rust: command replies show the numbers and warnings again**: how many long-term memories are stored and whether the list is full, that stickers won't be sent while images are off, how often it may message you first and why it currently can't, a warning in `/dsowner 总览` when the balance has run out, and what will happen before servers or channels are linked.
-- **Rust: no more standstill when requests wait for each other.** Discord makes similar requests queue. Handling a message could need a queue that a background request was holding, and then neither moved and the whole bot stopped. Background work now keeps going, and answering a button or sending a note takes at most 3 seconds before it moves to the background.
-- **Rust: an error in one channel no longer holds up the others.** Every other channel is still answered in the same pass. The failing channel rests for a minute and the message gets a ⚠️ instead of being retried, and paid for, again and again.
-- **Rust: finished work is not repeated and finished replies are not lost.** Once a song is queued, the desktop is touched, the persona is changed or a reply is being sent, clearing memory, changing settings or linking channels and servers no longer interrupts it. If a lookup succeeded but the answer failed, the bot remembers that it already looked.
-- **Rust: the bot says so when it has no answer.** An unusable model response puts a ⚠️ on the message. Choosing not to speak does not.
-- **Rust link previews.** A preview that arrives a second or two after the link is now shown to the model when you ask about it.
-- **Rust reminders.** A reminder promised by DM arrives even if its original channel is gone or the bot has left that server. It is posted in the channel only if the person has closed DMs. A rate limit just delays it.
-- **Rust archived threads.** If the bot can't look up a thread right away, it keeps the messages and tries again a few seconds later. If that still fails after a minute or so, it marks the message with ⚠️.
-- **Rust: edits and deletions while a channel is closed.** Messages edited while the bot is turned off in a channel, and DMs deleted while it is away from that server, are now updated in its records too.
-- **Rust: chat waiting to be reviewed is kept.** Compacted messages that have not been turned into memories yet survive setting changes, server groups and linking or unlinking channels.
-- **Rust: finding topics.** After a chat goes quiet the bot looks once at what people are interested in. This step never ran before.
-- **Rust commands.** A persona set for one DM channel is really used there. Confirming a channel link while the bot is talking keeps the button so you can press it again. You can edit your card in a DM even if that server has closed DMs. Sticker uploads may take up to 60 seconds to download. `/dsadmin 设置` offers suggestions in a half-filled form. A slow response from Discord no longer drops an announcement or sends it twice.
-- **Rust voice.** Other bots that were already in the voice channel when the bot came online no longer count as listeners.
-- **Rust deployment**: `docker-compose.rust.yml` has three additions. KILL stops a stuck parser. DAC_OVERRIDE lets the bot write to a `data` folder that root doesn't own, which is common on a NAS, and database files owned by another account work as well. On shutdown it now gets 45 seconds to finish sending. The image installs its Python packages from `requirements.txt`. Replace both files. Changes made to old data at startup are logged.
+> **整个程序用 Rust 重写了，取代原来的 Python 版。** 聊天方式、命令、设置和数据库都沿用原来的，设置、聊天记录、人设卡和记忆直接接着用。最后一版 Python 代码存在 [`python` 分支](https://github.com/Longying-2403/Deepseek-X-Discord/tree/python)，不再更新。
+>
+> **The bot has been rewritten in Rust and replaces the Python edition.** It talks, takes commands and stores its data the way it did before, so your settings, chat history, persona cards and memories carry over. The last Python code is kept on the [`python` branch](https://github.com/Longying-2403/Deepseek-X-Discord/tree/python) and no longer updated.
+
+### 中文
+
+**新增**
+
+- **几条线合在一起**：3.1.0 的主动读链接、3.0.5 的私信个人提示词、3.0.6 的一次回 1～5 条和 3.0.7 的长回复修复，这一版都有。
+- **接着聊的时候让它办事**：开了主动发言时，它答过话会接着留意这场聊天。以前没 @ 它、接着说“放首歌”“半小时后提醒我”，它其实办不了，却可能回一句“点好了”。现在当成叫了它，真的去点歌、设提醒、记长期记忆或看文件，几个人一起说也各算各的。旁边还有别人说话、分不清是谁要的，就不办，也不会说办好了。改人设、改人设卡、取消提醒和操作电脑仍要明确叫它。
+
+**修复**
+
+- **点歌有头像、没有声音**：语音加密用的 davey 从 0.2 起换了用法，discord.py 2.7 还不会用。重新构建镜像时装到新版，就会进得了频道、头像也亮，别人却听不到。现在固定用配套的版本，每次构建镜像后还会放一段声音，在对面解密了听。
+- **叫了它就会回**：断线、被限流、DeepSeek 或 Discord 出故障时，会接着处理没办完的，不会悄悄漏掉。真的答不上来，在那条消息上加 ⚠️。
+- **改了话，按改过的来**：回答之前改了原话，就重新问一次，再设提醒、记记忆、改人设、点歌或操作电脑。
+- **撤回得更干净**：撤回提问以后，还没发出的回复和提醒确认卡一起取消。要发的话里提到了别的频道刚撤回的内容，那一段不发；已经带到别处的摘录也跟着清掉。
+- **提醒谁**：发起人和收件人同名时，优先认原消息里明确 @ 的人，还分不清就请他说明白。设提醒至少要提前 30 秒，确认卡在有效期内、还没到点就能确认。提醒的编号固定，列表顺序变了也不会取消错。
+- **聊天摘要**：写得太长时照旧截短了用。没写满字数就断了的，先保留旧摘要和原始消息，下次再压；连着两次都没写完就用它，不会每次回复都重复付一次压缩的钱。
+- **用量估算**：兼容接口没给用量时，先按已有的数字推算，只估算缺的部分。估算的也算进预算，状态和总览会标出有几笔是估的。
+- **连通频道**：连通之前会说明，只读频道里的发言也会进共用的记录。连通、断开时能看到哪些频道没收到说明、为什么。
+
+**和 3.1.0 不一样的地方**
+
+- 不支持 `DISCORD_PROXY`，`.env` 里填着它就不启动。
+- `/dsadmin` 只认本人有「管理服务器」权限的，在“服务器设置 → 整合”里开放给别的身份组不生效。
+- 私信里叫它操作电脑，一条消息只办一件事，要直接说，比如“帮我打开 Steam”。
+- `python -m dsbot` 没有了。`--check` 换成 `docker compose run --rm --no-deps dsbot --check`；`--test-search`、`--test-link`、`--test-image` 没有对应的，在 Discord 里叫它搜一次就能确认。
+- 全新安装要先执行一次 `--init-data` 建好数据库。
+
+**升级须知**
+
+- 步骤见[从 Python 版升级](DEPLOYMENT.md#从-python-版升级)。先停下旧版、把整个项目文件夹另存一份，再换新代码。
+- `.env`、`config.toml` 和 `data/` 留自己原来的，不用改。`docker-compose.yml` 要换成新的。`config.toml` 里的 `shared_cards` 别被仓库的覆盖，值变了会合并或拆开所有人的人设卡。
+- 数据库在第一次启动时自动升级。
+- system prompt 有几处小改动，升级后第一轮对话的缓存会重新建立。
+- 英文版没有更新，还是 v2.0.0（Python）。
+
+**开发**
+
+- `main` 从这一版起是 Rust。`dsbot/` 只剩读附件、处理图片和点歌这几个文件，由主程序开子进程运行，镜像里仍然带着 Python 和 ffmpeg。
+- 只有一份 `Dockerfile` 和一份 `docker-compose.yml`，直接 `docker compose up` 就是 Rust 版。容器的根目录只读，只留四项权限。
+- 原来由 Python 版现算的对照结果，存进了 `rust/tests/reference`。有意改了提示词或格式时，设上 `DSBOT_UPDATE_REFERENCE=1` 跑一遍测试就能更新。
+- 版本号只写在 `rust/Cargo.toml` 里。`DSBOT_APP_ID` 改成可选，填了才核对。`tools/rust_migration.py` 改名叫 `tools/snapshot.py`，环境变量 `DSBOT_TEST_PYTHON` 改名叫 `DSBOT_PYTHON`。
+- README 重写，原来那份详细的说明搬到[使用手册](docs/guide.md)，升级和备份单独写成 [DEPLOYMENT.md](DEPLOYMENT.md)。
+- 测试共 721 个 Rust 的、194 个 Python 的。真实电脑上开关程序还没有试过。
+
+### English
+
+**Added**
+
+- **Several lines in one**: this version includes proactive link reading from 3.1.0, per-user DM prompts from 3.0.5, replies of one to five messages from 3.0.6 and the fix for cut-off long replies from 3.0.7.
+- **Asking for something mid-conversation**: with conversation starters on, the bot keeps following a chat after it has answered. If someone then said “play a song” or “remind me in half an hour” without mentioning it, the bot couldn't do it, yet it might claim it had. Such a request now counts as calling the bot, so it really plays the song, sets the reminder, saves the note or reads the file, and several people can ask at once. If others are talking too and it can't tell who asked, it doesn't act and doesn't claim it did. Changing the persona or a persona card, cancelling a reminder and controlling the owner's computer still need an explicit mention.
+
+**Fixed**
+
+- **Songs that nobody could hear**: version 0.2 of davey, the voice encryption library, changed how it is used, and discord.py 2.7 doesn't support that yet. An image rebuilt with the new version joined the channel and lit up its avatar, but stayed silent for everyone. The two are now pinned to versions that work together, and every image build plays a tone and checks that a listener can decrypt and hear it.
+- **A call gets an answer**: after a disconnect, a rate limit or an outage at DeepSeek or Discord, the bot picks up where it left off instead of dropping messages. When it really has no answer, it puts a ⚠️ on the message.
+- **Edited requests**: if you change your message before the bot answers, it asks the model again with the new wording before setting a reminder, saving a memory, changing the persona, playing a song or touching the computer.
+- **Cleaner deletions**: deleting a question also cancels replies and reminder cards that haven't gone out yet. If a reply mentions something just deleted in another channel, that part isn't sent, and excerpts already carried elsewhere are cleaned up.
+- **Who to remind**: when the person asking and the person to remind share a name, an explicit mention decides; if it's still unclear the bot asks. A reminder needs 30 seconds of lead time and can be confirmed until it is due or the card expires. Reminder numbers stay fixed, so a list that changes order can't make you cancel the wrong one.
+- **Chat summaries**: an overlong summary is cut to size, as before. One that stops short keeps the previous summary and the original messages until the next run, and is used if that happens twice in a row, so replies don't keep paying for the same summary.
+- **Usage estimates**: when a compatible API leaves out token counts, the bot derives what it can and estimates the rest. Estimates count toward the budgets and are marked in the reports.
+- **Linked channels**: the preview explains that messages from read-only channels still enter the shared history, and linking or unlinking reports which channels didn't get the notice and why.
+
+**Different from 3.1.0**
+
+- `DISCORD_PROXY` isn't supported. The bot won't start while it is set.
+- `/dsadmin` always requires the “Manage Server” permission. Opening it to other roles under Server Settings → Integrations has no effect.
+- When asked to operate the owner's computer, one message does one thing and has to say it plainly, such as “帮我打开 Steam”.
+- `python -m dsbot` is gone. `--check` is now `docker compose run --rm --no-deps dsbot --check`. `--test-search`, `--test-link` and `--test-image` have no replacement; ask the bot to search for something in Discord instead.
+- A fresh installation needs `--init-data` once to create the databases.
+
+**Upgrading**
+
+- Follow the [upgrade steps](DEPLOYMENT.md#从-python-版升级). Stop the old version and copy the whole project folder before replacing the code.
+- Keep your own `.env`, `config.toml` and `data/`; nothing in them needs changing. Take the new `docker-compose.yml`. Don't let the repository's `shared_cards` value replace yours, because a different value merges or splits everyone's persona cards.
+- The databases are upgraded automatically on the first start.
+- A few sentences of the system prompt changed, so the prompt cache is rebuilt on the first round.
+- The English edition wasn't updated and stays at v2.0.0 (Python).
+
+**Development**
+
+- `main` is written in Rust from this version on. `dsbot/` only keeps the Python code that parses attachments, prepares images and plays music. The bot runs it in child processes, so the image still ships Python and ffmpeg.
+- There is one `Dockerfile` and one `docker-compose.yml`, and a plain `docker compose up` runs the Rust version. The container's root filesystem is read-only and only four capabilities remain.
+- Results that the tests used to compute with the Python edition are now stored in `rust/tests/reference`. After an intended change to prompts or formats, run the tests once with `DSBOT_UPDATE_REFERENCE=1` to update them.
+- The version number lives in `rust/Cargo.toml` only. `DSBOT_APP_ID` is optional and only checked when set. `tools/rust_migration.py` is now `tools/snapshot.py`, and the environment variable `DSBOT_TEST_PYTHON` is now `DSBOT_PYTHON`.
+- The README is new. The detailed manual moved to [docs/guide.md](docs/guide.md), and upgrades and backups have their own page, [DEPLOYMENT.md](DEPLOYMENT.md).
+- There are 721 Rust tests and 194 Python tests. Opening and closing programs on a real computer hasn't been tried yet.
 
 ## [3.1.0] - 2026-12-11
 

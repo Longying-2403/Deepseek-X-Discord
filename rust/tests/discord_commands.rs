@@ -1,6 +1,6 @@
 //! 使用与 Discord 相同的事件形状直接驱动分派器，无需客户端或凭据。
 use dsbot::{
-    config::AppConfig,
+    config::{AppConfig, Level, PRESETS, REACH_LEVELS, SPECS, check_range},
     discord::commands::{Context, choices, control, global, manages, parse, personal, reply},
     engine::{Engine, Outgoing, Step, reminders::button_id},
     models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage},
@@ -110,6 +110,44 @@ fn command_scopes_and_both_card_modes_match_original_schema() {
         );
     }
     assert!(!global(false).to_string().contains("本来就共用"));
+}
+
+/// 菜单里的选项写在 schema.json，参数写在 SPECS，两边要一起改。
+#[test]
+fn menus_list_every_admin_setting_and_the_real_intervals() {
+    let menu = global(false);
+    let find = |path: &[&str]| {
+        path.iter().fold(json!({"options": menu}), |at, name| {
+            let options = at["options"].as_array().unwrap();
+            options.iter().find(|o| o["name"] == *name).unwrap().clone()
+        })["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| [&c["name"], &c["value"]].map(|v| v.as_str().unwrap().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let settings: Vec<_> = SPECS
+        .iter()
+        .filter(|s| matches!(s.level, Level::Admin))
+        .filter(|s| !["enabled", "persona"].contains(&s.key)) // 用「区域」「人设」来改
+        .map(|s| [s.label.to_owned(), s.key.to_owned()])
+        .collect();
+    assert_eq!(find(&["dsadmin", "设置", "参数"]), settings);
+    let presets = find(&["dsadmin", "档位", "档位"]);
+    assert_eq!(presets.len(), PRESETS.len());
+    for ([label, value], (name, minutes, _)) in presets.iter().zip(PRESETS) {
+        let (low, high) = check_range(*minutes);
+        assert_eq!(value, name);
+        assert!(label.contains(&format!("每 {low}～{high} 分钟")), "{label}");
+    }
+    let reach = find(&["ds-dm", "主动", "档位"]);
+    for ([label, value], (code, (low, high, least, most))) in reach[1..].iter().zip(REACH_LEVELS) {
+        assert_eq!(value, code);
+        let hours = format!("{low}～{high} 小时没聊");
+        let times = format!("一天最多 {least}～{most} 次");
+        assert!(label.contains(&hours) && label.contains(&times), "{label}");
+    }
 }
 
 #[test]

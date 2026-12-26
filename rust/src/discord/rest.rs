@@ -15,7 +15,7 @@ use std::{fmt, sync::Arc, time::Duration};
 const API: &str = "https://discord.com/api/v10";
 const AGENT: &str = concat!(
     "DiscordBot (https://github.com/Longying-2403/Deepseek-X-Discord, ",
-    crate::version!(),
+    env!("CARGO_PKG_VERSION"),
     ")"
 );
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;

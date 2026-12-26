@@ -109,7 +109,7 @@ pub fn parse_value(spec: &Spec, raw: &Value) -> Result<Value, String> {
     }
 }
 
-// 对齐 Python 的 :g。默认六位有效数字，指数较大或较小时用科学计数法。
+// 和 Python 的 :g 写法一样。默认六位有效数字，指数较大或较小时用科学计数法。
 fn display_number(value: f64) -> String {
     let scientific = format!("{value:.5e}");
     let Some((mantissa, exponent)) = scientific.split_once('e') else {

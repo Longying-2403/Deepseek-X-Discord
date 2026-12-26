@@ -1,4 +1,4 @@
-//! 连组、退组、连通、断开：办之前说清楚会怎样，办完说结果。和 Python 版说的一样。
+//! 连组、退组、连通、断开：办之前说清楚会怎样，办完说结果。
 use super::{
     Guilds, NoticeStatus, NoticeTarget, TextAccess, guild_list, guild_name, locate, notice_label,
 };

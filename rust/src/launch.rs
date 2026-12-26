@@ -55,7 +55,7 @@ pub async fn desktop(
         return Ok(None);
     };
     if key.trim().chars().count() < 16 {
-        return Err("桌面令牌过短，已拒绝启动桌面入口".into());
+        return Err("DESKTOP_TOKEN 太短，至少要 16 个字符。不用桌面操作就把它清空".into());
     }
     let listener = optional("桌面入口", production, || {
         TcpListener::bind(("0.0.0.0", cfg.bot.desktop_port))

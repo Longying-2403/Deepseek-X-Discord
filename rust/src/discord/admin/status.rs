@@ -1,4 +1,4 @@
-//! /dsadmin 状态 的全文，以及改设置以后多说的几句。内容和 Python 版一致。
+//! /dsadmin 状态 的全文，以及改设置以后多说的几句。
 use super::{Context, Interaction, Level, Room, Scope, interest_label, reply, show};
 use crate::{
     config::{self, BUBBLE_LEVELS, Interval, LEVEL_LABELS, PRESETS, check_range, level_of},
