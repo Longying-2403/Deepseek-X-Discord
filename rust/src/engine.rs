@@ -1035,7 +1035,7 @@ fn interpret(round: &Round, completion: &Completion) -> (Vec<Action>, String) {
         };
         parsed.push(Action::Reply {
             target: Target { to, quote: false },
-            messages: actions::reply_messages([text]),
+            messages: actions::reply_messages(text),
         });
     }
     let stored = actions::dump_actions(&parsed);

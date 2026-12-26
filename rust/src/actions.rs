@@ -10,7 +10,7 @@ pub use types::{Action, DesktopOp, MusicOp, ReminderOp, Removal, Scope, Target};
 
 use crate::{
     memory::parse_memory_op,
-    textutil::{DISCORD_LIMIT, split_for_discord},
+    textutil::{DISCORD_LIMIT, FENCE, split_for_discord, split_tight},
 };
 use fields::*;
 use regex::Regex;
@@ -19,7 +19,6 @@ use std::{borrow::Cow, sync::LazyLock};
 
 pub const MAX_ACTIONS: usize = 8;
 pub const MAX_MESSAGES_PER_ROUND: usize = 5;
-pub const MAX_MESSAGES_PER_REPLY: usize = MAX_MESSAGES_PER_ROUND;
 pub const MAX_MESSAGE_CHARS: usize = DISCORD_LIMIT;
 const MAX_QUERY_CHARS: usize = 200;
 const MAX_PERSONA_PARSE_CHARS: usize = 8000;
@@ -173,22 +172,44 @@ fn items(data: &Value) -> Option<&[Value]> {
     }
 }
 
-/// 纯文本兜底和结构化回复共用同一套分段规则。
-pub fn reply_messages<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut out = Vec::new();
-    for text in raw {
-        let left = MAX_MESSAGES_PER_REPLY - out.len();
-        if left == 0 {
-            break;
-        }
-        let text = take(trim(text), MAX_MESSAGE_CHARS * left);
-        out.extend(
-            split_for_discord(text, MAX_MESSAGE_CHARS)
-                .into_iter()
-                .take(left),
-        );
+/// 一段话切成最多 room 条，放不下时会多出来。
+fn cut(text: &str, room: usize) -> Vec<String> {
+    if text.contains(FENCE) {
+        // 代码块跨了消息要补上标记，只能按整行切。
+        split_for_discord(text, MAX_MESSAGE_CHARS)
+    } else {
+        split_tight(text, MAX_MESSAGE_CHARS, room)
     }
+}
+
+/// 把几段话放进 room 条消息。前面的照旧分开发，放不下的接在最后一条里，
+/// 还放不下就从更前面开始并。全部并起来仍然太长，才截掉结尾。
+fn fit(texts: &[String], room: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for apart in (0..room.min(texts.len())).rev() {
+        out = texts[..apart].iter().flat_map(|t| cut(t, room)).collect();
+        let left = room.saturating_sub(out.len());
+        out.extend(cut(&texts[apart..].join("\n"), left));
+        if out.len() <= room {
+            return out;
+        }
+    }
+    out.truncate(room);
     out
+}
+
+/// 没按格式写的一大段话，和结构化回复共用同一套分段规则。
+pub fn reply_messages(text: &str) -> Vec<String> {
+    fit(&[text.to_owned()], MAX_MESSAGES_PER_ROUND)
+}
+
+/// 这个动作最少要占几条消息。加表情、记事这些不占。
+fn fewest(action: &Action) -> usize {
+    match action {
+        Action::Reply { messages, .. } => cut(&messages.join("\n"), 1).len(),
+        Action::Sticker { .. } | Action::Meme { .. } | Action::Pick { .. } => 1,
+        _ => 0,
+    }
 }
 
 fn persona_scope(raw: &Value) -> Option<Scope> {
@@ -220,15 +241,14 @@ impl Round {
         if !raw.is_string() && !raw.is_array() {
             return;
         }
+        // 先照原样收下，有几条的位置要等整轮读完才知道。
         let values = list(raw);
-        let messages = reply_messages(values.iter().filter_map(Value::as_str));
-        if !values
+        let texts = values.iter().filter_map(Value::as_str).map(trim);
+        let messages: Vec<String> = texts.filter(|s| !s.is_empty()).map(Into::into).collect();
+        self.changed |= !values
             .iter()
             .map(Value::as_str)
-            .eq(messages.iter().map(|s| Some(s.as_str())))
-        {
-            self.changed = true;
-        }
+            .eq(messages.iter().map(|s| Some(s.as_str())));
         if !messages.is_empty() {
             self.actions.push(Action::Reply { target, messages });
         }
@@ -401,39 +421,74 @@ impl Round {
         }
     }
 
-    // 分段、图片和贴图共用整轮名额。到达上限后仍需保留表情、记忆等动作。
+    fn fewest(&self) -> usize {
+        self.actions.iter().map(fewest).sum()
+    }
+
+    /// 回复同一条消息的几个动作并成一个。只在放不下时用，后面一定会再改动，不用另外记。
+    fn join_replies(&mut self) {
+        let mut kept: Vec<Action> = Vec::new();
+        for mut action in std::mem::take(&mut self.actions) {
+            if let Action::Reply { target, messages } = &mut action
+                && let Some(earlier) = kept.iter_mut().find_map(|a| match a {
+                    Action::Reply {
+                        target: t,
+                        messages,
+                    } if t.to == target.to => Some(messages),
+                    _ => None,
+                })
+            {
+                earlier.append(messages);
+            } else {
+                kept.push(action);
+            }
+        }
+        self.actions = kept;
+    }
+
+    /// 一轮最多五条，图片、贴图和表情包各占一条，加表情、记忆这些不占。
+    /// 话写多了就并着发，不丢掉。只有要回的人超过五个，或者实在太长，才会少发。
     fn limit_messages(&mut self) {
-        let mut remaining = MAX_MESSAGES_PER_ROUND;
+        if self.fewest() > MAX_MESSAGES_PER_ROUND {
+            self.join_replies();
+        }
+        if self.fewest() > MAX_MESSAGES_PER_ROUND {
+            // 还是放不下：说的话比贴图、表情包要紧。
+            let before = self.actions.len();
+            self.actions
+                .retain(|a| !matches!(a, Action::Sticker { .. } | Action::Meme { .. }));
+            self.changed |= self.actions.len() != before;
+        }
+        let mut left = MAX_MESSAGES_PER_ROUND;
+        let mut later = self.fewest();
         self.actions.retain_mut(|a| {
-            let keep = match a {
-                Action::Reply { messages, .. } => {
-                    if messages.len() > remaining {
-                        messages.truncate(remaining);
-                        self.changed = true;
-                    }
-                    remaining -= messages.len();
-                    !messages.is_empty()
-                }
-                Action::Sticker { .. } | Action::Meme { .. } | Action::Pick { .. } => {
-                    if remaining == 0 {
-                        false
-                    } else {
-                        remaining -= 1;
-                        true
-                    }
-                }
-                _ => true,
+            let least = fewest(a);
+            if least == 0 {
+                return true;
+            }
+            // 先给后面的动作留够位置，免得前一个人的回复太长，把后一个人的挤没了。
+            later -= least;
+            let room = left.saturating_sub(later).max(least.min(left));
+            let used = if let Action::Reply { messages, .. } = a {
+                let fitted = fit(messages, room);
+                self.changed |= fitted != *messages;
+                *messages = fitted;
+                messages.len()
+            } else {
+                room.min(1)
             };
-            self.changed |= !keep;
-            keep
+            left -= used;
+            self.changed |= used == 0;
+            used > 0
         });
     }
 }
 
 fn parse_items(items: &[Value], replies_only: bool) -> Round {
     let mut round = Round::default();
-    for item in items.iter().take(MAX_ACTIONS) {
-        round.read_item(item, replies_only);
+    for (i, item) in items.iter().enumerate() {
+        // 第八项以后只收要说的话，别的动作不办。
+        round.read_item(item, replies_only || i >= MAX_ACTIONS);
     }
     round.limit_messages();
     round

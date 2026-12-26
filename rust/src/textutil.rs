@@ -11,7 +11,7 @@ pub use quotes::{
 pub(crate) use quotes::{message_tokens, names_secret, recognizable, simplified};
 
 pub const DISCORD_LIMIT: usize = 2000;
-const FENCE: &str = "```";
+pub(crate) const FENCE: &str = "```";
 const CLOSING: &str = "\n```";
 
 // Python 的 str.strip() 和正则中的空白还包括这四个控制字符。
@@ -120,6 +120,46 @@ pub fn split_for_discord(text: &str, limit: usize) -> Vec<String> {
     // 最后一段保持模型原文，不额外修复未闭合的代码块。
     emit(&mut chunks, &lines, fence, true);
     chunks
+}
+
+/// 切成最多 count 条，给没有代码块的文字用。每条至少装半满，尽量断在换行处，其次句子结尾，
+/// 再其次空白，都放不下才从中间断。太长、怎么切都放不下时会超出 count，由调用方截掉。
+pub fn split_tight(text: &str, limit: usize, count: usize) -> Vec<String> {
+    const ENDS: &str = "。！？!?；;…～~";
+    const QUOTES: &str = "”’」』）)】》\"";
+    let mut rest = text.trim_matches(is_space);
+    let mut chunks = Vec::new();
+    loop {
+        let size = rest.chars().count();
+        if size <= limit {
+            chunks.extend((size > 0).then(|| rest.to_owned()));
+            return chunks;
+        }
+        // 断得太早，剩下的就放不进后面几条了。
+        let later = count.saturating_sub(chunks.len() + 1) * limit;
+        let least = size.saturating_sub(later).clamp(limit.div_ceil(2), limit);
+        let window: Vec<_> = rest.char_indices().take(limit + 1).collect();
+        let mut ended = false;
+        let mut best = (0, 0);
+        for n in 1..=limit {
+            let (before, after) = (window[n - 1].1, window[n].1);
+            ended = ENDS.contains(before) || (ended && QUOTES.contains(before));
+            let sentence = (ended && !ENDS.contains(after) && !QUOTES.contains(after))
+                || (before == '.' && is_space(after));
+            let rank = match after {
+                '\n' => 3,
+                _ if sentence => 2,
+                _ if is_space(after) => 1,
+                _ => 0,
+            };
+            if n >= least {
+                best = best.max((rank, n));
+            }
+        }
+        let (chunk, left) = rest.split_at(window[best.1].0);
+        chunks.push(chunk.trim_end_matches(is_space).to_owned());
+        rest = left.trim_start_matches(is_space);
+    }
 }
 
 /// Rust 的字符串在构造时已经保证 UTF-8 有效，不可能含有未配对的代理字符。

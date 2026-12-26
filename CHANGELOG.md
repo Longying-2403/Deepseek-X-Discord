@@ -2,6 +2,22 @@
 
 每个版本的主要变化，中文在前、English below。
 
+## 未发布 / Unreleased
+
+### 中文
+
+**修复**
+
+- **话多时不再少掉结尾**：一轮还是最多发 5 条。以前第 6 条起直接丢掉，念长菜单会少最后几样，现在接在第 5 条里。一个人的回复很长时，也会给后面的人和图片留位置。一段超过 2000 字要切开的，尽量断在换行或句子结尾，不再从句子中间断。
+- **英文版的版本写错了**：更新记录和 README 说英文版停在 v2.0.0，其实最后一版是 v2.6.0，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
+
+### English
+
+**Fixed**
+
+- **Long replies keep their ending**: a round still sends at most five messages. Everything from the sixth on used to be dropped, so a long menu lost its last items. It now goes into the fifth message, and a long answer to one person leaves room for the next person and for pictures. Text over 2,000 characters is now split at a line or sentence end where possible, not in the middle of a sentence.
+- **Wrong version for the English edition**: the changelog and README said it stopped at v2.0.0. Its last version is v2.6.0, on the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0).
+
 ## [4.0.0] - 2026-12-26
 
 > **整个程序用 Rust 重写了，取代原来的 Python 版。** 聊天方式、命令、设置和数据库都沿用原来的，设置、聊天记录、人设卡和记忆直接接着用。最后一版 Python 代码存在 [`python` 分支](https://github.com/Longying-2403/Deepseek-X-Discord/tree/python)，不再更新。
@@ -47,7 +63,7 @@
 - 数据库在第一次启动时自动升级。
 - system prompt 有几处小改动，升级后第一轮对话的缓存会重新建立。
 - 用桌面操作的：旧的 Python 小程序照样能连，不急着换。要换就先更新 bot，再把 `dsbot-desktop.exe` 放进原来那个文件夹，`agent.toml` 接着用；先停掉旧的 `pythonw`，开机启动的快捷方式也要改（见[操作你的电脑](docs/guide.md#操作你的电脑)）。
-- 英文版没有更新，还是 v2.0.0（Python）。
+- 英文版没有更新，最后一版是 [v2.6.0](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)（Python）。
 
 **开发**
 
@@ -100,7 +116,7 @@
 - The databases are upgraded automatically on the first start.
 - A few sentences of the system prompt changed, so the prompt cache is rebuilt on the first round.
 - If you use desktop control: the old Python helper still connects, so there is no rush. To switch, update the bot first, then put `dsbot-desktop.exe` into the same folder and keep your `agent.toml`; stop the old `pythonw` first and update the startup shortcut (see [操作你的电脑](docs/guide.md#操作你的电脑)).
-- The English edition wasn't updated and stays at v2.0.0 (Python).
+- The English edition wasn't updated. Its last version is [v2.6.0](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0) (Python).
 
 **Development**
 
@@ -116,8 +132,8 @@
 
 ## [3.1.0] - 2026-12-11
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -139,7 +155,7 @@
 - `dsbot` 文件夹和 `config.toml` 变了：换掉 `dsbot`，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.1.0 启动中`。`config.toml` 不换也行（新的一项用默认值：开）。
 - 数据库不用改。system prompt 里“链接”的规则多了一句、动作的说明改了一句，升级后第一轮对话的缓存会重新建立。
 - 从 3.0.2 或更早的版本升级，也看一下 3.0.3 的升级说明：数据库会自动升级；用桌面操作的，电脑上要换 `desktop_agent/agent.py`。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -169,7 +185,7 @@
 - The `dsbot` folder and `config.toml` changed: replace `dsbot`, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.1.0 启动中`. Keeping your old `config.toml` is fine (the new setting uses its default: on).
 - No database change. The system prompt's link rules gained a sentence and one sentence of the action rules changed, so the prompt cache is rebuilt on the first round after upgrading.
 - When upgrading from 3.0.2 or older, also read the 3.0.3 upgrade notes: the database upgrades automatically, and desktop control users replace `desktop_agent/agent.py` on their PC.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -262,8 +278,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [3.0.2] - 2026-12-04
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -285,7 +301,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 这次只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.0.2 启动中`。
 - 启动时数据库会自动升级：`reminders` 表多一列 `uncertain_at`，另加两个索引。换回 3.0.1 也能用升级过的数据库（旧版本不认“投递待核对”，那几条 7 天后会被清掉）。
 - system prompt 没变，缓存不受影响。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -319,7 +335,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.0.2 启动中`.
 - The database is upgraded automatically at startup: the `reminders` table gets an `uncertain_at` column, plus two indexes. 3.0.1 still works with the upgraded database if you go back (it doesn't know "delivery unconfirmed"; those reminders are cleaned up after 7 days).
 - The system prompt didn't change, so the prompt cache is unaffected.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -335,8 +351,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [3.0.1] - 2026-11-22
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -353,7 +369,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 - 这次只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.0.1 启动中`。不用更新 yt-dlp，也不用加 `--no-cache`。
 - system prompt 里点歌的规则多了一句，升级后第一轮对话的缓存会重新建立。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -375,7 +391,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.0.1 启动中`. No yt-dlp update or `--no-cache` needed.
 - One sentence was added to the music rules in the system prompt, so the prompt cache is rebuilt on the first round after upgrading.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -384,8 +400,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [3.0.0] - 2026-11-20
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -408,7 +424,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 - `dsbot` 文件夹和 `config.toml` 变了：换掉 `dsbot`，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 3.0.0 启动中`。`config.toml` 不换也行（新的两项用默认值：开、不限）。
 - 数据库不用改。system prompt 里“上网搜”的规则改了几句，升级后第一轮对话的缓存会重新建立。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -437,7 +453,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 - The `dsbot` folder and `config.toml` changed: replace `dsbot`, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 3.0.0 启动中`. Keeping your old `config.toml` is fine (the two new settings use their defaults: on, unlimited).
 - No database change. A few sentences of the search rules in the system prompt changed, so the prompt cache is rebuilt on the first round after upgrading.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -447,8 +463,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.15.0] - 2026-11-20
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -472,7 +488,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.15.0 启动中`。
 - 数据库会自动多四张表（`announce_channels`、`announce_off`、`announcements`、`channel_notes`），原来的数据不动。斜杠命令多了 `/dsowner 公告`、`/dsadmin 公告频道`、`/ds-dm 更新公告`，启动时自动注册。
 - 升级后各服务器默认不收公告：要管理员先用 `/dsadmin 公告频道 设为` 指定频道。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -503,7 +519,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.15.0 启动中`.
 - Four tables are added to the database automatically (`announce_channels`, `announce_off`, `announcements`, `channel_notes`); existing data is untouched. Three slash commands are new, `/dsowner 公告`, `/dsadmin 公告频道` and `/ds-dm 更新公告`, registered on startup.
 - After upgrading no server receives announcements until an admin picks a channel with `/dsadmin 公告频道 设为`.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -514,8 +530,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.14.0] - 2026-11-20
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -541,7 +557,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 - `dsbot` 文件夹和 `config.toml` 变了：换掉 `dsbot`，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.14.0 启动中`。`config.toml` 不换也行（新的几项用默认值）；想改上限就把 `[defaults]` 的 `reminders` 和 `[engine]` 的 `remind_*` 那几行抄过去。
 - 数据库会自动多一张表（`data/dsbot.sqlite3` 的 `reminders`），原来的数据不动。斜杠命令多了 `/ds-dm 提醒`、`/dsadmin 提醒`，启动时自动注册。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -575,7 +591,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 - The `dsbot` folder and `config.toml` changed: replace `dsbot`, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.14.0 启动中`. Keeping your old `config.toml` is fine (the new settings use their defaults); to change the limits, copy the `reminders` line in `[defaults]` and the `remind_*` lines in `[engine]`.
 - One table is added to the database automatically (`reminders` in `data/dsbot.sqlite3`); existing data is untouched. Two slash commands are new, `/ds-dm 提醒` and `/dsadmin 提醒`, registered on startup.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -587,8 +603,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.13.0] - 2026-11-20
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -609,7 +625,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **升级须知**
 
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.13.0 启动中`。记忆的数据库会自动多一列（`dm_memories.shared_as`），原来的数据不动，原来的私信记忆都不是可共享。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -636,7 +652,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **Upgrading**
 
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.13.0 启动中`. One column (`dm_memories.shared_as`) is added to the memory database automatically; existing data is untouched and no existing entry is shareable.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -646,8 +662,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.12.0] - 2026-11-20
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -684,7 +700,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.12.0 启动中`。数据库会自动多出一张表（`dm_reach`），原来的数据不动。
 - 你自己的 `config.toml` 里要是写着 `memory_max_entries = 50`，上限还是 50：想要 300 就把那一行改掉（或者删掉那一行）。
 - 2.11.0 里开着冒泡的频道自动算中档，不用重新设。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -728,7 +744,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.12.0 启动中`. One table (`dm_reach`) is added to the database automatically; existing data is untouched.
 - If your own `config.toml` says `memory_max_entries = 50`, the limit stays 50: change or delete that line to get 300.
 - Channels that had bubbling on in 2.11.0 count as the middle level; nothing to redo.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -739,8 +755,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.11.0] - 2026-11-19
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -764,7 +780,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **升级须知**
 
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.11.0 启动中`。数据库会自动多出三张表（`interests`、`bubble_state`、`bubble_links`），原来的数据不动。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -795,7 +811,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **Upgrading**
 
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.11.0 启动中`. Three tables are added to the database automatically (`interests`, `bubble_state`, `bubble_links`); existing data is untouched.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -806,8 +822,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.10.0] - 2026-11-19
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -827,7 +843,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - **以前调过的档位、额度参数不再起作用**（留在数据库里不碍事）：开了主动发言的频道先按“普通”的节奏走，想改就重新选一次 `/dsadmin 档位`。旧的 `config.toml` 里的 `refill_turns`、`quota_capacity`、`min_speak_gap`、`min_eval_interval`、`react_cost` 留着不报错，也可以删掉。
 - 花费：平时看一眼只在最近有人说话时才问一次模型；跟着的时候最多每 30 秒问一次，没话说 3 次就停。热闹的频道会比以前多问几次（一次通常不到 0.1 美分），可以在 `/dsadmin 状态` 里看今天的花费。
 - `/dsadmin 状态` 里“主动额度”那一行换成了“主动的节奏”：平时多久看一眼、下一眼还有多久，或者现在正跟着聊。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -855,7 +871,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - **Presets and quota parameters set earlier no longer have any effect** (they stay in the database harmlessly): channels with speaking-up enabled start on the 普通 rhythm; pick `/dsadmin 档位` again to change it. `refill_turns`, `quota_capacity`, `min_speak_gap`, `min_eval_interval` and `react_cost` in an old `config.toml` are ignored without an error and can be deleted.
 - Cost: a glance only calls the model when someone spoke recently; while following it calls at most once every 30 seconds and stops after 3 silent decisions. A busy channel will see a few more calls than before (each usually under 0.1 cent); today's spend is in `/dsadmin 状态`.
 - In `/dsadmin 状态` the quota line was replaced by the rhythm: how often it glances, how long until the next glance, or that it is following the chat right now.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -867,8 +883,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.9.1] - 2026-11-19
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -884,7 +900,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **升级须知**
 
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.9.1 启动中`，登录后多一行 `时区：…，它看到的现在是 …`。数据库不变；以前存下的聊天记录（没有年份的写法）照样能读。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -905,7 +921,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **Upgrading**
 
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.9.1 启动中`, and after login a line `时区：…，它看到的现在是 …`. The database is unchanged; chat records stored earlier (without the year) are still read.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -914,8 +930,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.9.0] - 2026-11-18
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -948,7 +964,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - **在“服务器设置 → 整合”里单独给 `/ds` 调过权限的服务器，要在 `/dsadmin` 上重新调一次**：`/dsadmin` 是一个新命令，默认只有有“管理服务器”权限的人看得到。
 - Discord 的命令列表有缓存：更新后没看到 `/dsadmin`，电脑版按 Ctrl+R（Mac 是 ⌘R）刷新，手机版把 App 完全关掉再打开。
 - 记得告诉各服务器的管理员命令换了名字。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -987,7 +1003,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - **Servers that customised the permissions of `/ds` under Server Settings → Integrations need to do it again for `/dsadmin`**: `/dsadmin` is a new command and by default is visible only to members with "Manage Server".
 - Discord caches the command list: if `/dsadmin` doesn't show up after updating, press Ctrl+R (⌘R on Mac) on desktop, or fully close and reopen the app on mobile.
 - Remember to tell each server's admins that the command was renamed.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -997,8 +1013,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.8.2] - 2026-11-18
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -1012,7 +1028,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **升级须知**
 
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.8.2 启动中`。数据库不变。从 2.8.0 或更早的版本升上来，`Dockerfile` 也要换（见 2.8.1）。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -1033,7 +1049,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **Upgrading**
 
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.8.2 启动中`. The database is unchanged. Coming from 2.8.0 or earlier, replace the `Dockerfile` too (see 2.8.1).
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -1044,8 +1060,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.8.1] - 2026-11-18
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -1062,7 +1078,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **升级须知**
 
 - 这次除了 `dsbot` 文件夹，`Dockerfile` 也变了：两个都换掉，再 `sudo docker compose up -d --build`（镜像会大 14 MB 左右）。确认新版生效：日志里有 `dsbot 2.8.1 启动中`。`Dockerfile` 没换也照样能跑，只是读文件、启动没那么快。数据库不变。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -1087,7 +1103,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **Upgrading**
 
 - Besides the `dsbot` folder, the `Dockerfile` changed this time: replace both, then run `sudo docker compose up -d --build` (the image grows by about 14 MB). To check the new version took effect: the log shows `dsbot 2.8.1 启动中`. With the old `Dockerfile` everything still works, just without the faster file reading and startup. The database is unchanged.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -1099,8 +1115,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.8.0] - 2026-11-13
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -1130,7 +1146,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 数据库自动升级：`dsbot.sqlite3` 加了六张表（`chat_syncs`、`chat_sync_seq`、`chat_sync_summary`、`chat_sync_kept`、`chat_unvetted`、`chat_sync_scrub`），`turns` 加两列（`origin`、`reviewed`），`msgmap` 加一列 `origin`，`conversations` 加一列 `took_back`。原来的数据不动；不连通频道时一切照旧，2.7.x 也还能读写升级后的文件。用过连通频道再换回 2.8.0 以前的版本，先把连通的频道都断开（旧版本不认连通组，连通期间的聊天它看不到）；断开时拿回了连通期间那部分的频道，换回去以后很早的消息被删、被编辑可能就改不到记录里了（旧版本按编号只记得最近 3000 个，拿回来的编号中间跳过了一段），介意的话先在那些频道 `/ds 清空记忆`。
 - `/dsowner 服务器组` 的查看、连起来、退出改成了三个子命令（`/dsowner 服务器组 连起来 服务器:… 连到:…`，要填的栏都是必填：手机、平板上也填得上）。
 - `/dsowner` 多了 `chatsync`：重启后 Discord 里的命令列表会自己更新（可能要等一两分钟，或者重开 Discord）。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -1169,7 +1185,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - The database upgrades itself: `dsbot.sqlite3` gets six tables (`chat_syncs`, `chat_sync_seq`, `chat_sync_summary`, `chat_sync_kept`, `chat_unvetted`, `chat_sync_scrub`), two columns in `turns` (`origin`, `reviewed`), an `origin` column in `msgmap` and a `took_back` column in `conversations`. Existing data is untouched; without linked channels nothing changes, and 2.7.x can still read and write the upgraded file. To go back to a version before 2.8.0 after using linked channels, unlink them all first (older versions don't know linked groups and won't see the chat from while they were linked); in channels that took their part back when unlinking, deleting or editing very old messages may no longer reach the record after going back (older versions keep only the latest 3000 message numbers, and the taken-back numbers skip ahead), so clear those channels first with `/ds 清空记忆` if that matters.
 - `/dsowner 服务器组`'s list / link / leave are now three subcommands (`/dsowner 服务器组 连起来 服务器:… 连到:…`, every field they need is required, so phones and tablets send them).
 - `/dsowner` gains `chatsync`: Discord updates the command list after the restart (it may take a minute or two, or reopening Discord).
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -1182,8 +1198,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.7.1] - 2026-11-09
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -1209,7 +1225,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **升级须知**
 
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.7.1 启动中`。数据库不变。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -1254,7 +1270,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 **Upgrading**
 
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.7.1 启动中`. The databases don't change.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -1277,8 +1293,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.7.0] - 2026-11-08
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版这次没有更新，还是 2.6.0。
+> The English edition wasn't updated this time and stays at 2.6.0.
 
 ### 中文
 
@@ -1316,7 +1332,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 服务器组只有 bot 主人能连，不连就和以前一样。连起来之前最好停止项目、备份 `data/`，也跟各个服务器的人说一声；用过服务器组以后，`data/` 里的三个数据库文件要一起备份、一起还原。
 - 打开 `shared_cards` 之前也最好停止项目、备份 `data/`，再跟大家说一声：卡上的事在所有服务器都会用上。改回 `false` 不会变回原来的样子：每个服务器拿到的都是共用的那张，原来各服务器的卡顶多还留在旧版本里（旧版本一共只留最近 5 个，共用期间卡多改几次就挤掉了，它整理记忆时改的也算）。
 - 要换回旧版本：打开过 `shared_cards` 的，先改回 `false` 重启一次，日志里有“人设卡：改回每个服务器一张”了再换；连过服务器组的，先让服务器一个个退出、直到组散掉（旧版本不认这两样，共用的卡、组里的人设卡和长期记忆它都看不到）；`.env` 的 `CONTROL_GUILD_ID` 填了几个的，改回只填一个（旧版本只认一个，填几个会起不来）。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版这次没有更新，还是 v2.6.0。
 
 **开发**
 
@@ -1366,7 +1382,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - Only the bot owner can link servers, and nothing changes until you do. Before linking, stop the project and back up `data/`, and consider telling each server's members. Once you've used server groups, back up and restore the three database files in `data/` together.
 - Before turning on `shared_cards`, also stop the project and back up `data/`, and consider telling people: what's on a card gets used in every server. Setting it back to `false` doesn't restore how things were: every server gets the shared card, and each server's original card survives at most as an old version (only the last 5 old versions are kept, so a few edits while shared, including those from its memory reviews, push them out).
 - To go back to an older version: if you turned on `shared_cards`, set it back to `false`, restart once, and wait for “人设卡：改回每个服务器一张” in the log before switching; if you linked servers, have them leave one by one until the group dissolves (older versions know about neither, and can't see shared cards or a group's cards and long-term memory); if `CONTROL_GUILD_ID` in `.env` lists several servers, cut it back to one (older versions only accept one and won't start otherwise).
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition wasn't updated this time and stays at v2.6.0.
 
 **Development**
 
@@ -1382,8 +1398,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.6.0] - 2026-11-05
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版也更新到这一版，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
+> The English edition was updated to this version too. Download it from the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0).
 
 ### 中文
 
@@ -1413,7 +1429,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 数据库会自动多几张表（私信记忆存在 `data/memory.sqlite3`）。`config.toml` 里新加的参数不加也行，都有默认值。
 - ⚠️ **私信记忆默认是开的**：更新后，私信里聊的事会开始记进私信记忆，不敏感的会在服务器里被用上。以前就私信过它的人，下次私信时它会先说明一次。不想要的服务器用 `/ds 设置 参数:私信记忆 值:关`；也建议跟群友说一声 `/ds-dm 记忆` 怎么用。
 - 跨服务器默认关，要用的服务器都得开：`/ds 设置 参数:跨服务器 值:开`。开之前最好跟群友说一声。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版也更新到这一版，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
 
 **开发**
 
@@ -1453,7 +1469,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - The database adds a few tables on its own (DM memory lives in `data/memory.sqlite3`). The new settings in `config.toml` are optional and have defaults.
 - ⚠️ **DM memory is on by default**: after updating, DM conversations start being saved to DM memory, and the non-sensitive parts get used in servers. People who already DM'd it get a one-time explanation on their next DM. Turn it off where you don't want it with `/ds 设置 参数:私信记忆 值:关`, and consider telling your members about `/ds-dm 记忆`.
 - Cross-server is off by default, and every server that wants it has to turn it on: `/ds 设置 参数:跨服务器 值:开`. Consider telling your members first.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition was updated to this version too. Download it from the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0).
 
 **Development**
 
@@ -1467,8 +1483,8 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 
 ## [2.5.0] - 2026-11-05
 
-> 英文版这次没有更新，还是 2.0.0。
-> The English edition wasn't updated this time and stays at 2.0.0.
+> 英文版也更新到这一版，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.5.0)下载。
+> The English edition was updated to this version too. Download it from the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.5.0).
 
 ### 中文
 
@@ -1488,7 +1504,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - 只有 `dsbot` 文件夹变了：换掉它，再 `sudo docker compose up -d --build`。确认新版生效：日志里有 `dsbot 2.5.0 启动中`。
 - `config.toml` 的 `[pricing]` 新加的 `search_per_1000`、`fetch_per_1000` 不加也行，有默认值；`[deepseek]` 下面的 `search_base_url`、`search_timeout_seconds`、`search_max_uses` 用不到了，留着也没关系。
 - `TAVILY_API_KEY` 现在只用来上网找图，以及在 DeepSeek 搜不到、读不了时备用，不填也行。
-- 英文版这次没有更新，还是 v2.0.0。
+- 英文版也更新到这一版，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.5.0)下载。
 
 **开发**
 
@@ -1514,7 +1530,7 @@ To upgrade from 3.0.2, update `dsbot` and restart the service. The database upgr
 - Only the `dsbot` folder changed: replace it, then run `sudo docker compose up -d --build`. To check the new version took effect: the log shows `dsbot 2.5.0 启动中`.
 - The new `search_per_1000` and `fetch_per_1000` under `[pricing]` in `config.toml` are optional and have defaults. `search_base_url`, `search_timeout_seconds` and `search_max_uses` under `[deepseek]` are no longer used; it's fine to leave them.
 - `TAVILY_API_KEY` is now only for image search and as a backup when DeepSeek can't search or read something; it's optional.
-- The English edition wasn't updated this time and stays at v2.0.0.
+- The English edition was updated to this version too. Download it from the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.5.0).
 
 **Development**
 

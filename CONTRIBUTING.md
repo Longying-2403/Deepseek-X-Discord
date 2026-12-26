@@ -90,7 +90,7 @@ cargo build --release  # 编译出 target/release/dsbot-desktop.exe
 
 - `main`：现在的 Rust 版，命令、回复、提示词和文档都是中文。改动都提到这里。
 - `python`：最后一版 Python 代码，只存着，不再更新。
-- `english`：早期的英文版（v2.0.0，Python），命令和回复都是英文，没有之后加的功能。
+- `english`：早期的英文版（v2.0.0，Python），命令和回复都是英文，没有之后加的功能。最后一版英文版是 [v2.6.0](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)，只在发布页有。
 
 ## 提交 PR
 
