@@ -21,6 +21,7 @@ pub mod prompts;
 pub mod quota;
 pub mod render;
 pub mod settings;
+pub mod snapshot;
 pub mod store;
 pub mod textutil;
 pub mod voice;

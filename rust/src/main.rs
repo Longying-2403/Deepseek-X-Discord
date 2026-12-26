@@ -14,6 +14,7 @@ use dsbot::{
     llm::{DeepSeekClient, RequestOptions, build_payload},
     models::{ChatMessage, Role},
     net::HttpClient,
+    snapshot,
     store::{CardStore, MemoryStore, Store},
     voice::Voice,
 };
@@ -470,14 +471,14 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    // 读附件的子进程也是这个程序，不读配置，也不联网
-    if env::args_os()
-        .nth(1)
-        .is_some_and(|mode| mode == files::DECODE)
-    {
+    // 读附件的子进程、备份和还原也是这个程序。它们不读配置，也不联网
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mode = args.first().and_then(|mode| mode.to_str());
+    if mode == Some(files::DECODE) {
         return files::serve();
     }
-    start()
+    let done = mode.and_then(|mode| snapshot::command(mode, &args[1..]));
+    done.unwrap_or_else(start)
 }
 
 #[tokio::main(flavor = "current_thread")]
