@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+async-trait = "0.1"
 base64 = "0.22"
 caseless = "0.2"
 chardetng = "1"
@@ -15,6 +16,7 @@ fast_image_resize = "6"
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jpeg-encoder = "0.7"
+md5 = "0.8"
 quick-xml = "0.43"
 rand = "0.9"
 regex = "1"
@@ -25,6 +27,8 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 skrifa = "0.50"
+songbird = { version = "0.6.1", default-features = false, features = ["driver", "rustls", "tungstenite"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time", "macros", "net", "io-util", "sync", "signal", "process"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
@@ -38,4 +42,10 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+davey = "0.1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+tokio = { version = "1", features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# 和 songbird 用的是同一个版本。测试时让它认得临时的证书
+voice-websocket = { package = "tokio-tungstenite", version = "0.26", features = ["rustls-tls-native-roots"] }
 rusqlite = { version = "0.37", features = ["trace"] }

@@ -14,24 +14,18 @@ const MAX_LINE: usize = 1024 * 1024;
 /// 就绪以后返回发送端。缺东西、启动不了时返回说给人听的原因。
 pub(super) async fn launch(
     bot: u64,
-    project: &Path,
+    program: &Path,
     cache: &Path,
     events: mpsc::Sender<Event>,
 ) -> Result<mpsc::Sender<Value>, String> {
-    let python = std::env::var_os("DSBOT_PYTHON").unwrap_or_else(|| "python".into());
-    let absolute = |path: &Path| std::path::absolute(path).map_err(|_| "找不到项目目录".to_owned());
-    let mut cmd = Command::new(python);
-    cmd.args(["-I", "-B", "-X", "utf8", "-c", include_str!("worker.py")])
-        .arg(bot.to_string())
-        .arg(absolute(project)?)
-        .arg(absolute(cache)?)
+    let mut cmd = Command::new(program);
+    cmd.args([super::MODE, &bot.to_string()])
+        .arg(cache)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .env_clear()
-        .env("LANG", "C.UTF-8")
         .kill_on_drop(true);
-    for key in ["PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"] {
+    for key in ["SYSTEMROOT", "TMPDIR", "TEMP", "TMP"] {
         if let Some(v) = std::env::var_os(key) {
             cmd.env(key, v);
         }

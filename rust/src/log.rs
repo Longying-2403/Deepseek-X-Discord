@@ -13,6 +13,12 @@ pub enum Level {
 }
 
 static CONFIG: OnceLock<(Level, Tz)> = OnceLock::new();
+static RELAY: OnceLock<fn(Level, String)> = OnceLock::new();
+
+/// 点歌的辅助进程用：日志交给主程序一起写。
+pub fn relay(to: fn(Level, String)) {
+    let _ = RELAY.set(to);
+}
 
 /// 没调用过就不输出，测试和离线回放保持安静。时间按配置里的时区写。
 pub fn init(level: &str, tz: &str) {
@@ -25,6 +31,9 @@ pub fn init(level: &str, tz: &str) {
 }
 
 pub fn write(level: Level, text: fmt::Arguments<'_>) {
+    if let Some(relay) = RELAY.get() {
+        return relay(level, text.to_string());
+    }
     let Some(&(least, tz)) = CONFIG.get() else {
         return;
     };

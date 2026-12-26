@@ -121,6 +121,24 @@ fn builder() -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never())
         .referer(false)
 }
+/// 只连公网地址，压缩过的内容原样交出来。
+fn public_builder() -> reqwest::ClientBuilder {
+    builder()
+        .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .dns_resolver(Arc::new(PublicResolver))
+}
+/// 点歌时访问 B站用。也只连公网地址，不自动跟着跳转，20 秒没有新数据就算断了。
+pub(crate) fn browser() -> Result<Client, FetchError> {
+    let client = public_builder()
+        .user_agent(BROWSER_AGENT)
+        .read_timeout(Duration::from_secs(20));
+    let failed = |_| FetchError::reject("下载连接池初始化失败");
+    client.build().map_err(failed)
+}
 
 impl HttpClient {
     pub fn new() -> Result<Self, FetchError> {
@@ -139,13 +157,7 @@ impl HttpClient {
             .user_agent(AGENT)
             .build()
             .map_err(|_| FetchError::reject("API 连接池初始化失败"))?;
-        let public = builder()
-            .no_proxy()
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .dns_resolver(Arc::new(PublicResolver))
+        let public = public_builder()
             .pool_idle_timeout(Duration::from_secs(60))
             .user_agent(IMAGE_AGENT)
             .build()
@@ -218,7 +230,7 @@ fn timed_out(_: tokio::time::error::Elapsed) -> FetchError {
     }
 }
 
-async fn body(mut resp: Response, limit: usize) -> Result<Vec<u8>, FetchError> {
+pub(crate) async fn body(mut resp: Response, limit: usize) -> Result<Vec<u8>, FetchError> {
     let status = Some(resp.status().as_u16());
     let large = || FetchError {
         message: "返回的内容太大".into(),

@@ -16,7 +16,7 @@ use dsbot::{
     net::HttpClient,
     snapshot,
     store::{CardStore, MemoryStore, Store},
-    voice::Voice,
+    voice::{self, Voice},
 };
 use serde_json::{Value, json};
 use std::{
@@ -233,7 +233,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         if cfg.bot.music {
             let folder = env::temp_dir().join("dsbot-music-check");
             let (gateway, events) = (mpsc::channel(1).0, mpsc::channel(8));
-            match Voice::launch(1, &root(), &folder, gateway, events.0).await {
+            match Voice::launch(1, &env::current_exe()?, &folder, gateway, events.0).await {
                 Ok(_) => println!("点歌可以用，只能放 B站的"),
                 Err(why) => println!("点歌用不了：{why}"),
             }
@@ -323,7 +323,8 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
             return Err("演练时不连语音".into());
         }
         let cache = Path::new(if deployed { "data" } else { "test-data" }).join("music-cache");
-        Voice::launch(r.application, &root(), &cache, voice_tx, events).await
+        let program = env::current_exe().map_err(|e| e.to_string())?;
+        Voice::launch(r.application, &program, &cache, voice_tx, events).await
     };
     let events = tx.clone();
     let mut rx = rx;
@@ -471,11 +472,14 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    // 读附件的子进程、备份和还原也是这个程序。它们不读配置，也不联网
+    // 读附件、点歌的子进程，备份和还原，也都是这个程序。它们不读配置
     let args: Vec<_> = env::args_os().skip(1).collect();
     let mode = args.first().and_then(|mode| mode.to_str());
     if mode == Some(files::DECODE) {
         return files::serve();
+    }
+    if mode == Some(voice::MODE) {
+        return voice::serve(&args[1..]);
     }
     let done = mode.and_then(|mode| snapshot::command(mode, &args[1..]));
     done.unwrap_or_else(start)

@@ -396,6 +396,21 @@ async fn removing_a_song_offers_the_queue_while_typing() -> Test {
     Ok(())
 }
 
+/// 网络悄悄断过，语音也要重新连。Discord 叫主网关重连的时候，语音没事，不打断。
+#[tokio::test(flavor = "current_thread")]
+async fn the_helper_hears_that_the_network_went_silent() -> Test {
+    let app = App::new()?;
+    let mut helper = Helper::new();
+    let svc = app.services().with_voice(helper.voice.clone());
+    let mut bot = app.online(&svc, policy()).await?;
+    for silent in [false, true] {
+        let lost = event("DISCONNECTED", json!({"silent": silent}));
+        bot.event(lost, now()).await?;
+        assert_eq!(helper.last("stale").is_some(), silent);
+    }
+    Ok(())
+}
+
 /// 歌已经点了，还没告诉他。这时连通的频道删了条不相干的消息，照常说一声。
 /// 这里关了功能、这一轮不能接着用了，也要加个 ⚠️。都不能再点一遍。
 async fn interrupted_song(change: &str, retrying: bool) -> Test {

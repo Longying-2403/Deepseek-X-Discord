@@ -1,8 +1,11 @@
-//! 点歌。找歌、下载、排队、放歌在辅助进程里，用的是 dsbot/music.py。
+//! 点歌。找歌、下载、排队、放歌在辅助进程里，见 worker.rs 和 music.rs。
 //! 这里转发主网关的语音状态，核对频道权限，管联网搜索的次数和预算。辅助进程没有任何密钥。
 mod process;
 #[cfg(test)]
 mod tests;
+mod worker;
+
+pub use worker::{MODE, serve};
 
 use crate::{
     actions::{MusicOp, Removal},
@@ -71,6 +74,7 @@ struct Guild {
 
 struct Inner {
     application: u64,
+    /// 辅助进程的程序，和它的下载文件夹。
     folders: (PathBuf, PathBuf),
     events: mpsc::Sender<Event>,
     gateway: mpsc::Sender<VoiceState>,
@@ -91,16 +95,16 @@ struct Inner {
 }
 
 impl Voice {
-    /// 启动辅助进程。缺 yt-dlp、ffmpeg 之类时返回原因，文字功能照常。
+    /// 启动辅助进程，program 是 dsbot 自己。启动不了时返回原因，文字功能照常。
     pub async fn launch(
         application: u64,
-        project: &Path,
+        program: &Path,
         cache: &Path,
         gateway: mpsc::Sender<VoiceState>,
         events: mpsc::Sender<Event>,
     ) -> Result<Self, String> {
-        let worker = process::launch(application, project, cache, events.clone()).await?;
-        let folders = (project.to_owned(), cache.to_owned());
+        let worker = process::launch(application, program, cache, events.clone()).await?;
+        let folders = (program.to_owned(), cache.to_owned());
         Ok(Self::new(application, folders, worker, gateway, events))
     }
 
@@ -312,6 +316,8 @@ impl Voice {
                         "guild_id":v["guild_id"],"token":v["token"],"endpoint":v["endpoint"]}}));
                 }
             }
+            // 主网关的心跳没有回应：网络悄悄断过
+            "DISCONNECTED" if v["silent"] == true => inner.send(json!({"op":"stale"})),
             "VOICE_WORKER" => inner.heard(v),
             "VOICE_WORKER_EXIT" => inner.lost(at),
             _ => {}

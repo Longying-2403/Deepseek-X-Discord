@@ -66,6 +66,8 @@ impl Session {
 }
 enum Exit {
     Reconnect,
+    /// 心跳没有回应：网络悄悄断了。
+    Silent,
     Stop(&'static str),
 }
 
@@ -234,7 +236,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                 write(&mut ws,change.packet()).await?;
             }
             _=heartbeat.tick()=>{
-                if waiting {return Err(Exit::Reconnect)}
+                if waiting {return Err(Exit::Silent)}
                 write(&mut ws,json!({"op":1,"d":state.sequence})).await?;
                 waiting=true;
             },
@@ -282,17 +284,19 @@ pub async fn listen_with_voice(
     let mut failures = 0;
     while !tx.is_closed() {
         let start = Instant::now();
+        let mut silent = false;
         if let Ok(Ok((ws, _))) = timeout(IO, connect_async(state.url())).await {
             match connection(ws, token, &mut state, &tx, &mut voice).await {
                 Ok(()) => return Ok(()),
                 Err(Exit::Stop(reason)) => return Err(reason),
+                Err(Exit::Silent) => silent = true,
                 Err(Exit::Reconnect) => {}
             }
         }
         if tx
             .send(Event {
                 kind: "DISCONNECTED".into(),
-                data: Value::Null,
+                data: json!({"silent":silent}),
             })
             .await
             .is_err()
@@ -445,6 +449,20 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().kind, "RESUMED");
         assert!(rx.try_recv().is_err());
         assert_eq!(session.sequence, Some(9));
+    }
+
+    /// 心跳没有回应，和 Discord 叫它重连不是一回事：别的连接多半也断了。
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_heartbeat_without_an_answer_means_the_network_is_gone() {
+        let (a, b) = tokio::io::duplex(65536);
+        let mut mock = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        let hello = r#"{"op":10,"d":{"heartbeat_interval":100}}"#;
+        mock.send(Message::text(hello)).await.unwrap();
+        let (tx, _rx) = mpsc::channel(3);
+        let (mut state, mut voice) = (Session::default(), mpsc::channel(1).1);
+        let result = connection(client, "test", &mut state, &tx, &mut voice).await;
+        assert!(matches!(result, Err(Exit::Silent)));
     }
 
     #[tokio::test(flavor = "current_thread")]

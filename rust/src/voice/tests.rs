@@ -107,6 +107,19 @@ fn the_helper_learns_who_is_where_but_nothing_else_about_them() {
     assert!(sent(&mut r.worker).is_empty() && !r.voice.enabled(5));
 }
 
+/// 网络悄悄断了，语音要很久才发现，由主网关提醒它。Discord 叫主网关重连时语音没事，不打断。
+#[test]
+fn the_helper_is_told_when_the_network_went_silent() {
+    let mut r = rig();
+    sent(&mut r.worker);
+    let asked = json!({"silent": false});
+    r.voice.observe("DISCONNECTED", &asked, 1.);
+    assert!(sent(&mut r.worker).is_empty());
+    r.voice
+        .observe("DISCONNECTED", &json!({"silent": true}), 2.);
+    assert_eq!(sent(&mut r.worker), [json!({"op": "stale"})]);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_round_is_sent_as_one_request_with_merged_removals_and_channel_facts() {
     let mut r = rig();
@@ -174,40 +187,13 @@ async fn a_dead_helper_answers_everyone_leaves_voice_and_is_started_again_later(
     assert!(r.voice.restart(12.).is_none(), "别马上重启");
     assert!(r.voice.restart(16.).is_some());
     assert!(r.voice.restart(16.).is_none(), "一次只启动一个");
-    r.voice.restarted(Err("缺少 ffmpeg".into()), 17.);
+    r.voice.restarted(Err("建不了下载目录".into()), 17.);
     assert!(r.voice.restart(40.).is_none(), "越失败隔得越久");
     assert!(r.voice.restart(48.).is_some());
     let (tx, mut rx) = mpsc::channel(8);
     r.voice.restarted(Ok(tx), 50.);
     assert_eq!(sent(&mut rx)[0]["op"], "people");
     assert!(!r.voice.failed());
-}
-
-/// 真的启动一次辅助进程。装齐了就问一句、再关掉，缺东西就说清楚缺什么。没指定解释器时跳过。
-#[tokio::test(flavor = "current_thread")]
-async fn the_real_helper_answers_and_exits_or_says_what_is_missing() {
-    if std::env::var_os("DSBOT_PYTHON").is_none() {
-        return;
-    }
-    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let cache = std::env::temp_dir().join(format!("dsbot-music-test-{}", std::process::id()));
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::write(cache.join("上次剩下的.m4a"), "old").unwrap();
-    let (events, mut rx) = mpsc::channel(16);
-    match process::launch(42, &project, &cache, events).await {
-        Err(why) => assert!(why.starts_with("缺少"), "{why}"),
-        Ok(worker) => {
-            assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
-            let ask = json!({"op":"choices","guild_id":1,"key":7,"typed":""});
-            worker.send(ask).await.unwrap();
-            let reply = rx.recv().await.unwrap();
-            assert_eq!(reply.kind, "VOICE_WORKER");
-            assert_eq!(reply.data, json!({"op":"done","key":7,"choices":[]}));
-            drop(worker);
-            assert_eq!(rx.recv().await.unwrap().kind, "VOICE_WORKER_EXIT");
-        }
-    }
-    let _ = std::fs::remove_dir_all(&cache);
 }
 
 #[tokio::test(flavor = "current_thread")]
