@@ -1,7 +1,7 @@
 //! /ds 面板的画面：首页、人设卡、私信用哪个服务器、主动私信，还有弹窗和动手前的确认。
 use super::{Context, Interaction, Own, dm_open, id, scope};
 use crate::{
-    config::{LEVEL_LABELS, REACH_LEVELS},
+    config::{LEVEL_LABELS, REACH_LEVELS, level_name},
     discord::{
         announce::DM_DAYS,
         commands::estimate_note,
@@ -254,12 +254,6 @@ fn spent(
         "今天私信花了 ${cost:.4}{cap}{}",
         estimate_note(estimates)
     ))
-}
-
-pub(super) fn level_name(level: &str) -> &str {
-    (LEVEL_LABELS.iter())
-        .find(|(code, _)| *code == level)
-        .map_or(level, |(_, name)| name)
 }
 
 /// 这一档多久来一次。关着的没有。

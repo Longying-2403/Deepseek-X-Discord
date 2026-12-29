@@ -5,7 +5,7 @@ mod panel;
 
 use super::{Interaction, reply};
 use crate::{
-    config::{AppConfig, REACH_LEVELS},
+    config::{AppConfig, REACH_LEVELS, level_name},
     discord::{
         delivery::reminder_response,
         naming::{foreign, safe},
@@ -372,7 +372,7 @@ fn set_reach(
             until_hour,
         };
         ctx.db.set_dm_reach(user, Some(&next))?;
-        format!("✅ 主动私信改成了「{}」", panel::level_name(level))
+        format!("✅ 主动私信改成了「{}」", level_name(level))
     };
     e.invalidate_dm_preferences(i.user);
     Ok(Some(notice))

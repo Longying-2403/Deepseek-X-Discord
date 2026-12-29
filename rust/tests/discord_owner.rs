@@ -337,24 +337,36 @@ fn settings_change_only_the_place_that_is_picked() -> Test {
     // 改全局默认的时候，写明哪些服务器单独设过、不跟着变。
     s.open().choose("每日预算美元：1");
     s.sees("单独设过、不跟着变的服务器：花园（4.5）");
+    // 蓝色的是现在用的那个：没设过是「默认」，设过是「填个数字」。
+    let blue = |s: &Session<'_>| {
+        let all = support::buttons(&s.screen.shown);
+        let blue = all.iter().filter(|b| b.2["style"] == 1);
+        blue.map(|b| b.1.to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(blue(&s), ["默认（1）"]);
     s.click("填个数字").submit("2");
     assert_eq!(s.own(whole, "daily_budget_usd"), 2.);
+    assert_eq!(blue(&s), ["填个数字"]);
     s.click("默认（1）");
     assert_eq!(
         s.notice(),
         "✅ 全局默认：「每日预算美元」不单独设了，现在是「1」"
     );
     assert!(s.own(whole, "daily_budget_usd").is_null());
-    s.open()
-        .choose("改哪里：花园")
-        .choose("每日预算美元：4.5")
-        .click("填个数字")
-        .submit("默认");
+    s.open().choose("改哪里：花园").choose("每日预算美元：4.5");
+    assert!(
+        !s.text().contains("不跟着变的服务器"),
+        "只改这一个，和别的没关系"
+    );
+    s.click("填个数字").submit("默认");
     assert!(s.own(garden, "daily_budget_usd").is_null());
 
     // 几档的直接点；开关也是。管理员那一级的写明频道单独设过的优先。
     s.open().choose("点名回复思考").click("低");
     assert_eq!(s.own(whole, "mention_thinking"), "low");
+    assert_eq!(s.notice(), "✅ 全局默认：「点名回复思考」改成了「低」");
+    s.sees("现在：**低**（你设的）");
+    support::button(&s.screen.shown, "默认（关）");
     assert_eq!(support::button(&s.screen.shown, "低")["style"], 1);
     s.open().choose("改哪里：天空").choose("允许回应：开");
     s.sees("-# 类别、频道单独设过的，以它们为准");
@@ -456,6 +468,12 @@ fn card_erasure_is_bound_to_user_guild_channel_and_one_time_confirmation() -> Te
 fn groups_recheck_membership_before_link_and_leave() -> Test {
     let app = App::new()?;
     let mut s = app.session()?;
+    // 已经选好的那个不再列出来。
+    s.open().click("服务器组").click("连起来").choose("花园");
+    let left: Vec<_> = (support::options(&s.screen.shown).iter())
+        .map(|(_, o)| o["label"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(left, ["公园", "天空"]);
     s.join("花园", "天空");
     let stale = s.id_of("确认连起来");
     assert!(app.db.groups()?.is_empty());
@@ -476,6 +494,46 @@ fn groups_recheck_membership_before_link_and_leave() -> Test {
             .iter()
             .any(|b| b.1 == "退出")
     );
+    Ok(())
+}
+
+/// 组里有 bot 看不到的服务器，就不往里加：那边会怎样没法写清楚。
+#[test]
+fn a_group_with_an_unreachable_server_takes_no_one_in() -> Test {
+    let app = App::new()?;
+    app.db.join_group(2, -1, T)?;
+    app.db.join_group(77, -1, T)?;
+    let mut s = app.session()?;
+    s.join("花园", "天空 · 组 1");
+    assert_eq!(s.notice(), "⚠️ 该组有不可用的服务器，请先检查服务器组。");
+    assert!(app.db.group_of(1)?.is_none());
+    Ok(())
+}
+
+/// 上次退出组时写不进磁盘，停在一半。再打开选一次，就接着做完。
+#[test]
+fn a_departure_that_stopped_halfway_is_finished_by_the_next_choice() -> Test {
+    let app = App::new()?;
+    app.memory.add(2, "一起记的", "command", T, None)?;
+    let mut s = app.session()?;
+    for (from, to) in [("花园", "天空"), ("公园", "天空 · 组 1")] {
+        s.join(from, to).click("确认连起来");
+    }
+    let disk = app.memory.connection();
+    disk.execute_batch(
+        "CREATE TEMP TRIGGER full BEFORE INSERT ON memories
+         WHEN NEW.guild_id = 3 BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )?;
+    assert!(s.e.unlink_guild(3, T).is_err());
+    assert_eq!(app.db.leaving()?.len(), 1);
+    disk.execute_batch("DROP TRIGGER full")?;
+    s.open()
+        .click("服务器组")
+        .click("退出")
+        .choose("花园 · 组 1");
+    s.sees("让花园（1）退出组 1？");
+    assert!(app.db.leaving()?.is_empty());
+    assert_eq!((app.db.group_of(3)?, app.memory.count(3)?), (None, 1));
     Ok(())
 }
 
@@ -542,6 +600,11 @@ fn links_recheck_public_status_and_disconnect_missing_channels() -> Test {
         assert!(text.contains("找不到该文字频道或服务器不可用"), "{text}");
     }
     assert!(app.db.syncs()?.is_empty());
+    let names: Vec<_> = support::buttons(&s.screen.shown)
+        .iter()
+        .map(|b| b.1)
+        .collect();
+    assert_eq!(names, ["‹ 返回", "连通频道"], "没有能断开的了");
     let notices = s.owner.take_notices();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].0, 200);

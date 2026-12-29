@@ -1,9 +1,10 @@
 //! 点歌从 Discord 到辅助进程再回来。辅助进程、模型和搜索接口都是替身。
 use super::*;
 use dsbot::{
+    actions::MusicOp,
     engine::budget::Budget,
     settings::Scope,
-    voice::{Place, Voice},
+    voice::{Ask, Place, Voice},
 };
 use tokio::sync::mpsc;
 
@@ -244,6 +245,120 @@ async fn everyone_shares_one_player_card() -> Test {
     assert!(support::text(&shown).contains("**小明**：加进队列了：《稻香》"));
     assert!(app.mock.sent(POSTS).is_empty() && app.mock.prompts.borrow().is_empty());
     Ok(())
+}
+
+/// 面板上只有现在办得到的事：没在放就没有切歌，第一首还在下载就按不了暂停。
+#[tokio::test(flavor = "current_thread")]
+async fn the_card_offers_only_what_can_be_done_now() -> Test {
+    let app = App::new()?;
+    let mut helper = Helper::new();
+    let svc = app.services().with_voice(helper.voice.clone());
+    let mut bot = app.online(&svc, policy()).await?;
+    let one = json!([["正在放：晴天（小明 点的）", "id:1"]]);
+    let two = json!([
+        ["正在放：晴天（小明 点的）", "id:1"],
+        ["1. 稻香（小红 点的）", "id:2"]
+    ]);
+    // 在哪里、放着没有、暂停没有、后面几首、能删的 → 标题、按钮、有没有删歌的选单
+    let cases = [
+        (
+            json!([null, false, false, 0, []]),
+            "没在放歌",
+            "点一首 刷新",
+            false,
+        ),
+        (
+            json!(["客厅", false, false, 0, []]),
+            "没在放歌",
+            "点一首 刷新 让它离开",
+            false,
+        ),
+        (
+            json!(["客厅", false, false, 1, one]),
+            "马上开始放",
+            "(暂停) 切歌 停止 点一首 刷新",
+            false,
+        ),
+        (
+            json!(["客厅", true, false, 0, one]),
+            "正在放歌",
+            "暂停 切歌 停止 点一首 刷新",
+            false,
+        ),
+        (
+            json!(["客厅", true, true, 1, two]),
+            "暂停中",
+            "继续 切歌 清空后面的 停止 点一首 刷新",
+            true,
+        ),
+    ];
+    for (n, (state, title, buttons, menu)) in cases.into_iter().enumerate() {
+        let id = 840 + n as u64;
+        bot.event(slash(id, None), now()).await?;
+        let look = helper.next(&mut bot, "board").await;
+        let board = json!({"place":state[0],"playing":state[1],"paused":state[2],
+            "queued":state[3],"songs":state[4],"text":"正在放：《晴天》"});
+        let done = json!({"op":"done","key":look["key"],"board":board});
+        bot.event(from_helper(done), now()).await?;
+        bot.drain().await?;
+        let card = callback(&app, id).remove(0);
+        support::check_seen_by(&card, true);
+        assert!(support::text(&card).starts_with(&format!("### {title}\n")));
+        let shown: Vec<_> = (support::buttons(&card).iter())
+            .map(|b| match b.2["disabled"] == true {
+                true => format!("({})", b.1),
+                false => b.1.to_owned(),
+            })
+            .collect();
+        assert_eq!(shown.join(" "), buttons, "{title}");
+        assert_eq!(!support::options(&card).is_empty(), menu, "{title}");
+    }
+    Ok(())
+}
+
+/// Discord 没收下这次点击，就什么都不做。点歌的程序中途断了，只告诉点的人，大家看的面板不动。
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_click_does_nothing_and_a_lost_helper_is_told_in_private() -> Test {
+    let app = App::new()?;
+    let mut helper = Helper::new();
+    let svc = app.services().with_voice(helper.voice.clone());
+    let mut bot = app.online(&svc, policy()).await?;
+    let pause = || support::press("p8song:pause");
+    app.mock
+        .refuse("/interactions/850/test-callback/callback", &[404]);
+    bot.event(tap(850, 3, pause()), now()).await?;
+    bot.drain().await?;
+    assert!(helper.last("request").is_none());
+    bot.event(tap(851, 3, pause()), now()).await?;
+    helper.next(&mut bot, "request").await;
+    helper
+        .voice
+        .observe("VOICE_WORKER_EXIT", &Value::Null, now());
+    bot.drain().await?;
+    let told = app.mock.sent("/webhooks/999/test-callback");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["flags"], 64);
+    assert!(told[0].to_string().contains("点歌的程序出错了"), "{told:?}");
+    assert!(updates(&app).is_empty());
+    Ok(())
+}
+
+/// 辅助进程一句结果都没带回来：每件事都当没办成，模型不会以为办好了。
+#[tokio::test(flavor = "current_thread")]
+async fn an_empty_answer_from_the_helper_counts_as_a_failure() {
+    let mut helper = Helper::new();
+    helper.voice.observe("GUILD_CREATE", &listening(), now());
+    let asks = [MusicOp::Pause, MusicOp::Clear].map(|op| Ask {
+        user: 11,
+        name: "小明".into(),
+        said: String::new(),
+        op,
+    });
+    let answer = helper.voice.request(1, 100, &asks);
+    let key = helper.last("request").unwrap()["key"].clone();
+    let done = json!({"op":"done","key":key,"texts":[]});
+    helper.voice.observe("VOICE_WORKER", &done, now());
+    assert_eq!(answer.await, ["点歌的时候出错了"; 2]);
 }
 
 /// 不在语音频道里就不用白等：点歌前先说一声。看面板谁都可以。

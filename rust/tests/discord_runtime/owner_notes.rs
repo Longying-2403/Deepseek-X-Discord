@@ -1,5 +1,8 @@
-//! 主人看得到的提醒：模型停用、说明没发出去。
+//! 主人看得到的提醒：模型停用、说明没发出去、公告为什么没发。
 use super::*;
+
+/// 替身给 11 号开的私信频道。
+const DM: &str = "/channels/901/messages";
 
 /// 「测试服 2」的频道发不了消息，别的照常。
 #[derive(Clone)]
@@ -169,4 +172,84 @@ async fn a_lost_notice_receipt_does_not_claim_a_permission_error() -> Test {
         "无法确认「测试服 2」#茶室的说明是否送达。请先检查该频道。",
     )
     .await
+}
+
+/// 写好一份只发私信的公告，停在给他看的那一页。返回「确认发送」的编号。
+async fn written(app: &App, bot: &mut Client<'_>, iid: u64) -> String {
+    let open = support::press("news:open:dm");
+    bot.event(owner(iid, 3, open), now()).await.unwrap();
+    let form = support::fill(&callback(app, iid), &["新功能", "能点歌了"]);
+    bot.event(owner(iid + 1, 5, form), now()).await.unwrap();
+    let page = callback(app, iid + 1);
+    support::check(&page);
+    let send = support::button(&page, "确认发送")["custom_id"].as_str();
+    send.unwrap().to_owned()
+}
+
+/// 发公告之前核对：还是那一页、没过期、收件人没变过、没有别的正在发。每一份只发一遍。
+#[tokio::test(flavor = "current_thread")]
+async fn an_announcement_goes_out_once_and_only_from_a_fresh_page() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(901, 11, 1)?;
+    app.db.connection().execute(
+        "INSERT INTO turns(channel_id,role,content,created_at) VALUES(901,'user','\"早\"',?)",
+        [now()],
+    )?;
+    let svc = app.services();
+    let rules = Restrictions {
+        channels: vec![100, 101],
+        ..policy()
+    };
+    let mut bot = app.online(&svc, rules).await?;
+    let send = written(&app, &mut bot, 920).await;
+    let mut elsewhere = owner(922, 3, support::press(&send));
+    elsewhere.data["channel_id"] = "101".into();
+    elsewhere.data["channel"]["id"] = "101".into();
+    let forged = owner(923, 3, support::press("news:send:0123456789abcdef"));
+    let sent = || app.mock.sent(DM).len();
+    for (iid, press) in [(922, elsewhere), (923, forged)] {
+        bot.event(press, now()).await?;
+        bot.drain().await?;
+        let why = support::text(&callback(&app, iid));
+        assert!(why.contains("过期了，或者已经处理过"), "{why}");
+    }
+    assert_eq!(sent(), 0);
+    // 那两下没有把原来那一页弄丢。再按一次就是已经处理过。
+    for iid in [924, 925] {
+        bot.event(owner(iid, 3, support::press(&send)), now())
+            .await?;
+        bot.drain().await?;
+        assert_eq!(sent(), 1);
+    }
+    assert!(support::text(&callback(&app, 925)).contains("已经处理过"));
+
+    // 看过以后放了十分钟，或者有人这时说不收了：都不发，重新看一遍。
+    let send = written(&app, &mut bot, 930).await;
+    bot.event(owner(932, 3, support::press(&send)), now() + 601.)
+        .await?;
+    assert!(support::text(&callback(&app, 932)).contains("过期了"));
+    let send = written(&app, &mut bot, 933).await;
+    app.db.set_announce_off(11, true)?;
+    bot.event(owner(935, 3, support::press(&send)), now())
+        .await?;
+    let why = support::text(&callback(&app, 935));
+    assert!(why.contains("收件范围刚变过"), "{why}");
+    app.db.set_announce_off(11, false)?;
+    bot.drain().await?;
+    assert_eq!(sent(), 1);
+
+    // 一份还在发，另一份先等着。
+    let send = written(&app, &mut bot, 936).await;
+    app.mock.paused.path.set(Some(DM));
+    bot.event(owner(938, 3, support::press(&send)), now())
+        .await?;
+    let send = written(&app, &mut bot, 939).await;
+    bot.event(owner(941, 3, support::press(&send)), now())
+        .await?;
+    let why = support::text(&callback(&app, 941));
+    assert!(why.contains("已有公告正在发送"), "{why}");
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    assert_eq!(sent(), 2);
+    Ok(())
 }

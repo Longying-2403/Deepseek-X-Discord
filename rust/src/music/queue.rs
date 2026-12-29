@@ -647,7 +647,7 @@ impl<S: Source + 'static, V: Voice + 'static> Player<S, V> {
         };
         self.with(id, |g| {
             board.playing = g.current.is_some();
-            board.paused = g.current.is_some() && g.paused;
+            board.paused = g.paused;
             board.queued = g.queue.len();
             let current = g.current.iter().map(|track| ("正在放：".to_owned(), track));
             let queue = g.queue.iter().enumerate();

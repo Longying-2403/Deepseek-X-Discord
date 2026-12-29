@@ -1,7 +1,7 @@
 //! 面板里「详细状态」的全文，首页用到的几句现状，以及改设置以后多说的几句。
 use super::{Context, Level, Room, Scope, show};
 use crate::{
-    config::{self, BUBBLE_LEVELS, Interval, LEVEL_LABELS, PRESETS, check_range, level_of},
+    config::{self, BUBBLE_LEVELS, Interval, PRESETS, check_range, level_name, level_of},
     discord::naming::{foreign, safe, server, times},
     engine::{Engine, budget::Budget, status::Status},
     render::now_text,
@@ -106,10 +106,9 @@ pub(super) fn bubble(e: &Engine<'_>, ctx: &Context<'_>, channel: u64, s: &Status
     };
     let (low, high, least, most): Interval = interval;
     let ec = &ctx.cfg.engine;
-    let label = (LEVEL_LABELS.iter()).find(|(code, _)| *code == level);
     let text = format!(
         "冒泡：{} · 安静 {low}～{high} 小时以后冒一次，只在 {}～{} 点，每天最多 {}",
-        label.map_or(level, |(_, name)| name),
+        level_name(level),
         ec.bubble_from_hour,
         ec.bubble_until_hour,
         times(least, most)

@@ -185,6 +185,9 @@ fn there_is_one_command_per_role_and_only_songs_take_an_argument() {
         }
         let twice = json!({"name":"歌","type":3,"value":"晴天"});
         assert!(ask(json!([twice, twice])).is_err());
+        // 右键菜单里的同名命令不是我们注册的。
+        let menu = event(2, json!({"name":command["name"],"type":2}));
+        assert!(parse(&menu, Some(11), Some(1)).is_err());
     }
 }
 
@@ -271,7 +274,12 @@ fn menus_and_uploads_carry_exactly_one_value() {
         };
         let i = parse(&send(json!(["17"])), None, None).unwrap();
         assert_eq!(i.options, json!({"image":"17","name":"叹气"}));
-        for bad in [json!([]), json!(["17", "18"]), json!([17])] {
+        for bad in [
+            json!([]),
+            json!(["17", "18"]),
+            json!([17]),
+            json!(["7".repeat(101)]),
+        ] {
             assert!(parse(&send(bad.clone()), None, None).is_err(), "{bad}");
         }
     }
@@ -423,8 +431,12 @@ fn changing_the_dm_server_asks_first_when_a_chat_would_be_lost() -> Test {
     s.click("‹ 不换，返回").choose("乙服").click("确认换过去");
     assert!(s.notice().ends_with("，之前的私信聊天记录清空了"));
     assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
-    // 选了现在这个，等于没换。
-    s.click("私信用的服务器/换一个").choose("乙服");
+    // 选了现在这个，等于没换。选单里标着现在用的是哪个。
+    s.click("私信用的服务器/换一个");
+    let marked = support::options(&s.screen.shown);
+    let marked: Vec<_> = marked.iter().map(|(_, o)| o["default"] == true).collect();
+    assert_eq!(marked, [false, true]);
+    s.choose("乙服");
     assert_eq!(s.notice(), "✅ 私信现在用「乙服」的人设和长期记忆");
 
     // 点的时候已经不在那里、那边关掉了私信、一时查不到，都不换。
@@ -465,7 +477,10 @@ fn a_long_server_list_can_be_searched_by_name() -> Test {
     // 按名字找由外层照着写的字去查，这里直接给出查到的。
     s.click("按名字找");
     s.guilds = Some(vec![(30, "第30服".into())]);
-    s.submit("30").choose("第30服");
+    // 找到的不是想要的，还能再写一次。
+    s.submit("30");
+    support::button(&s.screen.shown, "按名字找");
+    s.choose("第30服");
     assert_eq!(app.db.dm_home(11)?, Some((30, None)));
     s.guilds = Some(vec![(30, "第30服".into())]);
     s.open().click("私信用的服务器/换一个");
@@ -549,6 +564,11 @@ fn a_card_is_written_undone_and_deleted_only_by_its_owner() -> Test {
     assert_eq!(s.card(), None);
     s.submit("初稿");
     assert_eq!(s.notice(), "✅ 人设卡存好了");
+    let buttons = |s: &Session<'_>| {
+        let all = support::buttons(&s.screen.shown);
+        all.iter().map(|b| b.1.to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(buttons(&s), ["‹ 返回", "修改", "删掉"], "还没有上一版");
     s.click("修改").submit("第二版 *加粗*");
     s.sees("> 第二版 \\*加粗\\*");
     s.click("修改").submit("第二版 *加粗*");
@@ -572,6 +592,14 @@ fn a_card_is_written_undone_and_deleted_only_by_its_owner() -> Test {
     assert_eq!(s.notice(), "✅ 人设卡和旧版本都删掉了");
     assert!(s.card().is_none() && app.cards.own_texts(1, 11)?.is_empty());
     assert!(app.cards.get(1, 17)?.is_some());
+    assert_eq!(buttons(&s), ["‹ 返回", "写一张"]);
+    // 清空编辑框也是删掉，但是留着上一版：首页的按钮要能走到「改回上一版」。
+    s.click("写一张").submit("第四版").click("修改").submit(" ");
+    assert!(s.notice().contains("还能改回上一版"));
+    assert_eq!(buttons(&s), ["‹ 返回", "写一张", "改回上一版"]);
+    s.click("‹ 返回").click("人设卡/查看").click("改回上一版");
+    assert_eq!(s.card().as_deref(), Some("第四版"));
+    s.click("删掉").click("确认删掉");
 
     // 框开着的时候加入了服务器组、开得太久，都不存。
     s.direct = false;
@@ -615,6 +643,82 @@ fn a_saved_card_says_when_it_will_not_be_used_here() -> Test {
     Ok(())
 }
 
+/// 几个服务器共用一张卡时：名字以第一个服务器的为准，在私信里改也不换名字，合并留下的另一张能换回来。
+#[test]
+fn a_shared_card_keeps_its_name_and_can_be_swapped_after_a_merge() -> Test {
+    let app = App::new()?;
+    app.cards.put(1, 11, "甲", "组里的", "chat", NOW)?;
+    app.cards.put(2, 11, "阿乙", "别服的", "chat", NOW)?;
+    for gid in [2, 1] {
+        app.db.join_group(gid, -1, NOW)?;
+    }
+    app.cards.merge_scope(2, -1, NOW)?;
+    app.cards.merge_scope(1, -1, NOW)?;
+    app.db.switch_dm(900, 11, 1)?;
+    let card = || app.cards.get(-1, 11).unwrap().unwrap();
+    assert_eq!((&*card().name, &*card().text), ("阿乙", "别服的"));
+    let mut s = app.session()?;
+    s.direct = true;
+    s.open().click("人设卡/查看").click("换成合并前的另一张");
+    assert_eq!(
+        s.notice(),
+        "✅ 换成合并时留下的另一张了，原来那张存成了旧版本"
+    );
+    assert_eq!((&*card().name, &*card().text), ("阿乙", "组里的"));
+    s.click("改回上一版");
+    assert_eq!(s.notice(), "✅ 已改回上一版");
+    s.click("修改").submit("在私信里改的");
+    assert_eq!(
+        (&*card().name, &*card().text),
+        ("阿乙", "在私信里改的"),
+        "私信里没有服务器昵称"
+    );
+    // 在后来才进组的服务器里改，也不换；记下他在那里出现过。
+    s.direct = false;
+    s.open()
+        .click("人设卡/查看")
+        .click("修改")
+        .submit("在一服改的");
+    assert_eq!((&*card().name, &*card().text), ("阿乙", "在一服改的"));
+    assert!(app.cards.seen_in(-1)?[&11].contains(&1));
+    Ok(())
+}
+
+/// 人设卡各服务器一张的时候，和别的服务器连通的频道里不附人设卡，存的时候要说。
+#[test]
+fn a_card_saved_in_a_linked_channel_says_it_is_not_used_there() -> Test {
+    let app = App::new()?;
+    app.db
+        .link_channels((10, 1, "茶室"), (20, 2, "闲聊"), NOW)
+        .unwrap();
+    let mut s = app.session()?;
+    s.open().click("人设卡/写一张").submit("叫我阿甲");
+    s.sees("⚠️ 这个频道和别的服务器的频道连通了，人设卡在这里不会用");
+    Ok(())
+}
+
+/// 数据搬给另一个 bot 以后私信频道号会变。那个号已经是别人的，就什么都不动。
+#[test]
+fn a_private_channel_that_belongs_to_someone_else_is_never_taken_over() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(901, 11, 1)?;
+    app.db.switch_dm(900, 12, 1)?;
+    let mut s = app.session()?;
+    s.direct = true;
+    s.open().click("私信用的服务器/换一个");
+    let (id, value) = support::option(&s.screen.shown, "甲服");
+    let out = s.send(3, support::pick(id, value));
+    let why = out["data"]["content"].as_str().unwrap();
+    assert!(why.contains("私信频道变了"), "{why}");
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(901))));
+    assert_eq!(app.db.dm_home(12)?, Some((1, Some(900))));
+    // 不是别人的，就跟着换过去，服务器照旧。
+    app.db.set_dm_home(12, 1, Some(902))?;
+    s.choose("甲服");
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    Ok(())
+}
+
 #[test]
 fn memories_are_paged_marked_and_deleted_one_by_one() -> Test {
     let app = App::new()?;
@@ -630,6 +734,7 @@ fn memories_are_paged_marked_and_deleted_one_by_one() -> Test {
     assert!(!s.text().contains("其他人的私信"));
     s.click("下一页");
     s.sees("(30) 第 29 条。");
+    s.sees(&format!("{}〔敏感〕", "私".repeat(80)));
     s.click("上一页").choose("(1)");
     let shared = || app.memory.dm_get(11, 1).unwrap().unwrap().shared_as;
     // 敏感的没有「设为可共享」，编一个编号来按也不行。
@@ -658,9 +763,17 @@ fn memories_are_paged_marked_and_deleted_one_by_one() -> Test {
     app.memory.dm_add(11, "刚记的", false, "user", NOW)?;
     s.click("确认清空");
     assert!(s.notice().contains("没有清空"));
+    // 条数一样，内容换了一条，也不清。
+    s.click("全部清空");
+    app.memory.dm_delete(11, 5)?;
+    app.memory.dm_add(11, "换上来的", false, "user", NOW)?;
+    s.click("确认清空");
+    assert!(s.notice().contains("没有清空"));
     s.click("全部清空").click("确认清空");
     assert!(s.notice().starts_with("✅ 已清空 30 条私信记忆"));
     assert!(app.memory.dm_entries(11)?.is_empty());
+    s.act(3, support::press("p8me:mem-clear"));
+    assert_eq!(s.notice(), "目前没有私信记忆");
     assert_eq!(app.memory.dm_entries(22)?.len(), 1);
     // 私信用的服务器关掉了私信记忆，说一声不再记新的。
     app.db.switch_dm(900, 11, 1)?;
@@ -734,9 +847,9 @@ fn reminders_are_cancelled_by_number_even_when_the_order_changed() -> Test {
     // 错过的列着，看过可以拿掉；不确定的只能看。
     let missed = app.remind(11, "missed", -60., "错过了")?;
     app.remind(11, "uncertain", -90., "不知道")?;
-    s.click("‹ 返回")
-        .click("提醒 4")
-        .choose(&format!("({missed})"));
+    s.click("‹ 返回").click("提醒 4");
+    s.sees("### 我的提醒 · 2 / ");
+    s.choose(&format!("({missed})"));
     s.sees("〔错过了：到点时它不在线〕");
     s.click("不用再列出来");
     assert_eq!(status(missed), "cancelled");
@@ -747,11 +860,11 @@ fn reminders_are_cancelled_by_number_even_when_the_order_changed() -> Test {
 
 #[test]
 fn preferences_leave_the_same_users_other_guild_reply_in_flight() -> Test {
-    for preference in ["个人提示词", "低", "关"] {
+    for preference in ["个人提示词", "低", "关", "时段"] {
         let app = App::new()?;
         app.db.switch_dm(900, 11, 1)?;
         let mut s = app.session()?;
-        if preference == "关" {
+        if matches!(preference, "关" | "时段") {
             s.open().click("主动私信/调整").click("低");
             assert!(app.db.dm_reach(11)?.is_some());
         }
@@ -785,6 +898,11 @@ fn preferences_leave_the_same_users_other_guild_reply_in_flight() -> Test {
         if preference == "个人提示词" {
             s.click("个人提示词/写一份").submit("偏好简短回复");
             assert_eq!(app.db.dm_prompt(11, 1)?, "偏好简短回复");
+        } else if preference == "时段" {
+            s.click("主动私信/调整").click("改时段");
+            let data = support::fill(&s.screen.form, &["8", "20"]);
+            s.act(5, data);
+            assert_eq!(app.db.dm_reach(11)?.unwrap().from_hour, Some(8));
         } else {
             s.click("主动私信/调整").click(preference);
             assert_eq!(app.db.dm_reach(11)?.is_some(), preference != "关");
@@ -857,10 +975,15 @@ fn reach_hours_news_and_history_are_changed_one_at_a_time() -> Test {
     );
     hours(&mut s, "7", "7");
     assert_eq!(s.notice(), "✅ 时段改成了：全天");
+    let reach = app.db.dm_reach(11)?.unwrap();
+    assert_eq!((reach.from_hour, reach.until_hour), (None, None));
     hours(&mut s, "24", "7");
     assert!(s.notice().contains("没改"));
+    app.db.set_interest(900, "天文", "chat", NOW)?;
+    app.db.set_interest(901, "别人的", "chat", NOW)?;
     s.click("关");
     assert!(app.db.dm_reach(11)?.is_none());
+    assert!(app.db.interests(900)?.is_empty() && app.db.interests(901)?.len() == 1);
     hours(&mut s, "7", "9");
     assert!(s.notice().contains("主动私信还关着"));
 
@@ -892,13 +1015,26 @@ fn reach_hours_news_and_history_are_changed_one_at_a_time() -> Test {
 fn the_home_page_says_why_nothing_can_be_sent_and_what_happens_next() -> Test {
     let app = App::new()?;
     let mut s = app.session()?;
-    s.open().click("主动私信/调整").click("低");
+    let clear = |s: &Session<'_>| {
+        let all = support::buttons(&s.screen.shown);
+        all.iter().any(|b| b.1 == "清空私信记录")
+    };
+    s.open();
+    assert!(!clear(&s), "还没私信过，没有可清的");
+    s.click("主动私信/调整").click("低");
     s.sees("⚠️ 你还没私信过它，主动私信发不出来");
     s.open().sees("⚠️ 你还没私信过它，主动私信发不出来");
     app.db.switch_dm(900, 11, 1)?;
     s.open();
     assert!(!s.text().contains("⚠️"), "{}", s.text());
     s.sees("今天私信花了 $0.0000 / $0.2");
+    assert!(clear(&s));
+    // 搬过家以后私信频道号变了：在新的那个里面清不到原来那个。
+    s.direct = true;
+    app.db.set_dm_home(11, 1, Some(899))?;
+    assert!(!clear(s.open()));
+    app.db.set_dm_home(11, 1, Some(900))?;
+    s.direct = false;
     s.user = 99;
     app.db.switch_dm(901, 99, 1)?;
     s.open().sees("今天私信花了 $0.0000，你是主人，没有上限");

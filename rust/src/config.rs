@@ -11,7 +11,7 @@ pub use sections::{BotConfig, DeepSeekConfig, EngineConfig};
 pub use specs::{Kind, Level, SPECS, Spec, builtin_defaults, keys, spec};
 pub use values::{
     BUBBLE_LEVELS, Interval, LEVEL_LABELS, PRESETS, REACH_LEVELS, RESET_WORDS, check_range,
-    format_value, level_of, parse_value,
+    format_value, level_name, level_of, parse_value,
 };
 
 use crate::pricing::Pricing;

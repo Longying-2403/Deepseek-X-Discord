@@ -31,6 +31,12 @@ pub const REACH_LEVELS: &[(&str, Interval)] = &[
 pub const LEVEL_LABELS: &[(&str, &str)] =
     &[("off", "关"), ("low", "低"), ("mid", "中"), ("high", "高")];
 
+pub fn level_name(level: &str) -> &str {
+    (LEVEL_LABELS.iter())
+        .find(|(code, _)| *code == level)
+        .map_or(level, |(_, name)| name)
+}
+
 fn text(raw: &Value) -> String {
     match raw {
         Value::String(s) => s.trim_matches(is_space).to_owned(),
@@ -132,13 +138,9 @@ fn display_number(value: f64) -> String {
 }
 
 pub fn format_value(spec: &Spec, value: &Value) -> String {
-    if spec.key == "bubble" {
-        let level = level_of(value).unwrap_or("off");
-        return LEVEL_LABELS
-            .iter()
-            .find(|pair| pair.0 == level)
-            .map_or("关", |pair| pair.1)
-            .into();
+    // 分几档的写成按钮上的字。
+    if matches!(spec.kind, Kind::Text(_, codes) if !codes.is_empty()) {
+        return level_name(level_of(value).unwrap_or("off")).into();
     }
     if spec.key == "persona" {
         return match value.as_str() {
