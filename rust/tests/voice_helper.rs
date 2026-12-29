@@ -25,7 +25,7 @@ fn first_line(bot: &str, cache: &Path) -> (Value, bool) {
     // 看不懂的行跳过去，不会退出
     let mut input = child.stdin.take().unwrap();
     let _ = input.write_all(b"not-json\n{\"op\":\"state\",\"guild_id\":1}\n");
-    let _ = input.write_all(b"{\"op\":\"choices\",\"guild_id\":1,\"key\":7}\n");
+    let _ = input.write_all(b"{\"op\":\"board\",\"guild_id\":1,\"key\":7}\n");
     let answered = lines
         .next()
         .is_some_and(|line| line.unwrap().contains("\"key\":7"));
@@ -91,13 +91,14 @@ async fn the_main_program_starts_it_and_notices_when_it_ends() {
     let voice = voice.await.ok().unwrap();
     let guild = json!({"id": "1", "voice_states": []});
     voice.observe("GUILD_CREATE", &guild, 0.);
-    let choices = voice.choices(1, "");
+    let board = voice.board(1);
     let answer = async {
         let line = rx.recv().await.unwrap();
         assert_eq!(line.kind, "VOICE_WORKER");
         voice.observe(&line.kind, &line.data, 0.);
     };
-    assert_eq!(tokio::join!(choices, answer).0, []);
+    let board = tokio::join!(board, answer).0.unwrap();
+    assert!(!board.playing && board.songs.is_empty() && board.place.is_none());
     drop(voice);
     assert_eq!(rx.recv().await.unwrap().kind, "VOICE_WORKER_EXIT");
 

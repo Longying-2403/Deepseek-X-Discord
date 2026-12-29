@@ -213,8 +213,8 @@ async fn group(
     }
 }
 
-pub async fn sync(api: &impl Api, r: &Restrictions, shared: bool, mode: Mode) -> Result<()> {
-    for (guild, path, expected) in commands::targets(r, shared) {
+pub async fn sync(api: &impl Api, r: &Restrictions, mode: Mode) -> Result<()> {
+    for (guild, path, expected) in commands::targets(r) {
         match group(api, mode, &path, &expected, r.application, guild)
             .await
             .map_err(|e| format!("同步命令失败（{path}），{e}"))?

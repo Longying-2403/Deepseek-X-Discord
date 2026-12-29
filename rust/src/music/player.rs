@@ -296,14 +296,18 @@ impl<S: Source + 'static, V: Voice + 'static> Player<S, V> {
         let name = self.0.voice.channel_name(here);
         Some(format!("我正在「{name}」放歌，过来一起听，或者等那边放完"))
     }
+    /// 它在语音频道里，这个人却不在那里。
+    pub fn apart(&self, id: u64, user: u64) -> bool {
+        let here = self.0.voice.bot_channel(id);
+        here.is_some() && self.0.voice.user_channel(id, user) != here
+    }
 
     /// 切歌、暂停、停止、删歌要在它放歌的那个语音频道里。不行就返回原因。
     pub(super) fn outsider(&self, id: u64, user: u64) -> Option<String> {
         let Some(here) = self.0.voice.bot_channel(id) else {
             return Some("我没在语音频道里".into());
         };
-        let there = self.0.voice.user_channel(id, user);
-        (there != Some(here)).then(|| {
+        self.apart(id, user).then(|| {
             let name = self.0.voice.channel_name(here);
             format!("要在我放歌的「{name}」里才能操作")
         })

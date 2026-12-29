@@ -123,11 +123,18 @@ impl Rig {
             "round": round, "items": items.collect::<Vec<_>>()}),
         );
     }
-    async fn done(&mut self) -> (Vec<String>, u64) {
+    /// 每个动作的结果，和整条回话。
+    async fn done(&mut self) -> (Vec<String>, Value) {
         let done = self.expect("done").await;
         assert_eq!(done["key"], 5);
         let texts = serde_json::from_value(done["texts"].clone()).unwrap();
-        (texts, done["queued"].as_u64().unwrap())
+        (texts, done)
+    }
+    async fn board(&mut self) -> Value {
+        self.told(json!({"op": "board", "guild_id": 1, "key": 6}));
+        let mut done = self.expect("done").await;
+        assert_eq!(done["key"], 6);
+        done["board"].take()
     }
     async fn ask(&mut self, item: Value) -> String {
         self.send(7, false, &[item]);
@@ -137,11 +144,10 @@ impl Rig {
     async fn start(&mut self) {
         self.send(7, false, &[json!({"op": "play", "query": LINK})]);
         self.relay().await;
-        let (texts, queued) = self.done().await;
-        assert_eq!(
-            (&*texts[0], queued),
-            ("开始播放：《歌7mD》（UP主：某人） [1:01]", 0)
-        );
+        let (texts, done) = self.done().await;
+        assert_eq!(texts, ["开始播放：《歌7mD》（UP主：某人） [1:01]"]);
+        assert_eq!(done["outside"], false);
+        assert_eq!(done["added"], done["board"]["songs"][0][1]);
     }
 }
 
@@ -162,13 +168,14 @@ fn songs_play_one_after_another_and_the_status_is_reported() {
         let next = LINK.replace("7mD", "7mE");
         let queue = json!({"op": "queue", "sep": "；"});
         r.send(7, true, &[json!({"op": "play", "query": next}), queue]);
-        let (texts, queued) = r.done().await;
+        let (texts, done) = r.done().await;
         assert!(
             texts[0].contains("加进队列了（前面还有 1 首）"),
             "{texts:?}"
         );
         assert!(texts[1].contains("；1. 《歌7mE》"), "{texts:?}");
-        assert_eq!(queued, 1);
+        assert!(done["board"].is_null(), "模型那边用不上面板");
+        assert_eq!(r.board().await["queued"], 1);
         // 放完一首自动接下一首，在频道里说一声
         let said = r.expect("say").await;
         assert_eq!(said["channel_id"], 100);
@@ -180,13 +187,14 @@ fn songs_play_one_after_another_and_the_status_is_reported() {
         );
         assert!(r.server.everyone_hears(1) > 80);
         // 切歌、停止要在一起听的人才行
-        r.send(8, false, &[json!({"op": "skip"})]);
-        assert_eq!(r.done().await.0, ["要在我放歌的「客厅」里才能操作"]);
-        assert!(
-            r.ask(json!({"op": "pause"}))
-                .await
-                .starts_with("暂停了《歌7mE》")
-        );
+        for (user, outside) in [(8, true), (7, false)] {
+            r.send(user, false, &[json!({"op": "pause"})]);
+            let (texts, done) = r.done().await;
+            let refused = texts == ["要在我放歌的「客厅」里才能操作"];
+            assert!(refused == outside && done["outside"] == outside);
+            assert_eq!(done["board"]["paused"], !outside);
+            assert!(outside || texts[0].starts_with("暂停了《歌7mE》"));
+        }
         assert!(
             r.ask(json!({"op": "resume"}))
                 .await
@@ -211,16 +219,13 @@ fn one_round_uses_the_queue_at_its_start() {
         }
         let remove = |number: &str| json!({"op": "remove", "targets": [number]});
         r.send(7, true, &[remove("1"), remove("2")]);
-        let (texts, queued) = r.done().await;
+        let (texts, _) = r.done().await;
         assert!(
             texts[0].contains("歌7mE") && texts[1].contains("歌7mF"),
             "{texts:?}"
         );
-        assert_eq!(queued, 1);
-        r.told(json!({"op": "choices", "guild_id": 1, "key": 6, "typed": ""}));
-        let done = r.expect("done").await;
-        assert_eq!(done["key"], 6);
-        let names = [&done["choices"][0][0], &done["choices"][1][0]].map(|v| v.as_str().unwrap());
+        let songs = r.board().await["songs"].take();
+        let names = [&songs[0][0], &songs[1][0]].map(|v| v.as_str().unwrap());
         assert_eq!(
             names,
             ["正在放：歌7mD（阿明 点的）", "1. 歌7mG（阿明 点的）"]

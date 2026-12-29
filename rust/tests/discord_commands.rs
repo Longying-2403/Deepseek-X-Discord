@@ -1,25 +1,26 @@
-//! 使用与 Discord 相同的事件形状直接驱动分派器，无需客户端或凭据。
+//! /ds 面板和交互的解析。用 Discord 的事件形状直接驱动分派器，照着面板上的字去点。
 use dsbot::{
     config::{AppConfig, REACH_LEVELS},
-    discord::commands::{Context, choices, control, global, manages, parse, personal, reply},
+    discord::commands::{Context, Effect, control, global, manages, parse, personal, reply},
     engine::{Engine, Outgoing, Step, reminders::button_id},
     models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage},
     settings::Scope,
     store::{CardStore, MemoryStore, Store, reminders::Reminder},
 };
 use serde_json::{Value, json};
+
+#[path = "panel/session.rs"]
+mod session;
+#[path = "panel/support.rs"]
+mod support;
+use session::{Panel, Screen};
+
 type Test = rusqlite::Result<()>;
 const NOW: f64 = 1_790_000_000.;
 
 fn event(kind: u64, data: Value) -> Value {
     json!({"id":"10001","type":kind,"guild_id":"1","channel_id":"10",
         "member":{"nick":"甲","user":{"id":"11","username":"AAA"},"permissions":"32"},"data":data})
-}
-fn dm(command: &str, args: Value) -> Value {
-    event(
-        2,
-        json!({"name":"ds-dm","options":[{"name":command,"type":1,"options":args}]}),
-    )
 }
 fn private(mut event: Value) -> Value {
     event["guild_id"] = Value::Null;
@@ -28,19 +29,12 @@ fn private(mut event: Value) -> Value {
     event["member"] = Value::Null;
     event
 }
-fn submission(form: &Value, text: &str) -> Value {
-    event(
-        5,
-        json!({"custom_id":form["data"]["custom_id"],"components":[{"type":18,"component":{"type":4,"custom_id":"text","value":text}}]}),
-    )
-}
 
 struct App {
     db: Store,
     cards: CardStore,
     memory: MemoryStore,
     cfg: AppConfig,
-    guilds: Vec<(u64, String)>,
 }
 impl App {
     fn new() -> rusqlite::Result<Self> {
@@ -49,171 +43,158 @@ impl App {
             cards: CardStore::in_memory()?,
             memory: MemoryStore::in_memory()?,
             cfg: AppConfig::default(),
-            guilds: vec![(1, "甲服".into()), (2, "乙服".into())],
         })
     }
     fn engine(&self) -> rusqlite::Result<Engine<'_>> {
         Engine::new(&self.db, &self.cfg, Some(99))?.with_memory(&self.cards, &self.memory, NOW)
     }
-    fn run(&self, e: &mut Engine<'_>, event: Value) -> rusqlite::Result<Value> {
+    fn session(&self) -> rusqlite::Result<Session<'_>> {
+        Ok(Session {
+            app: self,
+            e: self.engine()?,
+            guilds: Some(vec![(1, "甲服".into()), (2, "乙服".into())]),
+            user: 11,
+            direct: false,
+            now: NOW,
+            effect: Effect::None,
+            screen: Screen::default(),
+        })
+    }
+    fn remind(&self, owner: i64, status: &str, after: f64, text: &str) -> rusqlite::Result<i64> {
+        self.db.add_reminder(&Reminder {
+            id: 0,
+            owner_id: owner,
+            owner_name: "甲".into(),
+            guild_id: 1,
+            channel_id: 10,
+            dm: false,
+            private: false,
+            targets: vec![(owner, "甲".into())],
+            text: text.into(),
+            say: None,
+            due_at: NOW + after,
+            created_at: NOW,
+            status: status.into(),
+        })
+    }
+}
+
+/// 一个人开着的 /ds。direct 是在私信里开的。
+struct Session<'a> {
+    app: &'a App,
+    e: Engine<'a>,
+    /// 查到他在哪些服务器里。None 是一时查不到。
+    guilds: Option<Vec<(u64, String)>>,
+    user: u64,
+    direct: bool,
+    now: f64,
+    effect: Effect,
+    screen: Screen,
+}
+impl Session<'_> {
+    fn open(&mut self) -> &mut Self {
+        self.act(2, json!({"name":"ds"}));
+        assert_eq!(self.screen.shown["type"], 4);
+        self
+    }
+    /// 按了一个不是面板给的编号，返回它说的话。
+    fn forge(&mut self, id: &str) -> String {
+        let out = self.send(3, support::press(id));
+        out["data"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+    fn card(&self) -> Option<String> {
+        let card = self.app.cards.get(1, self.user as i64).unwrap();
+        card.map(|c| c.text)
+    }
+}
+impl Panel for Session<'_> {
+    fn screen(&self) -> &Screen {
+        &self.screen
+    }
+    fn screen_mut(&mut self) -> &mut Screen {
+        &mut self.screen
+    }
+    fn send(&mut self, kind: u64, data: Value) -> Value {
+        let mut event = event(kind, data);
+        event["member"]["user"]["id"] = self.user.to_string().into();
+        if self.direct {
+            event = private(event);
+        }
         let i = parse(&event, Some(99), Some(2)).expect("有效交互");
         let ctx = Context {
-            db: &self.db,
-            cfg: &self.cfg,
+            db: &self.app.db,
+            cfg: &self.app.cfg,
             owner: Some(99),
-            guilds: &self.guilds,
-            now: NOW,
+            guilds: self.guilds.as_deref(),
+            now: self.now,
         };
-        let r = personal(&i, e, &ctx)?.expect("个人命令");
-        if r["type"] == 4 {
-            assert_eq!(r["data"]["flags"], 64);
-            assert_eq!(r["data"]["allowed_mentions"]["parse"], json!([]));
+        let (out, effect) = personal(&i, &mut self.e, &ctx).unwrap().expect("个人命令");
+        self.effect = effect;
+        if out["data"]["content"].is_string() {
+            assert_eq!(out["data"]["flags"], 64);
+            assert_eq!(out["data"]["allowed_mentions"]["parse"], json!([]));
+        } else {
+            support::check(&out);
         }
-        Ok(r)
+        out
     }
 }
 
+/// 每种身份一个入口：群友两个，管理员多一个，主人再多一个。
 #[test]
-fn command_scopes_and_both_card_modes_match_original_schema() {
-    for shared in [false, true] {
-        let commands = global(shared);
-        let names = commands
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["name"].as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["dsadmin", "ds-rp", "ds-music", "ds-dm"]);
-        assert_eq!(
-            commands[1]["description"]
-                .as_str()
-                .unwrap()
-                .contains("所有服务器共用"),
-            shared
-        );
-        assert_eq!(
-            commands[3]["options"][0]["description"]
-                .as_str()
-                .unwrap()
-                .contains("人设卡"),
-            !shared
-        );
-        let local = control(shared);
-        assert_eq!(local.as_array().unwrap().len(), 1);
-        assert_eq!(local[0]["name"], "dsowner");
-        assert_eq!(
-            local[0]["options"][4]["description"]
-                .as_str()
-                .unwrap()
-                .contains("本来就共用"),
-            shared
-        );
-    }
-    assert!(!global(false).to_string().contains("本来就共用"));
-}
-
-/// 菜单里的选项写在 schema.json，间隔写在代码里，两边要一起改。
-#[test]
-fn the_reach_menu_shows_the_real_intervals() {
-    let menu = global(false);
-    let find = |path: &[&str]| {
-        path.iter().fold(json!({"options": menu}), |at, name| {
-            let options = at["options"].as_array().unwrap();
-            options.iter().find(|o| o["name"] == *name).unwrap().clone()
-        })["choices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| [&c["name"], &c["value"]].map(|v| v.as_str().unwrap().to_owned()))
+fn there_is_one_command_per_role_and_only_songs_take_an_argument() {
+    let (all, owner) = (global(), control());
+    let names = |list: &Value| {
+        let list = list.as_array().unwrap().iter();
+        list.map(|c| c["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    let reach = find(&["ds-dm", "主动", "档位"]);
-    for ([label, value], (code, (low, high, least, most))) in reach[1..].iter().zip(REACH_LEVELS) {
-        assert_eq!(value, code);
-        let hours = format!("{low}～{high} 小时没聊");
-        let times = format!("一天最多 {least}～{most} 次");
-        assert!(label.contains(&hours) && label.contains(&times), "{label}");
+    assert_eq!(names(&all), ["dsadmin", "ds", "ds-music"]);
+    assert_eq!(names(&owner), ["dsowner"]);
+    for command in all
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(owner.as_array().unwrap())
+    {
+        let about = command["description"].as_str().unwrap().chars().count();
+        assert!((1..=100).contains(&about));
+        let options = names(&command["options"]);
+        let song = command["name"] == "ds-music";
+        assert_eq!(options, if song { vec!["歌"] } else { vec![] });
+        // 不带参数能用，多带了不认识的、旧版的子命令，都不收。
+        let ask = |options: Value| {
+            let e = event(2, json!({"name":command["name"],"options":options}));
+            parse(&e, Some(11), Some(1)).map(|i| i.options)
+        };
+        assert_eq!(ask(json!([])).ok(), Some(json!({})));
+        for old in [
+            json!([{"name":"user","type":3,"value":"9"}]),
+            json!([{"name":"状态","type":1}]),
+            json!([{"name":"提醒","type":2,"options":[{"name":"查看","type":1}]}]),
+        ] {
+            assert!(ask(old).is_err(), "{}", command["name"]);
+        }
+        let given = |v: Value| ask(json!([{"name":"歌","type":3,"value":v}])).ok();
+        assert_eq!(given(json!("晴天")), song.then(|| json!({"歌":"晴天"})));
+        for bad in [json!(""), json!("长".repeat(201)), json!(7)] {
+            assert_eq!(given(bad), None);
+        }
+        let twice = json!({"name":"歌","type":3,"value":"晴天"});
+        assert!(ask(json!([twice, twice])).is_err());
     }
 }
 
 #[test]
-fn parses_every_registered_leaf_without_accepting_extra_fields() {
-    fn visit(name: &str, opts: &Value, path: Vec<Value>, out: &mut Vec<Value>) {
-        let children = opts.as_array().map_or(&[][..], Vec::as_slice);
-        if children
-            .first()
-            .is_some_and(|c| matches!(c["type"].as_u64(), Some(1 | 2)))
-        {
-            for item in children {
-                let mut route = path.clone();
-                route.push(json!({"name":item["name"],"type":item["type"]}));
-                visit(name, &item["options"], route, out);
-            }
-            return;
-        }
-        let mut args = Vec::new();
-        for opt in children {
-            let sample = opt["choices"]
-                .as_array()
-                .map(|choices| choices[0]["value"].clone())
-                .unwrap_or_else(|| match opt["type"].as_u64() {
-                    Some(4) => json!(1),
-                    Some(7 | 11) => json!("900"),
-                    _ => json!("abc"),
-                });
-            args.push(json!({"name":opt["name"],"type":opt["type"],"value":sample}));
-        }
-        for mut node in path.into_iter().rev() {
-            node["options"] = Value::Array(args);
-            args = vec![node];
-        }
-        out.push(event(2, json!({"name":name,"options":args})));
-    }
-    let mut leaves = Vec::new();
-    for schema in [global(false), control(false)] {
-        for command in schema.as_array().unwrap() {
-            visit(
-                command["name"].as_str().unwrap(),
-                &command["options"],
-                Vec::new(),
-                &mut leaves,
-            );
-        }
-    }
-    assert_eq!(leaves.len(), 29);
-    for mut v in leaves {
-        assert!(parse(&v, Some(11), Some(1)).is_ok(), "{v}");
-        v["data"]["options"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"name":"user","type":3,"value":"9"}));
-        assert!(parse(&v, Some(11), Some(1)).is_err());
-    }
-}
-
-#[test]
-fn actor_and_control_server_are_both_required_even_for_autocomplete() {
-    let owner = event(
-        2,
-        json!({"name":"dsowner","options":[{"type":1,"name":"总览"}]}),
-    );
+fn actor_and_control_server_are_both_required() {
+    let owner = event(2, json!({"name":"dsowner"}));
     assert!(parse(&owner, Some(11), Some(2)).is_err());
     assert!(parse(&owner, Some(99), Some(1)).is_err());
     assert!(parse(&owner, Some(11), Some(1)).is_ok());
     assert!(parse(&private(owner), Some(11), None).is_err());
-    let ac = event(
-        4,
-        json!({"name":"dsowner","options":[{"type":2,"name":"服务器组","options":[{
-            "type":1,"name":"退出","options":[{"name":"服务器","type":3,"value":"甲","focused":true}]
-        }]}]}),
-    );
-    assert_eq!(
-        parse(&ac, Some(12), Some(1)).err().unwrap(),
-        choices(Vec::new())
-    );
-    let parsed = parse(&ac, Some(11), Some(1)).unwrap();
-    assert_eq!(parsed.path, "服务器组 退出");
-    assert_eq!(parsed.focus.as_deref(), Some("服务器"));
     let mut admin = event(2, json!({"name":"dsadmin"}));
     for (bits, ok) in [
         ("0", false),
@@ -227,11 +208,14 @@ fn actor_and_control_server_are_both_required_even_for_autocomplete() {
         assert_eq!(parse(&admin, Some(11), Some(1)).is_ok(), ok);
     }
     assert!(parse(&private(admin), Some(11), Some(1)).is_err());
+    let music = event(2, json!({"name":"ds-music"}));
+    assert!(parse(&music, None, None).is_ok());
+    assert!(parse(&private(music), None, None).is_err());
 }
 
 #[test]
 fn component_permissions_and_context_are_rechecked_after_the_command() {
-    for key in ["p8owner:confirm:7", "news:send:42"] {
+    for key in ["p8owner:all:yes:7", "news:send:42"] {
         let press = event(3, json!({"custom_id":key}));
         assert!(parse(&press, Some(11), Some(1)).is_ok());
         assert!(parse(&press, Some(90), Some(1)).is_err());
@@ -252,7 +236,7 @@ fn component_permissions_and_context_are_rechecked_after_the_command() {
         press["member"]["permissions"] = "32".into();
         assert!(parse(&private(press), Some(11), Some(1)).is_err());
     }
-    let mut actor = dm("状态", json!([]));
+    let mut actor = event(2, json!({"name":"ds"}));
     actor["channel"] = json!({"id":"10","guild_id":"2","type":0});
     assert!(parse(&actor, None, None).is_err());
     actor["channel"] = json!({"id":"12","guild_id":"1","type":0});
@@ -260,456 +244,6 @@ fn component_permissions_and_context_are_rechecked_after_the_command() {
     let mut group = private(actor);
     group["channel"] = json!({"id":"900","type":3});
     assert!(parse(&group, None, None).is_err());
-}
-
-#[test]
-fn membership_and_stale_personal_prompt_forms_are_checked_before_writes() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    let select = |id: &str| dm("服务器", json!([{"name":"服务器","type":3,"value":id}]));
-    app.run(&mut e, private(select("6")))?;
-    assert!(app.db.dm_home(11)?.is_none());
-    app.run(&mut e, private(select("1")))?;
-    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
-    app.db.set_dm_prompt(11, 1, "旧偏好")?;
-    let form = app.run(&mut e, dm("个人提示词", json!([])))?;
-    assert_eq!(form["type"], 9);
-    assert_eq!(
-        form["data"]["components"][0]["component"]["value"],
-        "旧偏好"
-    );
-    let mut foreign = submission(&form, "错误写入");
-    foreign["member"]["user"]["id"] = "12".into();
-    app.run(&mut e, foreign)?;
-    let mut incomplete = submission(&form, "");
-    incomplete["data"]["components"] = json!([]);
-    app.run(&mut e, incomplete)?;
-    app.run(&mut e, submission(&form, &"长".repeat(1001)))?;
-    assert_eq!(app.db.dm_prompt(11, 1)?, "旧偏好");
-    app.run(&mut e, submission(&form, "  新偏好 "))?;
-    assert_eq!(app.db.dm_prompt(11, 1)?, "新偏好");
-    app.run(&mut e, select("2"))?;
-    app.run(&mut e, submission(&form, "不应保存"))?;
-    assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
-    assert_eq!(app.db.dm_prompt(11, 1)?, "新偏好");
-    assert!(app.db.dm_prompt(11, 2)?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn rp_edits_only_own_card_and_undo_works_in_dm() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    app.db.switch_dm(900, 11, 1)?;
-    let rp = |op: &str| {
-        event(
-            2,
-            json!({"name":"ds-rp","options":[{"type":3,"name":"操作","value":op}]}),
-        )
-    };
-    let form = app.run(&mut e, rp("edit"))?;
-    let mut stolen = submission(&form, "其他人");
-    stolen["member"]["user"]["id"] = "17".into();
-    app.run(&mut e, stolen)?;
-    assert!(app.cards.get(1, 17)?.is_none());
-    app.run(&mut e, submission(&form, "初稿"))?;
-    app.run(&mut e, submission(&form, "第二版"))?;
-    assert_eq!(app.cards.get(1, 11)?.unwrap().text, "第二版");
-    app.run(&mut e, private(rp("undo")))?;
-    assert_eq!(app.cards.get(1, 11)?.unwrap().text, "初稿");
-    app.run(&mut e, rp("clear"))?;
-    assert!(app.cards.get(1, 11)?.is_none());
-    assert!(app.cards.restore_previous(1, 11, "甲", NOW)?.is_none());
-    let pending = app.run(&mut e, rp("edit"))?;
-    app.db.join_group(1, -1, NOW)?;
-    app.db.join_group(2, -1, NOW)?;
-    app.run(&mut e, submission(&pending, "旧服的人设"))?;
-    assert!(app.cards.get(-1, 11)?.is_none());
-    Ok(())
-}
-
-#[test]
-fn dm_memory_search_pagination_and_sensitive_sharing_are_actor_specific() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    app.memory.dm_add(22, "其他人的私信", false, "user", NOW)?;
-    for n in 0..30 {
-        app.memory.dm_add(
-            11,
-            &format!("第 {n} 条。{}", "私".repeat(80)),
-            true,
-            "user",
-            NOW,
-        )?;
-    }
-    let mut autocomplete = dm(
-        "记忆",
-        json!([{"type":4,"name":"编号","value":"","focused":true}]),
-    );
-    autocomplete["type"] = 4.into();
-    let options = app.run(&mut e, autocomplete)?;
-    assert_eq!(options["data"]["choices"].as_array().unwrap().len(), 25);
-    let listing = app.run(&mut e, dm("记忆", json!([])))?;
-    let custom = &listing["data"]["components"][0]["components"][0]["custom_id"];
-    let mut button = event(3, json!({"custom_id":custom}));
-    let second = app.run(&mut e, button.clone())?;
-    assert_eq!(second["type"], 7);
-    assert!(!second.to_string().contains("其他人的私信"));
-    button["member"]["user"]["id"] = "22".into();
-    assert_eq!(app.run(&mut e, button)?["type"], 4);
-    let action = |op: &str| {
-        dm(
-            "记忆",
-            json!([{"type":3,"name":"操作","value":op},{"type":4,"name":"编号","value":1}]),
-        )
-    };
-    app.run(&mut e, action("share"))?;
-    assert!(app.memory.dm_get(11, 1)?.unwrap().shared_as.is_none());
-    app.run(&mut e, action("public"))?;
-    app.run(&mut e, action("share"))?;
-    assert_eq!(
-        app.memory.dm_get(11, 1)?.unwrap().shared_as.as_deref(),
-        Some("甲")
-    );
-    app.run(&mut e, action("private"))?;
-    assert!(app.memory.dm_get(11, 1)?.unwrap().shared_as.is_none());
-    app.run(&mut e, action("delete"))?;
-    assert!(app.memory.dm_get(11, 1)?.is_none());
-    assert!(app.memory.dm_get(22, 1)?.is_some());
-    Ok(())
-}
-
-#[test]
-fn reminder_confirm_and_cancel_require_actor_and_source_channel() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    let rid = app.db.add_reminder(&Reminder {
-        id: 0,
-        owner_id: 11,
-        owner_name: "甲".into(),
-        guild_id: 1,
-        channel_id: 10,
-        dm: false,
-        private: false,
-        targets: vec![(11, "甲".into())],
-        text: "回信".into(),
-        say: None,
-        due_at: NOW + 600.,
-        created_at: NOW,
-        status: "pending".into(),
-    })?;
-    let confirm = event(3, json!({"custom_id":button_id(true,rid)}));
-    let mut wrong = confirm.clone();
-    wrong["channel_id"] = "21".into();
-    assert_eq!(app.run(&mut e, wrong)?["type"], 4);
-    let mut other = confirm.clone();
-    other["member"]["user"]["id"] = "12".into();
-    assert_eq!(app.run(&mut e, other)?["type"], 4);
-    assert_eq!(app.db.reminder(rid)?.unwrap().status, "pending");
-    let result = app.run(&mut e, confirm)?;
-    assert_eq!(result["type"], 7);
-    assert_eq!(result["data"]["components"], json!([]));
-    let cancel = event(
-        2,
-        json!({"name":"ds-dm","options":[{"type":2,"name":"提醒","options":[{
-            "type":1,"name":"取消","options":[{"name":"编号","type":4,"value":rid}]
-        }]}]}),
-    );
-    let mut stranger = cancel.clone();
-    stranger["member"]["user"]["id"] = "12".into();
-    app.run(&mut e, stranger)?;
-    assert_eq!(app.db.reminder(rid)?.unwrap().status, "set");
-    let done = app.run(&mut e, private(cancel))?;
-    assert_eq!(app.db.reminder(rid)?.unwrap().status, "cancelled");
-    // 取消的是哪一条写出来，选错了看得出。
-    let text = done["data"]["content"].as_str().unwrap();
-    assert!(text.starts_with("已取消："), "{text}");
-    assert!(text.ends_with(" · <#10> · 提醒你，回信"), "{text}");
-    Ok(())
-}
-
-#[test]
-fn personal_reminder_ids_survive_a_change_in_due_order() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    let add = |after, text: &str| {
-        app.db.add_reminder(&Reminder {
-            id: 0,
-            owner_id: 11,
-            owner_name: "甲".into(),
-            guild_id: 1,
-            channel_id: 900,
-            dm: true,
-            private: true,
-            targets: vec![(11, "甲".into())],
-            text: text.into(),
-            say: None,
-            due_at: NOW + after,
-            created_at: NOW,
-            status: "set".into(),
-        })
-    };
-    let command = |kind, action: &str, options: Value| {
-        private(event(
-            kind,
-            json!({"name":"ds-dm","options":[{"type":2,"name":"提醒","options":[
-                {"type":1,"name":action,"options":options}
-            ]}]}),
-        ))
-    };
-    let later = add(600., "晚一点")?;
-    let early = add(300., "早一点")?;
-    let list = app.run(&mut e, command(2, "查看", json!([])))?;
-    let top = list["data"]["content"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .nth(1)
-        .unwrap();
-    assert!(
-        top.starts_with(&format!("({early}) ")) && top.contains("早一点"),
-        "{top}"
-    );
-
-    // 查看后又多了一条更早的提醒，自动补全和手输的旧编号仍须指向同一条。
-    let newest = add(120., "临时插入")?;
-    let choices = app.run(
-        &mut e,
-        command(
-            4,
-            "取消",
-            json!([
-                {"name":"编号","type":4,"value":"","focused":true}
-            ]),
-        ),
-    )?;
-    for (index, id) in [newest, early, later].into_iter().enumerate() {
-        let choice = &choices["data"]["choices"][index];
-        assert_eq!(choice["value"], id);
-        assert!(
-            choice["name"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("({id}) "))
-        );
-    }
-    let done = app.run(
-        &mut e,
-        command(
-            2,
-            "取消",
-            json!([
-                {"name":"编号","type":4,"value":early}
-            ]),
-        ),
-    )?;
-    assert!(done["data"]["content"].as_str().unwrap().contains(top));
-    assert_eq!(app.db.reminder(early)?.unwrap().status, "cancelled");
-    for other in [newest, later] {
-        assert_eq!(app.db.reminder(other)?.unwrap().status, "set");
-    }
-    Ok(())
-}
-
-#[test]
-fn dm_preference_commands_leave_the_same_users_other_guild_reply_in_flight() -> Test {
-    for preference in ["个人提示词", "low", "off"] {
-        let app = App::new()?;
-        let mut e = app.engine()?;
-        app.db.switch_dm(900, 11, 1)?;
-        let reach = |level: &str| dm("主动", json!([{"name":"档位","type":3,"value":level}]));
-        if preference == "off" {
-            app.run(&mut e, reach("low"))?;
-            assert!(app.db.dm_reach(11)?.is_some());
-        }
-        // 同一用户在甲服归属的私信和乙服公开频道同时等待回复。
-        let message = |private| IncomingMessage {
-            message_id: if private { 901 } else { 201 },
-            channel_id: if private { 900 } else { 200 },
-            guild_id: if private { 1 } else { 2 },
-            private,
-            author_id: 11,
-            author_name: "甲".into(),
-            text: "你好".into(),
-            mentions_bot: !private,
-            ..Default::default()
-        };
-        assert!(e.handle_message(message(true), NOW - 5.)?);
-        assert!(e.handle_message(message(false), NOW - 5.)?);
-        let info = ChannelInfo {
-            bot_name: "小D".into(),
-            dm_user: Some(11),
-            dm_with: Some("甲".into()),
-            ..Default::default()
-        };
-        let Step::Request(direct) = e.start(900, &info, NOW)? else {
-            panic!("预期私信请求")
-        };
-        let Step::Request(public) = e.start(200, &ChannelInfo::default(), NOW)? else {
-            panic!("预期乙服请求")
-        };
-        if preference == "个人提示词" {
-            let form = app.run(&mut e, dm("个人提示词", json!([])))?;
-            app.run(&mut e, submission(&form, "偏好简短回复"))?;
-            assert_eq!(app.db.dm_prompt(11, 1)?, "偏好简短回复");
-        } else {
-            app.run(&mut e, reach(preference))?;
-            assert_eq!(app.db.dm_reach(11)?.is_some(), preference != "off");
-        }
-        let answer = Completion {
-            content: json!({"actions":[{"type":"reply","messages":["收到啦"]}]}).to_string(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            e.finish(direct, Ok(answer.clone()), NOW + 1.)?,
-            Step::Idle
-        ));
-        let Step::Send(mut out) = e.finish(public, Ok(answer), NOW + 1.)? else {
-            panic!("修改私信偏好 {preference} 中断了乙服的回复")
-        };
-        assert!(matches!(
-            e.next_send(&mut out)?,
-            Some(Outgoing::Text { text, .. }) if text == "收到啦"
-        ));
-        e.acknowledge(&mut out, true)?;
-        assert_eq!(app.db.record_turns(200)?.len(), 2);
-        assert!(app.db.record_turns(900)?.is_empty());
-    }
-    Ok(())
-}
-
-#[test]
-fn preference_updates_and_history_clear_preserve_independent_data() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    app.db.switch_dm(900, 11, 1)?;
-    app.db.set_dm_prompt(11, 1, "不在状态中展示的原文")?;
-    app.memory.dm_add(11, "保密", true, "user", NOW)?;
-    let times = dm(
-        "主动",
-        json!([{"name":"档位","type":3,"value":"low"},{"name":"从几点","type":4,"value":22},
-        {"name":"到几点","type":4,"value":2}]),
-    );
-    app.run(&mut e, times)?;
-    let reach = app.db.dm_reach(11)?.unwrap();
-    assert_eq!((reach.from_hour, reach.until_hour), (Some(22), Some(2)));
-    app.run(
-        &mut e,
-        dm("更新公告", json!([{"name":"值","type":3,"value":"off"}])),
-    )?;
-    assert!(app.db.announce_off(11)?);
-    app.run(&mut e, private(dm("清空", json!([]))))?;
-    assert!(app.memory.dm_get(11, 1)?.is_some());
-    assert!(!app.db.dm_prompt(11, 1)?.is_empty());
-    let state = app.run(&mut e, dm("状态", json!([])))?;
-    assert!(!state.to_string().contains("不在状态中展示的原文"));
-    app.run(
-        &mut e,
-        dm("主动", json!([{"name":"档位","type":3,"value":"off"}])),
-    )?;
-    assert!(app.db.dm_reach(11)?.is_none());
-    Ok(())
-}
-
-#[test]
-fn no_ping_and_safe_fallback_for_unavailable_music() -> Test {
-    let app = App::new()?;
-    let mut e = app.engine()?;
-    let music = event(
-        2,
-        json!({"name":"ds-music","options":[{"name":"暂停","type":1}]}),
-    );
-    let body = app.run(&mut e, music)?;
-    assert!(body.to_string().contains("点歌没有启用"));
-    let text = reply(format!("@everyone <@123> {}", "🙂".repeat(3000)));
-    assert_eq!(
-        text["data"]["content"].as_str().unwrap().chars().count(),
-        2000
-    );
-    assert_eq!(text["data"]["allowed_mentions"]["parse"], json!([]));
-    Ok(())
-}
-
-#[test]
-fn private_commands_say_why_nothing_can_be_sent_and_what_happens_next() -> Test {
-    let text = |v: &Value| v["data"]["content"].as_str().unwrap().to_owned();
-    let mut app = App::new()?;
-    let look = || dm("主动", json!([]));
-    {
-        let mut e = app.engine()?;
-        let low = dm("主动", json!([{"name":"档位","type":3,"value":"low"}]));
-        let out = text(&app.run(&mut e, low)?);
-        assert!(
-            out.starts_with("主动私信：低 · 你 6～10 小时没找它，它会来找你说句话，一天最多 1～2 次 · 时段：全天 · 连着 3 次你都没回就先停下，等你说话了再继续\n⚠️ 你还没私信过它：先私信它说句话，它才知道往哪发。\n"),
-            "{out}"
-        );
-        app.db.switch_dm(900, 11, 1)?;
-        assert!(!text(&app.run(&mut e, look())?).contains("⚠️"));
-        let night =
-            json!([{"name":"从几点","type":4,"value":22},{"name":"到几点","type":4,"value":2}]);
-        let out = text(&app.run(&mut e, dm("主动", night))?);
-        assert!(out.contains("时段：22 点到第二天 2 点"), "{out}");
-        e.settings.set(Scope::Guild(1), "dm", &json!("关")).unwrap();
-        assert!(text(&app.run(&mut e, look())?).ends_with(
-            "⚠️ 你的私信现在用的那个服务器关掉了私信，它发不了：用 `/ds-dm 服务器` 换一个。"
-        ));
-        let here = text(&app.run(&mut e, dm("服务器", json!([])))?);
-        assert!(
-            here.starts_with("这个服务器关掉了私信（管理员可以在"),
-            "{here}"
-        );
-    }
-    // 原来那个服务器不在可用的里面：说清楚为什么，下次会改用哪个。
-    app.guilds = vec![(2, "乙服".into())];
-    let next = "下次私信时会改用「乙服」，私信记录会清空（也可以用 `/ds-dm 服务器` 自己选）。";
-    let mut e = app.engine()?;
-    let state = || dm("状态", json!([]));
-    assert_eq!(
-        text(&app.run(&mut e, state())?),
-        format!("⚠️ 它已经不在私信原来用的那个服务器里了。{next}")
-    );
-    let place = ChannelPlace {
-        guild_id: 1,
-        name: "大厅".into(),
-        public: true,
-        ..Default::default()
-    };
-    e.set_place(10, place, "甲服")?;
-    assert_eq!(
-        text(&app.run(&mut e, state())?),
-        format!("⚠️ 私信原来用的「甲服」现在关掉了私信。{next}")
-    );
-    e.settings.unset(Scope::Guild(1), "dm").unwrap();
-    assert_eq!(
-        text(&app.run(&mut e, state())?),
-        format!("⚠️ 你已经不在私信原来用的「甲服」里了。{next}")
-    );
-    drop(e);
-    app.guilds.clear();
-    let mut e = app.engine()?;
-    assert!(
-        text(&app.run(&mut e, state())?)
-            .ends_with("现在没有别的你和它都在、开着私信的服务器，私信暂时聊不了。")
-    );
-    Ok(())
-}
-
-/// 填到一半时，别的选项可能还没填好。照样给出候选；真的提交时逐项核对。
-#[test]
-fn suggestions_accept_a_half_filled_form() {
-    let form = |kind: u64, value: Value| {
-        let options = json!([{"name":"参数","type":3,"value":"搜","focused":kind == 4},
-            {"name":"值","type":3,"value":value}]);
-        event(
-            kind,
-            json!({"name":"dsowner","options":[{"name":"设置","type":1,"options":options}]}),
-        )
-    };
-    let i = parse(&form(4, json!(7)), Some(11), Some(1)).unwrap();
-    assert_eq!(i.focus.as_deref(), Some("参数"));
-    assert_eq!(i.options, json!({"参数":"搜"}));
-    assert!(parse(&form(2, json!(7)), Some(11), Some(1)).is_err());
-    assert!(parse(&form(2, json!("开")), Some(11), Some(1)).is_ok());
 }
 
 /// 选单只收单选，弹窗里能带一个文件。多出来的、写坏的都当成无效交互。
@@ -726,17 +260,714 @@ fn menus_and_uploads_carry_exactly_one_value() {
     ] {
         assert!(parse(&pick(bad.clone()), None, None).is_err(), "{bad}");
     }
-    let send = |file: Value| {
-        event(
-            5,
-            json!({"custom_id":"p8admin:c:img-new","components":[
-                {"type":18,"component":{"type":19,"custom_id":"image","values":file}},
-                {"type":18,"component":{"type":4,"custom_id":"name","value":"叹气"}}]}),
-        )
-    };
-    let i = parse(&send(json!(["17"])), None, None).unwrap();
-    assert_eq!(i.options, json!({"image":"17","name":"叹气"}));
-    for bad in [json!([]), json!(["17", "18"]), json!([17])] {
-        assert!(parse(&send(bad.clone()), None, None).is_err(), "{bad}");
+    for kind in [3, 19] {
+        let send = |values: Value| {
+            event(
+                5,
+                json!({"custom_id":"p8admin:c:img-new","components":[
+                    {"type":18,"component":{"type":kind,"custom_id":"image","values":values}},
+                    {"type":18,"component":{"type":4,"custom_id":"name","value":"叹气"}}]}),
+            )
+        };
+        let i = parse(&send(json!(["17"])), None, None).unwrap();
+        assert_eq!(i.options, json!({"image":"17","name":"叹气"}));
+        for bad in [json!([]), json!(["17", "18"]), json!([17])] {
+            assert!(parse(&send(bad.clone()), None, None).is_err(), "{bad}");
+        }
     }
+}
+
+/// 从首页开始，每个按钮、每个选项都点一遍，弹窗也都交一次。服务器里、私信里各来一遍。
+#[test]
+fn every_button_and_option_answers_within_discords_limits() -> Test {
+    for direct in [false, true] {
+        let app = App::new()?;
+        app.db.switch_dm(900, 11, 1)?;
+        app.db.set_dm_prompt(11, 1, "说话短一点")?;
+        for (scope, text) in [(1, "初稿"), (1, &*"长_文*".repeat(500))] {
+            app.cards.put(scope, 11, "甲", text, "command", NOW)?;
+        }
+        for n in 0..45 {
+            let text = format!("第{n}件 *事* {}", "长".repeat(n * 4));
+            app.memory.dm_add(11, &text, n % 3 == 0, "user", NOW)?;
+        }
+        for n in 0..30 {
+            let status = ["set", "missed", "uncertain"][n % 3];
+            app.remind(11, status, 60. * n as f64 + 60., &"出门带伞".repeat(n + 1))?;
+        }
+        let mut s = app.session()?;
+        s.e.share_dm_memory(11, 2, Some("甲"))?;
+        s.direct = direct;
+        s.guilds = Some(
+            (1..=40)
+                .map(|n| (n, "很长的服务器名字".repeat(12)))
+                .collect(),
+        );
+        s.open();
+        let pressed = s.crawl(|_| false);
+        let verbs: Vec<_> = pressed
+            .iter()
+            .map(|id| id.split(':').nth(1).unwrap())
+            .collect();
+        for verb in [
+            "home",
+            "card",
+            "card-edit",
+            "card-undo",
+            "card-del",
+            "card-sure",
+            "dm",
+            "dm-search",
+            "dm-set",
+            "dm-sure",
+            "prompt",
+            "reach",
+            "reach-set",
+            "reach-ask",
+            "news",
+            "mem",
+            "mem-pick",
+            "mem-del",
+            "mem-hide",
+            "mem-show",
+            "mem-share",
+            "mem-keep",
+            "mem-clear",
+            "mem-sure",
+            "rem",
+            "rem-pick",
+            "rem-del",
+            "wipe",
+            "wipe-sure",
+        ] {
+            assert!(verbs.contains(&verb), "没有点到 {verb}");
+        }
+    }
+    Ok(())
+}
+
+/// 编号里不写是谁的，写了也不认。看不懂的、上一版的按钮都当过期，什么都不改。
+#[test]
+fn forged_and_outdated_buttons_change_nothing() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.memory.dm_add(11, "喜欢猫", false, "user", NOW)?;
+    app.memory.dm_add(12, "喜欢狗", false, "user", NOW)?;
+    let mine = app.remind(11, "set", 600., "回信")?;
+    let mut s = app.session()?;
+    s.open().click("私信记忆 1").choose("(1)");
+    let delete = support::button(&s.screen.shown, "删掉这条")["custom_id"].clone();
+    // 别人按了同样的编号，动的是他自己那边的；内容对不上就不动。
+    let mut other = app.session()?;
+    other.user = 12;
+    other.act(3, support::press(delete.as_str().unwrap()));
+    assert!(other.notice().contains("已经不在了，或者刚刚变过"));
+    assert_eq!(app.memory.dm_entries(12)?.len(), 1);
+    other.act(3, support::press(&format!("p8me:rem-del:{mine}:0")));
+    assert!(other.notice().contains("已经到点或者取消了"));
+    assert_eq!(app.db.reminder(mine)?.unwrap().status, "set");
+
+    for id in [
+        "p8me:",
+        "p8me:胡说",
+        "p8me:news",
+        "p8me:news:也许",
+        "p8me:reach-set:max",
+        "p8me:dm-sure:abc",
+        "p8me:dm-set",
+        "p8me:card-save:1:1:9",
+        "p8me:prompt-save:1:9",
+        "p8me:reach-hours",
+        "p8me:dm-find",
+    ] {
+        assert!(s.forge(id).contains("过期"), "{id}");
+    }
+    let stray = s.send(5, json!({"custom_id":"p8me:wipe-sure:9","components":[]}));
+    assert!(stray["data"]["content"].as_str().unwrap().contains("过期"));
+    // 不是这个面板的按钮，交给外层说已经失效。
+    let i = parse(&event(3, json!({"custom_id":"p8:dm:old:7"})), None, None).unwrap();
+    let ctx = Context {
+        db: &app.db,
+        cfg: &app.cfg,
+        owner: None,
+        guilds: None,
+        now: NOW,
+    };
+    assert!(personal(&i, &mut app.engine()?, &ctx)?.is_none());
+    assert_eq!(app.memory.dm_entries(11)?.len(), 1);
+    assert!(app.db.dm_reach(11)?.is_none() && !app.db.announce_off(11)?);
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+    Ok(())
+}
+
+/// 换服务器会清空私信记录，所以先问一声。没有记录可清的直接换。
+#[test]
+fn changing_the_dm_server_asks_first_when_a_chat_would_be_lost() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    s.direct = true;
+    s.open();
+    s.sees("**私信用的服务器**：还没选");
+    s.click("私信用的服务器/选一个").choose("甲服");
+    assert_eq!(s.notice(), "✅ 私信现在用「甲服」的人设和长期记忆");
+    assert_eq!(s.effect, Effect::Moved);
+    assert_eq!(app.db.dm_home(11)?, Some((1, Some(900))));
+
+    s.click("私信用的服务器/换一个").choose("乙服");
+    s.sees("把私信换到「乙服」？");
+    s.sees("之前的私信聊天记录会清空");
+    assert_eq!(
+        (s.effect, app.db.dm_home(11)?),
+        (Effect::None, Some((1, Some(900))))
+    );
+    s.click("‹ 不换，返回").choose("乙服").click("确认换过去");
+    assert!(s.notice().ends_with("，之前的私信聊天记录清空了"));
+    assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
+    // 选了现在这个，等于没换。
+    s.click("私信用的服务器/换一个").choose("乙服");
+    assert_eq!(s.notice(), "✅ 私信现在用「乙服」的人设和长期记忆");
+
+    // 点的时候已经不在那里、那边关掉了私信、一时查不到，都不换。
+    s.click("私信用的服务器/换一个");
+    let move_to_first = support::option(&s.screen.shown, "甲服");
+    let data = support::pick(move_to_first.0, move_to_first.1);
+    s.guilds = Some(vec![(2, "乙服".into())]);
+    let refused = |s: &mut Session<'_>| {
+        let out = s.send(3, data.clone());
+        out["data"]["content"].as_str().unwrap().to_owned()
+    };
+    assert!(refused(&mut s).contains("没有换"));
+    s.guilds = None;
+    assert!(refused(&mut s).contains("暂时查不到"));
+    s.guilds = Some(vec![(1, "甲服".into())]);
+    s.e.settings
+        .set(Scope::Guild(1), "dm", &json!("关"))
+        .unwrap();
+    assert!(refused(&mut s).contains("没有换"));
+    assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
+    // 在关掉私信的服务器里打开，说清楚为什么它不在单子上。
+    s.direct = false;
+    s.guilds = Some(vec![]);
+    s.open().click("私信用的服务器/选一个");
+    s.sees("没有找到能选的服务器");
+    s.sees("这个服务器关掉了私信，所以选不了");
+    Ok(())
+}
+
+/// 服务器多得列不下，或者找不到想要的，就写名字找。
+#[test]
+fn a_long_server_list_can_be_searched_by_name() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    s.guilds = Some((1..=30).map(|n| (n, format!("第{n}服"))).collect());
+    s.open().click("私信用的服务器/选一个");
+    assert_eq!(support::options(&s.screen.shown).len(), 25);
+    // 按名字找由外层照着写的字去查，这里直接给出查到的。
+    s.click("按名字找");
+    s.guilds = Some(vec![(30, "第30服".into())]);
+    s.submit("30").choose("第30服");
+    assert_eq!(app.db.dm_home(11)?, Some((30, None)));
+    s.guilds = Some(vec![(30, "第30服".into())]);
+    s.open().click("私信用的服务器/换一个");
+    assert!(
+        !support::buttons(&s.screen.shown)
+            .iter()
+            .any(|b| b.1 == "按名字找")
+    );
+    Ok(())
+}
+
+#[test]
+fn personal_prompts_are_kept_per_server_and_stale_forms_are_refused() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    s.open();
+    assert!(!s.text().contains("个人提示词"), "还没选服务器，不用写");
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.set_dm_prompt(11, 1, "旧偏好")?;
+    s.open();
+    assert!(
+        !s.text().contains("旧偏好"),
+        "首页不写原文，免得旁边的人看到"
+    );
+    s.click("个人提示词/修改");
+    let input = &s.screen.form["data"]["components"][0]["component"];
+    assert_eq!(input["value"], "旧偏好");
+    let form = s.screen.form.clone();
+    // 别人拿着这张框交：写的是他自己的，这里他没选过服务器，什么都不存。
+    s.user = 12;
+    s.submit("错误写入");
+    s.user = 11;
+    let empty = json!({"custom_id":form["data"]["custom_id"],"components":[]});
+    s.act(5, empty);
+    assert!(s.notice().contains("没有收到内容"));
+    s.submit(&"长".repeat(1001));
+    assert!(s.notice().contains("最多 1000 字"));
+    assert_eq!(app.db.dm_prompt(11, 1)?, "旧偏好");
+    s.submit("  新偏好 ");
+    assert_eq!(app.db.dm_prompt(11, 1)?, "新偏好");
+    // 框开着的时候换了服务器、开得太久，都不存。
+    s.click("私信用的服务器/换一个")
+        .choose("乙服")
+        .click("确认换过去");
+    s.screen.form = form.clone();
+    s.submit("不应保存");
+    assert!(s.notice().contains("刚刚换了"));
+    s.click("私信用的服务器/换一个")
+        .choose("甲服")
+        .click("确认换过去");
+    s.now += 901.;
+    s.screen.form = form;
+    s.submit("也不应保存");
+    assert!(s.notice().contains("开得太久"));
+    assert_eq!(app.db.dm_prompt(11, 1)?, "新偏好");
+    assert!(app.db.dm_prompt(11, 2)?.is_empty() && app.db.dm_prompt(12, 1)?.is_empty());
+    // 一时查不到在不在那里，不改。
+    s.guilds = None;
+    let out = s.send(3, support::press("p8me:prompt"));
+    assert!(
+        out["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("暂时查不到")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_card_is_written_undone_and_deleted_only_by_its_owner() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    let mut s = app.session()?;
+    s.open().click("人设卡/写一张");
+    let form = s.screen.form.clone();
+    // 别人交同一张框，写的是他自己的。
+    s.user = 17;
+    s.submit("我是十七");
+    assert_eq!(s.card().as_deref(), Some("我是十七"));
+    s.user = 11;
+    assert_eq!(s.card(), None);
+    s.submit("初稿");
+    assert_eq!(s.notice(), "✅ 人设卡存好了");
+    s.click("修改").submit("第二版 *加粗*");
+    s.sees("> 第二版 \\*加粗\\*");
+    s.click("修改").submit("第二版 *加粗*");
+    assert_eq!(s.notice(), "人设卡没有改动");
+    s.click("修改").submit(&"长".repeat(4001));
+    assert!(s.notice().contains("⚠️ 没存：人设卡最多"));
+    // 在私信里打开，是私信用的那个服务器里的那张。
+    s.direct = true;
+    s.open();
+    s.sees("私信用的那个服务器里的那张");
+    s.click("人设卡/查看").click("改回上一版");
+    assert_eq!(s.card().as_deref(), Some("初稿"));
+    s.click("删掉");
+    s.sees("以前的旧版本也会一起删掉");
+    let sure = support::button(&s.screen.shown, "确认删掉")["custom_id"].clone();
+    s.click("‹ 不删，返回").click("修改").submit("第三版");
+    // 问过以后又改了：不删。
+    s.act(3, support::press(sure.as_str().unwrap()));
+    assert!(s.notice().contains("刚刚变过"));
+    s.click("删掉").click("确认删掉");
+    assert_eq!(s.notice(), "✅ 人设卡和旧版本都删掉了");
+    assert!(s.card().is_none() && app.cards.own_texts(1, 11)?.is_empty());
+    assert!(app.cards.get(1, 17)?.is_some());
+
+    // 框开着的时候加入了服务器组、开得太久，都不存。
+    s.direct = false;
+    s.open().click("人设卡/写一张");
+    app.db.join_group(1, -1, NOW)?;
+    app.db.join_group(2, -1, NOW)?;
+    s.submit("旧服的人设");
+    assert!(s.notice().contains("共用范围刚刚变了"));
+    s.now += 901.;
+    s.screen.form = form;
+    s.submit("太晚了");
+    assert!(s.notice().contains("开得太久"));
+    assert!(app.cards.get(-1, 11)?.is_none() && s.card().is_none());
+    Ok(())
+}
+
+/// 存了卡这里却用不上，说清楚为什么。
+#[test]
+fn a_saved_card_says_when_it_will_not_be_used_here() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    s.e.settings
+        .set(Scope::Channel(10), "cards", &json!(false))
+        .unwrap();
+    s.open().click("人设卡/写一张").submit("叫我阿甲");
+    assert_eq!(
+        s.notice(),
+        "✅ 人设卡存好了\n⚠️ 这里关掉了人设卡，暂时不会用上。"
+    );
+    // 在私信里还没选过服务器，不知道写到哪里。
+    s.direct = true;
+    s.open();
+    s.sees("先选好私信用哪个服务器，再来写");
+    assert!(s.forge("p8me:card-edit").contains("先选好私信用哪个服务器"));
+    // 私信用的那个用不了了，也不写。
+    app.db.switch_dm(900, 11, 1)?;
+    s.guilds = Some(vec![(2, "乙服".into())]);
+    assert!(s.forge("p8me:card-edit").contains("用不了了"));
+    s.guilds = None;
+    assert!(s.forge("p8me:card-edit").contains("暂时查不到"));
+    Ok(())
+}
+
+#[test]
+fn memories_are_paged_marked_and_deleted_one_by_one() -> Test {
+    let app = App::new()?;
+    app.memory.dm_add(22, "其他人的私信", false, "user", NOW)?;
+    for n in 0..30 {
+        let text = format!("第 {n} 条。{}", "私".repeat(80));
+        app.memory.dm_add(11, &text, true, "user", NOW)?;
+    }
+    let mut s = app.session()?;
+    s.open().click("私信记忆 30");
+    s.sees("30 / ");
+    s.sees("第 1 / 2 页");
+    assert!(!s.text().contains("其他人的私信"));
+    s.click("下一页");
+    s.sees("(30) 第 29 条。");
+    s.click("上一页").choose("(1)");
+    let shared = || app.memory.dm_get(11, 1).unwrap().unwrap().shared_as;
+    // 敏感的没有「设为可共享」，编一个编号来按也不行。
+    let id = support::button(&s.screen.shown, "设为不敏感")["custom_id"].clone();
+    let share = id.as_str().unwrap().replace("mem-show", "mem-share");
+    s.act(3, support::press(&share));
+    assert!(s.notice().contains("敏感的不能共享"));
+    assert!(shared().is_none());
+    s.click("设为不敏感").click("设为可共享");
+    assert_eq!(shared().as_deref(), Some("甲"));
+    s.click("取消共享");
+    assert!(shared().is_none());
+    s.click("设为可共享").click("设为敏感");
+    assert!(shared().is_none(), "改成敏感就不再共享");
+    let old = support::button(&s.screen.shown, "删掉这条")["custom_id"].clone();
+    s.click("删掉这条");
+    assert!(s.notice().starts_with("✅ 已删掉第 1 条：第 0 条。"));
+    s.act(3, support::press(old.as_str().unwrap()));
+    assert!(s.notice().contains("已经不在了"));
+    assert_eq!(app.memory.dm_entries(11)?.len(), 29);
+    assert!(app.memory.dm_get(22, 1)?.is_some());
+
+    // 全部清空前再问一次，问过以后又记了新的就不清。
+    s.click("全部清空");
+    s.sees("29 条私信记忆会全部删掉");
+    app.memory.dm_add(11, "刚记的", false, "user", NOW)?;
+    s.click("确认清空");
+    assert!(s.notice().contains("没有清空"));
+    s.click("全部清空").click("确认清空");
+    assert!(s.notice().starts_with("✅ 已清空 30 条私信记忆"));
+    assert!(app.memory.dm_entries(11)?.is_empty());
+    assert_eq!(app.memory.dm_entries(22)?.len(), 1);
+    // 私信用的服务器关掉了私信记忆，说一声不再记新的。
+    app.db.switch_dm(900, 11, 1)?;
+    s.e.settings
+        .set(Scope::Guild(1), "dm_memory", &json!(false))
+        .unwrap();
+    s.open().click("私信记忆");
+    s.sees("关掉了私信记忆：现在不记新的");
+    Ok(())
+}
+
+/// 频道里那张提醒卡大家都看得到，只有本人在原来的频道点才算数。
+#[test]
+fn a_reminder_card_is_confirmed_only_by_its_owner_in_its_channel() -> Test {
+    let app = App::new()?;
+    let mut e = app.engine()?;
+    let rid = app.remind(11, "pending", 600., "回信")?;
+    let mut press = |event: Value| {
+        let i = parse(&event, Some(99), Some(2)).unwrap();
+        let ctx = Context {
+            db: &app.db,
+            cfg: &app.cfg,
+            owner: Some(99),
+            guilds: None,
+            now: NOW,
+        };
+        personal(&i, &mut e, &ctx).unwrap().unwrap().0
+    };
+    let confirm = event(3, json!({"custom_id":button_id(true,rid)}));
+    let mut wrong = confirm.clone();
+    wrong["channel_id"] = "21".into();
+    assert_eq!(press(wrong)["type"], 4);
+    let mut other = confirm.clone();
+    other["member"]["user"]["id"] = "12".into();
+    assert_eq!(press(other)["type"], 4);
+    assert_eq!(app.db.reminder(rid)?.unwrap().status, "pending");
+    let result = press(confirm);
+    assert_eq!(result["type"], 7);
+    assert_eq!(result["data"]["components"], json!([]));
+    assert_eq!(app.db.reminder(rid)?.unwrap().status, "set");
+    Ok(())
+}
+
+/// 列出来以后又多了一条更早的，点的仍然是原来那一条。
+#[test]
+fn reminders_are_cancelled_by_number_even_when_the_order_changed() -> Test {
+    let app = App::new()?;
+    let later = app.remind(11, "set", 600., "晚一点")?;
+    let early = app.remind(11, "set", 300., "早一点")?;
+    app.remind(12, "set", 100., "别人的")?;
+    let mut s = app.session()?;
+    s.direct = true;
+    s.open().click("提醒 2");
+    let list = s.text();
+    let top = list.lines().find(|l| l.starts_with('(')).unwrap();
+    assert!(
+        top.starts_with(&format!("({early}) ")) && top.contains("早一点"),
+        "{top}"
+    );
+    assert!(top.ends_with(" · <#10> · 提醒你：早一点"), "{top}");
+    assert!(!list.contains("别人的"));
+    let newest = app.remind(11, "set", 120., "临时插入")?;
+    s.choose(&format!("({early})")).click("取消提醒");
+    assert_eq!(s.notice(), format!("✅ 已取消：{top}"));
+    let status = |id| app.db.reminder(id).unwrap().unwrap().status;
+    assert_eq!(
+        [early, newest, later].map(status),
+        ["cancelled", "set", "set"]
+    );
+    s.sees("临时插入");
+    // 错过的列着，看过可以拿掉；不确定的只能看。
+    let missed = app.remind(11, "missed", -60., "错过了")?;
+    app.remind(11, "uncertain", -90., "不知道")?;
+    s.click("‹ 返回")
+        .click("提醒 4")
+        .choose(&format!("({missed})"));
+    s.sees("〔错过了：到点时它不在线〕");
+    s.click("不用再列出来");
+    assert_eq!(status(missed), "cancelled");
+    s.click("‹ 返回").click("提醒 3");
+    s.sees("〔不确定发出去没有，去那边看一眼〕");
+    Ok(())
+}
+
+#[test]
+fn preferences_leave_the_same_users_other_guild_reply_in_flight() -> Test {
+    for preference in ["个人提示词", "低", "关"] {
+        let app = App::new()?;
+        app.db.switch_dm(900, 11, 1)?;
+        let mut s = app.session()?;
+        if preference == "关" {
+            s.open().click("主动私信/调整").click("低");
+            assert!(app.db.dm_reach(11)?.is_some());
+        }
+        // 同一用户在甲服归属的私信和乙服公开频道同时等待回复。
+        let message = |private| IncomingMessage {
+            message_id: if private { 901 } else { 201 },
+            channel_id: if private { 900 } else { 200 },
+            guild_id: if private { 1 } else { 2 },
+            private,
+            author_id: 11,
+            author_name: "甲".into(),
+            text: "你好".into(),
+            mentions_bot: !private,
+            ..Default::default()
+        };
+        assert!(s.e.handle_message(message(true), NOW - 5.)?);
+        assert!(s.e.handle_message(message(false), NOW - 5.)?);
+        let info = ChannelInfo {
+            bot_name: "小D".into(),
+            dm_user: Some(11),
+            dm_with: Some("甲".into()),
+            ..Default::default()
+        };
+        let Step::Request(direct) = s.e.start(900, &info, NOW)? else {
+            panic!("预期私信请求")
+        };
+        let Step::Request(public) = s.e.start(200, &ChannelInfo::default(), NOW)? else {
+            panic!("预期乙服请求")
+        };
+        s.open();
+        if preference == "个人提示词" {
+            s.click("个人提示词/写一份").submit("偏好简短回复");
+            assert_eq!(app.db.dm_prompt(11, 1)?, "偏好简短回复");
+        } else {
+            s.click("主动私信/调整").click(preference);
+            assert_eq!(app.db.dm_reach(11)?.is_some(), preference != "关");
+        }
+        let answer = Completion {
+            content: json!({"actions":[{"type":"reply","messages":["收到啦"]}]}).to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            s.e.finish(direct, Ok(answer.clone()), NOW + 1.)?,
+            Step::Idle
+        ));
+        let Step::Send(mut out) = s.e.finish(public, Ok(answer), NOW + 1.)? else {
+            panic!("修改私信偏好 {preference} 中断了乙服的回复")
+        };
+        assert!(matches!(
+            s.e.next_send(&mut out)?,
+            Some(Outgoing::Text { text, .. }) if text == "收到啦"
+        ));
+        s.e.acknowledge(&mut out, true)?;
+        assert_eq!(app.db.record_turns(200)?.len(), 2);
+        assert!(app.db.record_turns(900)?.is_empty());
+    }
+    Ok(())
+}
+
+/// 时段和档位分开改，一边改不动另一边。清空私信记录只清聊天。
+#[test]
+fn reach_hours_news_and_history_are_changed_one_at_a_time() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.db.set_dm_prompt(11, 1, "不在面板上展示的原文")?;
+    app.memory.dm_add(11, "保密", true, "user", NOW)?;
+    let mut s = app.session()?;
+    s.open().click("主动私信/调整");
+    for (name, (_, (low, high, least, most))) in ["低", "中", "高"].iter().zip(REACH_LEVELS) {
+        s.sees(&format!(
+            "{name}：{low}～{high} 小时没找它就来，一天最多 {least}～{most} 次"
+        ));
+    }
+    assert!(
+        !support::buttons(&s.screen.shown)
+            .iter()
+            .any(|b| b.1 == "改时段")
+    );
+    s.click("低").click("改时段");
+    let hours = |s: &mut Session<'_>, from: &str, until: &str| {
+        let data = support::fill(&s.screen.form, &[from, until]);
+        s.act(5, data);
+    };
+    hours(&mut s, "22", "2");
+    assert_eq!(s.notice(), "✅ 时段改成了：只在 22 点到第二天 2 点之间");
+    s.click("高");
+    let reach = app.db.dm_reach(11)?.unwrap();
+    assert_eq!(
+        (&*reach.level, reach.from_hour, reach.until_hour),
+        ("high", Some(22), Some(2))
+    );
+    s.click("改时段");
+    let chosen = |s: &Session<'_>, n: usize| {
+        let options = s.screen.form["data"]["components"][n]["component"]["options"].clone();
+        let all = options.as_array().unwrap().iter();
+        all.filter(|o| o["default"] == true)
+            .map(|o| o["value"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (chosen(&s, 0), chosen(&s, 1)),
+        (vec![json!("22")], vec![json!("2")])
+    );
+    hours(&mut s, "7", "7");
+    assert_eq!(s.notice(), "✅ 时段改成了：全天");
+    hours(&mut s, "24", "7");
+    assert!(s.notice().contains("没改"));
+    s.click("关");
+    assert!(app.db.dm_reach(11)?.is_none());
+    hours(&mut s, "7", "9");
+    assert!(s.notice().contains("主动私信还关着"));
+
+    s.click("‹ 返回").click("更新公告/关掉");
+    assert!(app.db.announce_off(11)?);
+    s.click("更新公告/打开");
+    assert!(!app.db.announce_off(11)?);
+
+    s.direct = true;
+    s.open().click("清空私信记录");
+    s.sees("长期记忆、人设卡、私信记忆和个人提示词也都还在");
+    s.now += 901.;
+    s.click("确认清空");
+    assert!(s.notice().contains("确认得太晚了"));
+    assert_eq!(s.effect, Effect::None);
+    s.click("清空私信记录").click("确认清空");
+    assert_eq!(
+        (s.notice().as_str(), s.effect),
+        ("✅ 私信聊天记录清空了", Effect::Wiped)
+    );
+    assert!(app.memory.dm_get(11, 1)?.is_some());
+    assert!(!app.db.dm_prompt(11, 1)?.is_empty());
+    assert!(!s.text().contains("不在面板上展示的原文"));
+    Ok(())
+}
+
+/// 主动私信开着却发不出去、私信用的服务器用不了了：首页直接写原因，和接下来会怎样。
+#[test]
+fn the_home_page_says_why_nothing_can_be_sent_and_what_happens_next() -> Test {
+    let app = App::new()?;
+    let mut s = app.session()?;
+    s.open().click("主动私信/调整").click("低");
+    s.sees("⚠️ 你还没私信过它，主动私信发不出来");
+    s.open().sees("⚠️ 你还没私信过它，主动私信发不出来");
+    app.db.switch_dm(900, 11, 1)?;
+    s.open();
+    assert!(!s.text().contains("⚠️"), "{}", s.text());
+    s.sees("今天私信花了 $0.0000 / $0.2");
+    s.user = 99;
+    app.db.switch_dm(901, 99, 1)?;
+    s.open().sees("今天私信花了 $0.0000，你是主人，没有上限");
+    s.user = 11;
+
+    // 原来那个服务器不在可用的里面。
+    s.guilds = Some(vec![(2, "乙服".into())]);
+    let next = "下次私信时会改用「乙服」，私信聊天记录会清空，也可以现在就自己选。";
+    s.open()
+        .sees(&format!("⚠️ 它已经不在私信原来用的那个服务器里了。{next}"));
+    s.sees("**私信用的服务器**：要换一个");
+    let place = ChannelPlace {
+        guild_id: 1,
+        name: "大厅".into(),
+        public: true,
+        ..Default::default()
+    };
+    s.e.set_place(10, place, "甲服")?;
+    s.open()
+        .sees(&format!("⚠️ 你已经不在私信原来用的「甲服」里了。{next}"));
+    s.e.settings
+        .set(Scope::Guild(1), "dm", &json!("关"))
+        .unwrap();
+    s.open()
+        .sees(&format!("⚠️ 私信原来用的「甲服」现在关掉了私信。{next}"));
+    s.sees("⚠️ 私信用的那个服务器关掉了私信，主动私信发不出来");
+    s.guilds = Some(vec![]);
+    s.open()
+        .sees("现在没有别的你和它都在、开着私信的服务器，私信暂时聊不了。");
+    // 一时查不到：不说不在了，也不催着换。
+    s.guilds = None;
+    s.open()
+        .sees("**私信用的服务器**：「甲服」\n-# 暂时查不到你还在不在那里");
+    assert!(!s.text().contains("⚠️"), "{}", s.text());
+    Ok(())
+}
+
+#[test]
+fn the_guide_lists_what_is_on_the_panel() -> Test {
+    let app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.memory.dm_add(11, "下周考试", false, "user", NOW)?;
+    support::check_guide("/ds", &app.session()?.open().screen.shown);
+    Ok(())
+}
+
+/// 私信里聊的事会在哪里被提起，面板上一直写着。
+#[test]
+fn the_home_page_always_says_where_dm_topics_may_come_up() -> Test {
+    let mut app = App::new()?;
+    app.db.switch_dm(900, 11, 1)?;
+    app.session()?
+        .open()
+        .sees("其余的在服务器里叫它时也可能被提起");
+    app.db.join_group(1, -1, NOW)?;
+    app.db.join_group(2, -1, NOW)?;
+    let mut s = app.session()?;
+    s.open().sees("组里别的服务器也可能提起私信里聊过的事");
+    assert!(!s.text().contains("由所有服务器共用"));
+    drop(s);
+    app.cfg.bot.shared_cards = true;
+    app.session()?.open().sees("你的人设卡由所有服务器共用");
+    Ok(())
+}
+
+#[test]
+fn a_plain_reply_never_pings_and_fits_one_message() {
+    let text = reply(format!("@everyone <@123> {}", "🙂".repeat(3000)));
+    let content = text["data"]["content"].as_str().unwrap();
+    assert_eq!(content.chars().count(), 2000);
+    assert_eq!(text["data"]["allowed_mentions"]["parse"], json!([]));
 }

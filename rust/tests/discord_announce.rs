@@ -121,7 +121,7 @@ fn release_drafts_name_this_version_and_respect_scope() {
         "📢 **标题 换行**\n正文"
     );
     let text = compose(&"名".repeat(500), &"文".repeat(5000), true);
-    assert!(text.ends_with("`/ds-dm 更新公告 值:关`"));
+    assert!(text.ends_with("打开 `/ds`，把「更新公告」关掉"));
     assert!(text.chars().count() <= 2000);
     assert_eq!(text.matches('名').count(), 80);
     assert_eq!(text.matches('文').count(), 1700);
@@ -199,7 +199,7 @@ async fn restricted_batch_sends_once_per_destination_no_pings_and_logs_counts() 
             allowed_mentions(false, &[])
         );
         let payload = calls[idx][1]["content"].as_str().unwrap();
-        assert_eq!(payload.contains("值:关"), idx == 3);
+        assert_eq!(payload.contains("把「更新公告」关掉"), idx == 3);
     }
     assert_eq!(db.channel_notes(150)?.len(), 1);
     assert_eq!(db.channel_notes(5011)?.len(), 1);

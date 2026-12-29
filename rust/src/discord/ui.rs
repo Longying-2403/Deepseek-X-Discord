@@ -61,16 +61,25 @@ pub fn select(id: impl Into<String>, placeholder: &str, options: Vec<Value>) -> 
     ])
 }
 
-/// 整个面板。replace 时改按钮所在的那一条，否则新发一条只有本人看得到的。
-pub fn panel(replace: bool, tone: Tone, mut blocks: Vec<Value>) -> Value {
+/// 弹窗里的下拉选单，外面套一层 [`field`]。
+pub fn pick(id: &str, placeholder: &str, options: Vec<Value>) -> Value {
+    json!({"type":3,"custom_id":id,"placeholder":placeholder,"options":options,"required":true})
+}
+
+/// 面板这条消息的内容，大家都看得到。补写、改写已经发出去的那条时直接用它。
+pub fn body(tone: Tone, mut blocks: Vec<Value>) -> Value {
     fit(&mut blocks);
-    let (kind, flags) = if replace {
-        (7, PANEL)
-    } else {
-        (4, PANEL | EPHEMERAL)
-    };
-    json!({"type":kind,"data":{"flags":flags,"allowed_mentions":allowed_mentions(false,&[]),
-        "components":[{"type":17,"accent_color":tone as u32,"components":blocks}]}})
+    json!({"flags":PANEL,"allowed_mentions":allowed_mentions(false,&[]),
+        "components":[{"type":17,"accent_color":tone as u32,"components":blocks}]})
+}
+
+/// 整个面板。replace 时改按钮所在的那一条，否则新发一条只有本人看得到的。
+pub fn panel(replace: bool, tone: Tone, blocks: Vec<Value>) -> Value {
+    let mut data = body(tone, blocks);
+    if !replace {
+        data["flags"] = (PANEL | EPHEMERAL).into();
+    }
+    json!({"type":if replace { 7 } else { 4 },"data":data})
 }
 
 /// 字数超了 Discord 会整条拒收，所以截短最长的那一段。

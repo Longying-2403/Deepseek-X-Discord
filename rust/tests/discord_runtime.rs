@@ -282,7 +282,8 @@ impl Api for Mock {
             }
             ("PUT", path) if path.ends_with("/commands") => Ok(json!([])),
             ("PUT", path) if path.contains("/reactions/") => Ok(Value::Null),
-            ("PATCH", "/webhooks/999/test-callback/messages/@original") => Ok(json!({})),
+            ("PATCH", "/webhooks/999/test-callback/messages/@original")
+            | ("POST", "/webhooks/999/test-callback") => Ok(json!({})),
             _ => panic!("意外的 Discord 调用 {method} {path}"),
         }
     }
@@ -372,10 +373,15 @@ fn dm(mid: u64) -> Value {
     m["mentions"] = json!([]);
     m
 }
+/// 小明在频道里的一次操作。不另外写做什么的话，是在 /ds 面板上把更新公告关掉。
 fn command(id: u64) -> Value {
     json!({"id":id.to_string(),"guild_id":"1","channel_id":"100","application_id":"999","token":"test-callback",
-        "member":{"user":{"id":"11","username":"小明"},"permissions":"0"},"type":2,
-        "data":{"name":"ds-dm","options":[{"type":1,"name":"更新公告","options":[{"name":"值","type":3,"value":"off"}]}]}})
+        "member":{"user":{"id":"11","username":"小明"},"permissions":"0"},"type":3,
+        "data":support::press("p8me:news:off")})
+}
+/// 「清空私信记录」问过以后点「确认清空」。
+fn wipe(at: f64) -> Value {
+    support::press(&format!("p8me:wipe-sure:{}", at as u64 + 60))
 }
 
 struct App {
@@ -583,7 +589,7 @@ async fn restricted_guild_channel_and_private_routes_do_not_call_any_service() -
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn slash_change_is_private_idempotent_and_limited_to_the_same_app() -> Test {
+async fn a_panel_is_private_and_a_repeated_click_counts_once() -> Test {
     let app = App::new()?;
     let svc = app.services();
     let mut bot = app.online(&svc, policy()).await?;
@@ -592,16 +598,21 @@ async fn slash_change_is_private_idempotent_and_limited_to_the_same_app() -> Tes
     bot.event(event("INTERACTION_CREATE", other), app.at)
         .await?;
     assert!(!app.db.announce_off(11)?);
-    for _ in 0..2 {
-        bot.event(event("INTERACTION_CREATE", command(602)), app.at)
-            .await?;
+    let mut open = command(603);
+    open["type"] = 2.into();
+    open["data"] = json!({"name":"ds"});
+    for ask in [open, command(602), command(602)] {
+        bot.event(event("INTERACTION_CREATE", ask), app.at).await?;
     }
     assert!(app.db.announce_off(11)?);
-    let out = app.mock.sent("/interactions/602/test-callback/callback");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0]["type"], 4);
-    assert_eq!(out[0]["data"]["flags"], 64);
-    assert_eq!(out[0]["data"]["allowed_mentions"]["parse"], json!([]));
+    // 打开的面板只有他看得到，点了以后换掉的还是那一条。
+    for (iid, kind) in [(603, 4), (602, 7)] {
+        let path = format!("/interactions/{iid}/test-callback/callback");
+        let out = app.mock.sent(&path);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["type"], kind);
+        support::check(&out[0]);
+    }
     assert!(
         app.mock
             .sent("/interactions/601/test-callback/callback")
@@ -721,7 +732,7 @@ async fn direct_message_waits_for_typing_then_sends_without_a_quote() -> Test {
 #[tokio::test(flavor = "current_thread")]
 async fn sync_never_exposes_owner_commands_globally_or_outside_allowed_guilds() -> Test {
     let mock = Mock::default();
-    sync_commands(&mock, &policy(), false).await?;
+    sync_commands(&mock, &policy()).await?;
     let calls = mock.calls.borrow();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0][1], "/applications/999/commands");
@@ -1024,21 +1035,29 @@ async fn owner_announcement_requires_confirmation_and_restricts_delivery_to_enab
             .sent(&format!("/interactions/{id}/test-callback/callback"))[0]
             .clone()
     };
-    let start = json!({"name":"dsowner","options":[{"type":1,"name":"公告","options":[{"type":3,"name":"范围","value":"all"}]}]});
-    bot.event(action(610, 2, 77, start), app.at).await?;
+    // 从面板上一路点过来：发公告、都发、写好、确认。
+    let open = support::press("p8owner:all:news");
+    bot.event(action(609, 3, 77, open), app.at).await?;
+    let page = response(609);
+    support::check(&page);
+    let all = support::button(&page, "都发")["custom_id"]
+        .as_str()
+        .unwrap();
+    bot.event(action(610, 3, 77, support::press(all)), app.at)
+        .await?;
     let modal = response(610);
     assert_eq!(modal["type"], 9);
-    let compose = json!({"custom_id":modal["data"]["custom_id"],"components":[
-        {"type":18,"component":{"type":4,"custom_id":"title","value":"测试公告"}},
-        {"type":18,"component":{"type":4,"custom_id":"body","value":"请勿提醒 @everyone"}}
-    ]});
+    support::check(&modal);
+    let compose = support::fill(&modal, &["测试公告", "请勿提醒 @everyone"]);
     bot.event(action(611, 5, 77, compose), app.at + 1.).await?;
     let preview = response(611);
-    assert_eq!(preview["data"]["flags"], 64);
-    let text = preview["data"]["content"].as_str().unwrap();
+    support::check(&preview);
+    assert_eq!(preview["type"], 7);
+    let text = support::text(&preview);
     assert!(text.contains("<#100>") && !text.contains("<#201>"));
-    assert!(preview["data"]["embeds"].to_string().contains("请勿提醒"));
-    let send = json!({"custom_id":preview["data"]["components"][0]["components"][0]["custom_id"]});
+    assert!(text.contains("请勿提醒"));
+    let send = support::button(&preview, "确认发送")["custom_id"].as_str();
+    let send = support::press(send.unwrap());
     bot.event(action(612, 3, 11, send.clone()), app.at + 2.)
         .await?;
     bot.drain().await?;
@@ -1046,6 +1065,18 @@ async fn owner_announcement_requires_confirmation_and_restricts_delivery_to_enab
     bot.event(action(613, 3, 77, send.clone()), app.at + 3.)
         .await?;
     bot.drain().await?;
+    // 办完以后写在同一个面板上，回到面板的按钮还在。
+    let result = app
+        .mock
+        .calls
+        .borrow()
+        .iter()
+        .rfind(|c| c[0] == "PATCH")
+        .unwrap()[2]
+        .clone();
+    let result = json!({"type":7,"data":result});
+    support::check(&result);
+    support::button(&result, "‹ 返回");
     bot.event(action(614, 3, 77, send), app.at + 4.).await?;
     bot.drain().await?;
     let out = app.mock.sent("/channels/100/messages");

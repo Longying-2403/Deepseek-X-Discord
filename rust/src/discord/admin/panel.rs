@@ -1,56 +1,25 @@
 //! /dsadmin 的面板：首页、改一项、人设、公告频道、详细状态，还有清空前的确认。
 //! 按钮的编号写全了要做什么，Bot 重启以后照样能用。点的时候重新核对权限、范围和目标。
-use super::{Context, Kind, Level, Room, Scope, id, lists, rows, show, status};
+use super::{Context, Kind, Level, Room, Scope, id, rows, show, status};
 use crate::{
-    config::{self, LEVEL_LABELS, PRESETS, Spec, check_range, format_value},
+    config::{self, PRESETS, Spec, check_range},
     discord::{
         naming::safe,
-        ui::{self, Style},
+        pages::{self, Click, head, line, tag},
+        ui::{self, Style, Tone},
     },
     engine::{Engine, persona},
     prompts::{DEFAULT_PERSONA, clean_persona},
-    textutil::{discord_safe, one_line, split_for_discord},
+    textutil::{discord_safe, one_line},
 };
 use rusqlite::Result;
 use serde_json::{Value, json};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(super) const PREFIX: &str = "p8admin:";
-/// 详细状态、哪里会回应一页最多几个字。整个面板最多 4000 个字，标题和提示也算在里面。
-const PAGE_CHARS: usize = 3500;
-
-/// 一次点击。编号写成 p8admin:<范围>:<做什么>:<参数…>
-pub(super) struct Click<'a> {
-    pub code: &'a str,
-    pub verb: &'a str,
-    args: Vec<&'a str>,
-}
-
-impl<'a> Click<'a> {
-    pub fn parse(custom_id: &'a str) -> Option<Self> {
-        let mut parts = custom_id.strip_prefix(PREFIX)?.split(':');
-        Some(Self {
-            code: parts.next()?,
-            verb: parts.next()?,
-            args: parts.collect(),
-        })
-    }
-
-    pub fn arg(&self, index: usize) -> &'a str {
-        self.args.get(index).copied().unwrap_or("")
-    }
-
-    /// 不是数字就当成 0。页数超过了，显示时会退回最后一页。
-    pub fn number(&self, index: usize) -> usize {
-        self.arg(index).parse().unwrap_or(0)
-    }
-}
-
-/// 名字和内容不放进按钮编号，只放指纹。对不上就是点之前已经变了。
-pub(super) fn tag(text: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+/// 编号写成 p8admin:<范围>:<做什么>:<参数…>
+pub(super) fn click(custom_id: &str) -> Option<(&str, Click<'_>)> {
+    let (code, what) = custom_id.strip_prefix(PREFIX)?.split_once(':')?;
+    Some((code, Click::of(what)))
 }
 
 fn code(scope: Scope) -> String {
@@ -100,7 +69,7 @@ impl At<'_> {
     }
 
     pub fn back(&self) -> Value {
-        self.button("home", "‹ 返回", Style::Plain)
+        pages::back(&self.prefix())
     }
 
     /// 有几项不管选了哪个范围，都只有一个地方能设。
@@ -191,20 +160,6 @@ impl At<'_> {
     fn fixed(&self, key: &str) -> bool {
         matches!(key, "dm" | "dm_memory" | "cross_server" | "bubble")
     }
-}
-
-/// 标题下面那一行写刚改了什么，没改过就写提示。位置固定，点完按钮下面不会跟着跳。
-pub(super) fn head(title: &str, notice: &str, hint: &str) -> Value {
-    ui::text(match (notice, hint) {
-        ("", "") => format!("### {title}"),
-        ("", hint) => format!("### {title}\n-# {hint}"),
-        (notice, _) => format!("### {title}\n{notice}"),
-    })
-}
-
-/// 首页的一行：现在是什么，下面灰色小字写它管什么、是哪一级定的。
-fn line(name: &str, now: &str, about: &str, button: Value) -> Value {
-    ui::line(format!("**{name}**：{now}\n-# {about}"), button)
 }
 
 pub(super) fn home(
@@ -403,33 +358,27 @@ pub(super) fn item(
         blocks.push(at.scopes(&format!("at:{key}")));
     }
 
-    let mark = |chosen| if chosen { Style::Main } else { Style::Plain };
-    let put = |value: &str, name: &str, chosen: bool| {
-        at.button(&format!("put:{key}:{value}"), name, mark(chosen))
+    // 冒泡只有频道这一级，没设过就是关。
+    let (own, last) = if key == "bubble" {
+        (own.or_else(|| Some(json!("off"))), None)
+    } else {
+        (own, Some(inherit(e, at.room, target, spec)))
     };
-    let mut buttons = match spec.kind {
-        _ if key == "bubble" => {
-            let now = config::level_of(own.as_ref().unwrap_or(&json!("off"))).unwrap_or("off");
-            LEVEL_LABELS
-                .iter()
-                .map(|&(code, name)| put(code, name, code == now))
-                .collect()
-        }
-        Kind::Bool(_) => vec![
-            put("on", "开", own == Some(json!(true))),
-            put("off", "关", own == Some(json!(false))),
-        ],
-        Kind::Int(..) => vec![at.button(&format!("ask:{key}"), "填个数字", mark(own.is_some()))],
-        _ => vec![at.button(&format!("ask:{key}"), "修改", mark(own.is_some()))],
-    };
-    if key != "bubble" {
-        buttons.push(put("-", &inherit(e, at.room, target, spec), own.is_none()));
-    }
-    blocks.push(ui::row(buttons));
+    blocks.push(pages::values(
+        &at.prefix(),
+        spec,
+        own.as_ref(),
+        last.as_deref(),
+    ));
     if key == "proactive" {
         let now = status::preset(e, level);
         let pick = |(n, &(name, ..)): (usize, &(&str, usize, bool))| {
-            at.button(&format!("pace:{n}"), name, mark(name == now))
+            let mark = if name == now {
+                Style::Main
+            } else {
+                Style::Plain
+            };
+            at.button(&format!("pace:{n}"), name, mark)
         };
         blocks.push(ui::row(PRESETS.iter().enumerate().map(pick).collect()));
     }
@@ -450,38 +399,10 @@ fn inherit(e: &Engine<'_>, room: Room, target: Scope, spec: &Spec) -> String {
 
 /// 弹出来填数字、填别名的框。
 pub(super) fn ask(at: &At<'_>, e: &Engine<'_>, key: &str) -> Option<Value> {
-    let spec = super::admin_spec(key)?;
+    let spec = super::admin_spec(key).filter(|s| s.key != "persona")?;
     let target = at.target(key);
     let now = e.settings.get(key, at.level(target));
-    let (label, about, input) = match spec.kind {
-        Kind::Int(_, low, high) => (
-            format!("填 {low}～{high} 的整数"),
-            spec.help,
-            ui::input(
-                "text",
-                &now.map_or_else(String::new, |v| format_value(spec, v)),
-                10,
-                true,
-            ),
-        ),
-        Kind::Text(..) if key == "aliases" => (
-            "别名".into(),
-            "消息里出现这些名字也算叫它。用逗号分隔，例如：DS,小D",
-            ui::input(
-                "text",
-                now.and_then(Value::as_str).unwrap_or(""),
-                300,
-                false,
-            ),
-        ),
-        _ => return None,
-    };
-    let title = format!("{} · {}", spec.label, super::label(target));
-    Some(ui::form(
-        at.id(&format!("fill:{key}")),
-        &title,
-        vec![ui::field(&label, about, input)],
-    ))
+    pages::fill(&at.prefix(), spec, now, super::label(target))
 }
 
 /// 现在用的是谁的人设，以及每一级的修改按钮。
@@ -594,32 +515,9 @@ pub(super) fn news(at: &At<'_>, ctx: &Context<'_>, notice: &str) -> Result<Vec<V
     ])
 }
 
-/// 只有字的一页：详细状态、哪里会回应。
-pub(super) fn reading(at: &At<'_>, verb: &str, title: &str, text: &str, page: usize) -> Vec<Value> {
-    let pages = split_for_discord(text, PAGE_CHARS);
-    let page = page.min(pages.len().saturating_sub(1));
-    let mut buttons = vec![at.back()];
-    buttons.extend(lists::turn(&at.prefix(), verb, page, pages.len()));
-    buttons.push(at.button(&format!("{verb}:{page}:again"), "刷新", Style::Plain));
-    vec![
-        head(title, "", ""),
-        lists::numbered(
-            pages.get(page).map_or("（没有内容）", String::as_str),
-            page,
-            pages.len(),
-        ),
-        ui::row(buttons),
-    ]
-}
-
 /// 清空以前再问一次。back 是不清空时回到哪里。
-pub(super) fn confirm(at: &At<'_>, title: &str, text: &str, sure: &str, back: &str) -> Vec<Value> {
-    vec![
-        head(title, "", ""),
-        ui::text(text),
-        ui::row(vec![
-            at.button(back, "‹ 不清空，返回", Style::Plain),
-            at.button(sure, "确认清空", Style::Danger),
-        ]),
-    ]
+pub(super) fn confirm(at: &At<'_>, title: &str, text: &str, sure: &str, back: &str) -> Value {
+    let (back, sure) = (at.id(back), at.id(sure));
+    let blocks = pages::confirm(title, text, (&back, "‹ 不清空，返回"), (&sure, "确认清空"));
+    ui::panel(true, Tone::Danger, blocks)
 }

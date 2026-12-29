@@ -68,7 +68,7 @@ YAML
 
    不要执行 `--init-data`，那是给全新安装用的。同一个 bot 账号和同一份 `data/`，不能新旧两版一起跑。
 
-看到 `已登录` 以后，用 `/dsadmin`、`/ds-dm 状态` 看看设置和记忆在不在。以前用 `python -m dsbot` 跑的检查，现在是 `docker compose run --rm --no-deps dsbot --check`；`--test-search`、`--test-link`、`--test-image` 没有了，在 Discord 里叫它搜一次、打开一个链接、找一张图就能确认。
+看到 `已登录` 以后，用 `/dsadmin`、`/ds` 看看设置和记忆在不在。以前用 `python -m dsbot` 跑的检查，现在是 `docker compose run --rm --no-deps dsbot --check`；`--test-search`、`--test-link`、`--test-image` 没有了，在 Discord 里叫它搜一次、打开一个链接、找一张图就能确认。
 
 **想换回 Python 版**：停下新版，到第 1 步另存的那份文件夹里 `docker compose up -d --build`。那份里的数据停在升级之前，要保留升级以后的聊天，就把新版的 `data/` 复制过去再启动；3.0.7 试过能直接用，更早的版本没有试过。
 

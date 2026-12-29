@@ -1,4 +1,4 @@
-//! 从队列里删歌、清空，/ds-music 删除 输入时列出来的歌，和模型一轮里写的几个动作。
+//! 从队列里删歌、清空，播放面板上列出来的歌，和模型一轮里写的几个动作。
 use super::*;
 use crate::music::queue::Round;
 
@@ -33,8 +33,8 @@ impl Rig {
             .play(&asker(GUILD, 11), query, Some(round))
             .await
     }
-    fn choices(&self, typed: &str) -> Vec<(String, String)> {
-        self.player.choices(GUILD, typed)
+    fn board(&self) -> Board {
+        self.player.board(GUILD)
     }
 }
 fn said_by(name: &str, title: &str) -> String {
@@ -400,29 +400,36 @@ fn clearing_keeps_the_current_song() {
     });
 }
 
+/// 播放面板上写的和能选的，跟着队列走。
 #[test]
-fn choices_follow_the_queue() {
+fn the_board_follows_the_queue() {
     let row = |text: &str, id: u32| (text.to_owned(), format!("id:{id}"));
     run(async |r| {
-        assert!(r.choices("").is_empty());
+        let empty = Board {
+            text: r.queue(),
+            ..Board::default()
+        };
+        assert_eq!(r.board(), empty);
         r.queue_up(&[("晴天", 11), ("稻香", 12), ("【首发】七里香", 11)])
             .await;
-        let rows = [
-            row("正在放：晴天（阿明 点的）", 1),
-            row("1. 稻香（小雨 点的）", 2),
-            row("2. 【首发】七里香（阿明 点的）", 3),
-        ];
-        assert_eq!(r.choices(""), rows);
-        for typed in ["2", "#2", "第2", "最后一首", "首发", "七里"] {
-            assert_eq!(r.choices(typed), rows[2..], "{typed}");
-        }
-        for typed in ["稻", "小雨"] {
-            assert_eq!(r.choices(typed), rows[1..2], "{typed}");
-        }
-        for typed in ["不存在", "2 3"] {
-            assert!(r.choices(typed).is_empty(), "{typed}");
-        }
-        r.finish().await; // 选好之后队列往前走了一首
+        let mut now = Board {
+            place: Some(format!("语音{VOICE}")),
+            playing: true,
+            paused: false,
+            queued: 2,
+            text: r.queue(),
+            songs: vec![
+                row("正在放：晴天（阿明 点的）", 1),
+                row("1. 稻香（小雨 点的）", 2),
+                row("2. 【首发】七里香（阿明 点的）", 3),
+            ],
+        };
+        assert_eq!(r.board(), now);
+        r.player.pause(GUILD, 11);
+        (now.paused, now.text) = (true, r.queue());
+        assert_eq!(r.board(), now);
+        r.player.resume(GUILD, 11);
+        r.finish().await; // 看过之后队列往前走了一首
         let out = r.remove(12, &["id:3"]);
         let deleted = said_by("阿明", "【首发】七里香");
         assert_eq!(out, format!("从队列里删掉了{deleted}，后面没有排着的歌了"));
@@ -439,13 +446,31 @@ fn choices_follow_the_queue() {
         let long = "很长的标题".repeat(40);
         let titles: Vec<_> = (0..31).map(|_| &*long).collect();
         r.mine(&titles).await;
-        let rows = r.choices("");
-        assert_eq!(rows.len(), 25);
+        let songs = r.board().songs;
+        assert_eq!(songs.len(), 25);
         assert!(
-            rows.iter()
+            songs
+                .iter()
                 .all(|(name, value)| name.chars().count() <= 100 && !value.is_empty())
         );
         assert!(r.queue().ends_with("\n……后面还有 15 首"));
+    });
+}
+
+/// “点错了，删掉”删的是刚点上的那首。放完了、删掉了就没有这个按钮。
+#[test]
+fn the_song_just_added_can_be_taken_back() {
+    run(async |r| {
+        let mut round = r.player.round(GUILD);
+        assert_eq!(r.player.added(GUILD, &round), None);
+        for (n, url) in r.songs(1, 2).iter().enumerate() {
+            r.play_in(&mut round, url).await;
+            let added = r.player.added(GUILD, &round);
+            assert_eq!(added, Some(format!("id:{}", n + 1)));
+        }
+        r.remove(11, &["id:2"]);
+        assert_eq!(r.player.added(GUILD, &round), None);
+        assert_eq!(r.current(), "歌0");
     });
 }
 

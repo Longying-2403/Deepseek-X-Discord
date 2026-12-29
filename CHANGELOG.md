@@ -8,7 +8,17 @@
 
 **改动**
 
-- **`/dsadmin` 变成一个面板**：以前打 `/` 会列出 23 条 `/dsadmin …`，要记住参数名。现在只有一条，打开就看得到这个频道现在的设置，点按钮、选单就能改。原来的功能都在：范围（本频道、本类别、全服务器）、所有参数、人设、长期记忆、表情包、兴趣、提醒、公告频道、状态和清空记忆。
+- **指令从 51 条减到 4 条**：以前输入 `/` 会列出一长串，还要记住参数名。现在每种身份只有一条，打开就看得到现在的设置，点按钮、选选单就能改。原来的功能都在：
+
+  | 现在 | 谁能用 | 以前的 |
+  | --- | --- | --- |
+  | `/ds` | 所有人 | `/ds-rp`、`/ds-dm …`：人设卡、私信设置、私信记忆、提醒 |
+  | `/ds-music` | 所有人 | `/ds-music …`：填歌名就点一首，不填就打开播放面板 |
+  | `/dsadmin` | 管理员 | 23 条 `/dsadmin …` |
+  | `/dsowner` | bot 主人 | `/dsowner …`：花费、参数、公告、服务器组、连通频道 |
+
+  更新以后还看到旧的那一串，按 Ctrl+R 刷新 Discord（手机上把 App 完全关掉再打开）。
+- **播放面板大家都能点**：正在放什么、后面排着什么都写在上面，和它在同一个语音频道的人都可以暂停、切歌、删歌，谁点了什么也写着。
 
 **修复**
 
@@ -19,7 +29,17 @@
 
 **Changed**
 
-- **`/dsadmin` is now a panel**: typing `/` used to list 23 `/dsadmin …` commands with option names to remember. There is one now. It opens on this channel's current settings, and buttons and menus change them. Everything is still there: the scope (channel, category or whole server), all settings, persona, long-term memory, memes, interests, reminders, the announcement channel, status and clearing the memory.
+- **4 commands instead of 51**: typing `/` used to show a long list with option names to remember. Each role now has one command. It opens a panel with the current settings, and buttons and menus change them. Everything is still there:
+
+  | Now | For | Before |
+  | --- | --- | --- |
+  | `/ds` | everyone | `/ds-rp`, `/ds-dm …`: persona card, DM settings, DM memories, reminders |
+  | `/ds-music` | everyone | `/ds-music …`: with a song name it queues the song, without one it opens the player |
+  | `/dsadmin` | server admins | 23 `/dsadmin …` commands |
+  | `/dsowner` | the bot's owner | `/dsowner …`: costs, settings, announcements, server groups, linked channels |
+
+  If the old list is still there after updating, press Ctrl+R in Discord (on a phone, close the app completely and open it again).
+- **Everyone can use the player**: it shows what is playing and what comes next. Anyone in the bot's voice channel can pause, skip or remove songs, and it says who did what.
 
 **Fixed**
 

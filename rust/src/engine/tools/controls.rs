@@ -242,7 +242,7 @@ pub(super) async fn execute(r: &Round, actions: &[Action], sections: &mut Vec<St
                 r.lease.batch.settled.set(true);
                 r.lease.batch.handled.borrow_mut().extend(orders);
             }
-            let (texts, _) = v.request(room.guild, room.id, &music, true).await;
+            let texts = v.request(room.guild, room.id, &music).await;
             sections.extend(texts.iter().map(|text| result(text)));
         } else {
             sections.push(p::MUSIC_OFF.into());

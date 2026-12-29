@@ -30,9 +30,10 @@ pub(super) fn groups(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Resu
     let all = ctx.db.groups()?;
     let mut lines = Vec::new();
     if all.is_empty() {
-        lines.push(format!("还没有服务器组（Beta 功能）。用 `/dsowner 服务器组 连起来 服务器:… 连到:…` 把两个服务器连起来：之后它们共用{what}，开了记忆共享的频道能互相翻记录。"));
+        lines.push(format!(
+            "还没有。把两个服务器连起来以后，它们共用{what}，开了记忆共享的频道能互相翻记录。"
+        ));
     } else {
-        lines.push("**服务器组**（Beta）".to_owned());
         for (group, members) in all {
             let notes = e.memory.map_or(Ok(0), |m| m.count(group))?;
             let counts = if shared {
@@ -44,9 +45,7 @@ pub(super) fn groups(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Resu
             let names = guild_list(guilds, &members);
             lines.push(format!("{}：{names} · {counts}", group_name(group)));
         }
-        lines.push(format!(
-            "退出用 `/dsowner 服务器组 退出 服务器:…`（那个服务器会带走一份组里的{what}）。"
-        ));
+        lines.push(format!("-# 退出的服务器会带走一份组里的{what}"));
     }
     if shared {
         lines.push("人设卡是所有服务器共用的（config.toml 里 [bot] shared_cards = true）：连组、退组都不动人设卡。".into());
@@ -65,9 +64,9 @@ pub(super) fn groups(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Resu
 pub(super) fn syncs(ctx: &Context<'_>, guilds: &Guilds) -> Result<String> {
     let all = ctx.db.syncs()?;
     if all.is_empty() {
-        return Ok("还没有连通的频道（Beta 功能）。用 `/dsowner chatsync 连通 频道:… 连到:…` 把两个频道连通：之后它们共用一份聊天记录，在哪个频道叫它都知道别的频道在聊什么（它在哪个频道就只在那里说话）。".into());
+        return Ok("还没有。把两个频道连通以后，它们共用一份聊天记录：在哪个频道叫它，它都知道别的频道在聊什么（它在哪个频道就只在那里说话）。".into());
     }
-    let mut lines = vec!["**连通的频道**（Beta）".to_owned()];
+    let mut lines = Vec::new();
     for (sync, members) in all {
         let mut names = Vec::new();
         for cid in members {
@@ -79,7 +78,7 @@ pub(super) fn syncs(ctx: &Context<'_>, guilds: &Guilds) -> Result<String> {
         }
         lines.push(format!("连通{}：{}", group_name(sync), names.join("、")));
     }
-    lines.push("加一个频道进去：`/dsowner chatsync 连通 频道:… 连到:（组里的任意一个）`；断开：`/dsowner chatsync 断开 频道:…`。".into());
+    lines.push("-# 要加一个频道进去：点「连通频道」，先选新的那个，再选组里的任意一个".into());
     Ok(lines.join("\n"))
 }
 
@@ -124,10 +123,10 @@ pub(super) fn join(plan: &LinkPlan, cfg: &AppConfig, guilds: &Guilds) -> String 
     }
     let both = plan.cards_kept.saturating_sub(plan.cards_deleted);
     if both > 0 {
-        lines.push(format!("- 有 {both} 个人两边都有人设卡：用{winner}那张，{joining}那张存成旧版本。本人用 `/ds-rp 操作:改回上一版` 能换成{joining}那张，原来那张会存成旧版本，再改回上一版就换回去。"));
+        lines.push(format!("- 有 {both} 个人两边都有人设卡：用{winner}那张，{joining}那张存成旧版本。本人打开 `/ds`，在「我的人设卡」里点「改回上一版」，就换成{joining}那张，原来那张会存成旧版本，再改回上一版就换回去。"));
     }
     if plan.cards_deleted > 0 {
-        lines.push(format!("- 有 {} 个人在{winner}那边删掉了卡（删得比{joining}那张新）：{joining}那张只存成旧版本，不顶上去；本人想要的话用 `/ds-rp 操作:改回上一版` 拿回来。", plan.cards_deleted));
+        lines.push(format!("- 有 {} 个人在{winner}那边删掉了卡（删得比{joining}那张新）：{joining}那张只存成旧版本，不顶上去；本人想要的话打开 `/ds`，在「我的人设卡」里点「改回上一版」拿回来。", plan.cards_deleted));
     }
     lines.push("- 设置、预算、人设还是各管各的。组里每个服务器的人都可能间接知道别的服务器的事，最好先跟大家说一声。".into());
     lines.push(format!(

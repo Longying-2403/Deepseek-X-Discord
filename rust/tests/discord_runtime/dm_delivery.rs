@@ -75,9 +75,7 @@ async fn switching_home_during_delivery_check_cancels_the_old_reply() -> Test {
     let mut bot = app.online(&svc, policy()).await?;
     pause_before_send(&app, &mut bot, 0).await?;
     let mut cmd = command(888);
-    cmd["data"]["options"] = json!([{
-        "name":"服务器", "type":1, "options":[{"name":"服务器","type":3,"value":"2"}]
-    }]);
+    cmd["data"] = support::press("p8me:dm-sure:2");
     bot.event(event("INTERACTION_CREATE", cmd), now()).await?;
     assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
     app.mock.paused.release.notify_one();
@@ -126,16 +124,13 @@ async fn deleting_the_dm_during_second_check_stops_later_segments() -> Test {
 /// 正在发的时候本人改了自己的私信设置：写好的两条照样发完，也不会再问一次模型。
 #[tokio::test(flavor = "current_thread")]
 async fn changing_personal_settings_does_not_cut_a_reply_short() -> Test {
-    for options in [
-        json!([{"name":"主动","type":1,"options":[{"name":"档位","type":3,"value":"low"}]}]),
-        json!([{"name":"主动","type":1,"options":[{"name":"档位","type":3,"value":"off"}]}]),
-    ] {
+    for level in ["low", "off"] {
         let app = private_chat()?;
         let svc = app.services();
         let mut bot = app.online(&svc, policy()).await?;
         pause_before_send(&app, &mut bot, 1).await?;
         let mut cmd = command(889);
-        cmd["data"]["options"] = options;
+        cmd["data"] = support::press(&format!("p8me:reach-set:{level}"));
         bot.event(event("INTERACTION_CREATE", cmd), now()).await?;
         app.mock.paused.release.notify_one();
         bot.drain().await?;

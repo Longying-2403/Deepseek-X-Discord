@@ -12,10 +12,12 @@ use dsbot::{
     store::{CardStore, MemoryStore, Store, reminders::Reminder, usage::UsageRecord},
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
+#[path = "panel/session.rs"]
+mod session;
 #[path = "panel/support.rs"]
 mod support;
+use session::{Panel, Screen};
 
 const NOW: f64 = 1_790_000_000.;
 type Test = rusqlite::Result<()>;
@@ -38,9 +40,7 @@ struct Session<'a> {
     now: f64,
     id: u64,
     channel: &'static str,
-    /// 现在看到的面板，和刚弹出来的框。
-    shown: Value,
-    form: Value,
+    screen: Screen,
 }
 
 impl App {
@@ -75,8 +75,7 @@ impl App {
             now: NOW,
             id: 100,
             channel: "10",
-            shown: Value::Null,
-            form: Value::Null,
+            screen: Screen::default(),
         })
     }
 
@@ -128,7 +127,7 @@ impl Session<'_> {
             db: &self.app.db,
             cfg: &self.app.cfg,
             owner: None,
-            guilds: &[],
+            guilds: None,
             now: self.now,
         };
         let input = AdminInput {
@@ -145,59 +144,23 @@ impl Session<'_> {
         out
     }
 
-    fn act(&mut self, kind: u64, data: Value) -> &mut Self {
-        let event = self.event(kind, data);
-        let out = self.run(event);
-        assert!(out["data"]["content"].is_null(), "没有回到面板：{out}");
-        if out["type"] == 9 {
-            self.form = out;
-        } else {
-            self.shown = out;
-        }
-        self
-    }
-
     fn open(&mut self) -> &mut Self {
         self.act(2, json!({"name":"dsadmin"}));
-        assert_eq!(self.shown["type"], 4);
+        assert_eq!(self.screen.shown["type"], 4);
         self
     }
+}
 
-    fn click(&mut self, name: &str) -> &mut Self {
-        let button = support::button(&self.shown, name);
-        assert_ne!(button["disabled"], true, "「{name}」点不了");
-        let data = support::press(button["custom_id"].as_str().unwrap());
-        self.act(3, data)
+impl Panel for Session<'_> {
+    fn screen(&self) -> &Screen {
+        &self.screen
     }
-
-    fn choose(&mut self, label: &str) -> &mut Self {
-        let (id, value) = support::option(&self.shown, label);
-        let data = support::pick(id, value);
-        self.act(3, data)
+    fn screen_mut(&mut self) -> &mut Screen {
+        &mut self.screen
     }
-
-    fn submit(&mut self, text: &str) -> &mut Self {
-        let data = support::fill(&self.form, &[text]);
-        self.act(5, data)
-    }
-
-    fn text(&self) -> String {
-        support::text(&self.shown)
-    }
-
-    /// 首页或单项页上，标题下面那几句“刚改了什么”。
-    fn notice(&self) -> String {
-        let parts = self.shown["data"]["components"][0]["components"][0]["content"].clone();
-        let (_, notice) = parts.as_str().unwrap().split_once('\n').unwrap();
-        notice.to_owned()
-    }
-
-    fn sees(&self, part: &str) {
-        assert!(
-            self.text().contains(part),
-            "缺少「{part}」：\n{}",
-            self.text()
-        );
+    fn send(&mut self, kind: u64, data: Value) -> Value {
+        let event = self.event(kind, data);
+        self.run(event)
     }
 }
 
@@ -206,7 +169,7 @@ fn outsiders_and_forged_buttons_change_nothing() -> Test {
     let app = App::new()?;
     let mut s = app.session()?;
     s.open();
-    let on = support::button(&s.shown, "允许回应/关掉")["custom_id"].clone();
+    let on = support::button(&s.screen.shown, "允许回应/关掉")["custom_id"].clone();
     let press = s.event(3, support::press(on.as_str().unwrap()));
 
     // 没有管理权限的，在解析那一步就挡住。
@@ -285,31 +248,12 @@ fn every_button_and_option_answers_within_discords_limits() -> Test {
     neighbour(&mut s)?;
     s.open();
 
-    let mut seen = HashSet::new();
-    let mut todo = everything(&s.shown);
-    let mut views = HashSet::new();
-    while let Some(data) = todo.pop() {
-        let id = data["custom_id"].as_str().unwrap().to_owned();
-        // 存图、删图要排队在后台做，在 discord_runtime 里测。
-        if id.contains(":img-del:") || !seen.insert(data.to_string()) {
-            continue;
-        }
-        let event = s.event(3, data);
-        let out = s.run(event);
-        assert!(out["data"]["content"].is_null(), "{id} → {out}");
-        views.insert(id.split(':').nth(2).unwrap().to_owned());
-        if out["type"] == 9 {
-            if out["data"]["components"][0]["component"]["type"] == 4 {
-                for text in ["7", ""] {
-                    let event = s.event(5, support::fill(&out, &[text]));
-                    let after = s.run(event);
-                    assert!(after["data"]["content"].is_null(), "{id} → {after}");
-                }
-            }
-        } else {
-            todo.extend(everything(&out));
-        }
-    }
+    // 存图、删图要排队在后台做，在 discord_runtime 里测。
+    let pressed = s.crawl(|id| id.contains(":img-del:"));
+    let views: Vec<_> = pressed
+        .iter()
+        .map(|id| id.split(':').nth(2).unwrap())
+        .collect();
     for view in [
         "home",
         "go",
@@ -344,9 +288,9 @@ fn every_button_and_option_answers_within_discords_limits() -> Test {
         "wipe",
         "sure",
     ] {
-        assert!(views.contains(view), "没有点到 {view}");
+        assert!(views.contains(&view), "没有点到 {view}");
     }
-    assert!(seen.len() > 500, "{}", seen.len());
+    assert!(pressed.len() > 300, "{}", pressed.len());
     Ok(())
 }
 
@@ -356,7 +300,7 @@ fn the_menu_lists_every_admin_setting_with_its_current_value() -> Test {
     let app = App::new()?;
     let mut s = app.session()?;
     s.open();
-    let home = s.shown.clone();
+    let home = s.screen.shown.clone();
     for spec in SPECS {
         let found: Vec<_> = support::options(&home)
             .into_iter()
@@ -374,7 +318,7 @@ fn the_menu_lists_every_admin_setting_with_its_current_value() -> Test {
             label.starts_with(spec.label) && label.contains('：'),
             "{label}"
         );
-        s.shown = home.clone();
+        s.screen.shown = home.clone();
         s.choose(label);
         if spec.key == "persona" {
             s.sees("写它是谁、什么性格");
@@ -385,12 +329,12 @@ fn the_menu_lists_every_admin_setting_with_its_current_value() -> Test {
         }
     }
     let labels = |s: &Session<'_>| {
-        (support::options(&s.shown).iter())
+        (support::options(&s.screen.shown).iter())
             .map(|(_, o)| o["label"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
     let has = |labels: &[String], name: &str| labels.iter().any(|l| l == name);
-    s.shown = home;
+    s.screen.shown = home;
     assert!(has(&labels(&s), "私信（全服务器）：开"));
     assert!(has(&labels(&s), "冒泡：关"));
     s.choose("改动的范围：全服务器");
@@ -440,7 +384,10 @@ fn settings_use_real_thread_ancestry_and_fixed_scopes() -> Test {
         .click("关");
     assert_eq!(s.e.settings.overrides(Scope::Channel(10))["bubble"], "low");
     assert_eq!(s.e.settings.overrides(Scope::Guild(1))["dm_memory"], false);
-    assert!(support::options(&s.shown).is_empty(), "固定的范围不用选");
+    assert!(
+        support::options(&s.screen.shown).is_empty(),
+        "固定的范围不用选"
+    );
     s.click("默认（开）");
     assert!(s.e.settings.overrides(Scope::Guild(1)).is_empty());
 
@@ -505,7 +452,7 @@ fn changes_say_which_level_and_warn_when_nothing_will_happen() -> Test {
         "✅ 本频道：「主动发言」改成了「开」\n⚠️ 但这个频道没开「允许回应」，它不会说话。"
     );
     // 蓝色的是现在设着的那个。
-    let style = |s: &Session<'_>, name| support::button(&s.shown, name)["style"].clone();
+    let style = |s: &Session<'_>, name| support::button(&s.screen.shown, name)["style"].clone();
     assert_eq!((style(&s, "开"), style(&s, "关")), (json!(1), json!(2)));
     s.open().choose("改动的范围：本类别").click("主动发言/调整");
     s.sees("现在：**关**（默认）");
@@ -542,7 +489,7 @@ fn changes_say_which_level_and_warn_when_nothing_will_happen() -> Test {
     assert_eq!(s.notice(), "✅ 全服务器：「别名」改成了「DS,小\\*D」");
     s.choose("改动的范围：本频道").click("修改");
     assert_eq!(
-        s.form["data"]["components"][0]["component"]["value"],
+        s.screen.form["data"]["components"][0]["component"]["value"],
         "DS,小*D"
     );
     s.submit("");
@@ -575,7 +522,7 @@ fn an_open_panel_survives_a_restart_and_follows_the_channel() -> Test {
     let app = App::new()?;
     let mut s = app.session()?;
     s.open().choose("改动的范围：本类别");
-    let old = s.shown.clone();
+    let old = s.screen.shown.clone();
     s.admin = Admin::default();
     s.click("允许回应/关掉");
     assert_eq!(
@@ -586,16 +533,16 @@ fn an_open_panel_survives_a_restart_and_follows_the_channel() -> Test {
     // 频道换了类别：旧面板上写着“本类别”的按钮，不能改到新的类别去。
     s.guild["channels"][0]["id"] = "16".into();
     s.guild["channels"][1]["parent_id"] = "16".into();
-    s.shown = old;
+    s.screen.shown = old;
     s.click("主动发言/调整");
     assert!(s.notice().contains("没有改动：这个频道换了类别"));
     s.sees("测试服 · <#10>");
     let form = {
         s.open().click("人设/修改").click("给本类别单独写一份");
-        s.form.clone()
+        s.screen.form.clone()
     };
     s.guild["channels"][1]["parent_id"] = Value::Null;
-    s.form = form;
+    s.screen.form = form;
     s.submit("新的");
     assert!(s.notice().contains("没有改动：这个频道换了类别"));
     for category in [12, 16] {
@@ -604,7 +551,7 @@ fn an_open_panel_survives_a_restart_and_follows_the_channel() -> Test {
     }
     // 没有类别的频道，不出现“本类别”。
     s.open();
-    let labels: Vec<_> = support::options(&s.shown)
+    let labels: Vec<_> = support::options(&s.screen.shown)
         .iter()
         .map(|(_, o)| o["label"].to_string())
         .collect();
@@ -621,7 +568,7 @@ fn persona_is_edited_per_level_and_unchanged_text_keeps_following() -> Test {
     s.click("人设/修改");
     s.sees("<#10> 现在用的是**默认的**人设");
     s.click("给全服务器写一份");
-    let field = &s.form["data"]["components"][0];
+    let field = &s.screen.form["data"]["components"][0];
     assert!(field["description"].as_str().unwrap().contains("默认人设"));
     s.submit(" 安静 ");
     assert_eq!(
@@ -635,7 +582,7 @@ fn persona_is_edited_per_level_and_unchanged_text_keeps_following() -> Test {
 
     // 框里先放着上一级的内容，原样交回来就还是沿用。
     s.click("给本频道单独写一份");
-    let field = &s.form["data"]["components"][0];
+    let field = &s.screen.form["data"]["components"][0];
     assert_eq!(field["component"]["value"], "安静");
     assert!(
         field["description"]
@@ -643,13 +590,13 @@ fn persona_is_edited_per_level_and_unchanged_text_keeps_following() -> Test {
             .unwrap()
             .contains("沿用上一级")
     );
-    let form = s.form.clone();
+    let form = s.screen.form.clone();
     s.submit("安静");
     assert!(s.notice().contains("本频道：沿用上一级的人设"));
     assert!(s.e.settings.overrides(Scope::Channel(10)).is_empty());
     // 框开着的时候上一级改了：交回来的旧内容不能存成这个频道单独的一份。
     s.click("改全服务器的").submit("热闹");
-    s.form = form;
+    s.screen.form = form;
     s.submit("安静");
     assert!(s.e.settings.overrides(Scope::Channel(10)).is_empty());
     s.sees("> 热闹");
@@ -669,7 +616,7 @@ fn persona_is_edited_per_level_and_unchanged_text_keeps_following() -> Test {
     s.click("给全服务器写一份").submit(&"长".repeat(4000));
     s.sees("（4000 字）");
     s.click("改全服务器的");
-    let value = s.form["data"]["components"][0]["component"]["value"].clone();
+    let value = s.screen.form["data"]["components"][0]["component"]["value"].clone();
     assert_eq!(value.as_str().unwrap().chars().count(), 4000);
     Ok(())
 }
@@ -699,7 +646,7 @@ fn clearing_needs_a_fresh_confirmation_from_the_same_person() -> Test {
     s.sees("没有清空：超过 60 秒没确认");
     // 别人拿不走这次确认。
     s.open().click("长期记忆 1").click("全部清空");
-    let id = support::button(&s.shown, "确认清空")["custom_id"].clone();
+    let id = support::button(&s.screen.shown, "确认清空")["custom_id"].clone();
     let mut other = s.event(3, support::press(id.as_str().unwrap()));
     other["member"]["user"]["id"] = "22".into();
     s.run(other);
@@ -742,19 +689,19 @@ fn memories_are_paged_added_and_deleted_only_when_unchanged() -> Test {
     s.open().click("长期记忆 15");
     s.sees("### 长期记忆 · 15 / 17 条\n(1) 词");
     s.sees("\n-# 第 1 / 2 页");
-    assert_eq!(support::button(&s.shown, "上一页")["disabled"], true);
+    assert_eq!(support::button(&s.screen.shown, "上一页")["disabled"], true);
     s.click("下一页");
     s.sees("(15)");
-    assert_eq!(support::button(&s.shown, "下一页")["disabled"], true);
+    assert_eq!(support::button(&s.screen.shown, "下一页")["disabled"], true);
     assert!(!s.text().contains("外服词条") && !s.text().contains("(1) "));
     // 点开、删掉以后回到原来那一页。
     s.choose("(15)");
     s.sees(&"词".repeat(190));
-    let stale = s.shown.clone();
+    let stale = s.screen.shown.clone();
     s.click("删掉这条");
     s.sees("✅ 已删掉第 15 条");
     s.sees("第 2 / 2 页");
-    s.shown = stale;
+    s.screen.shown = stale;
     s.click("删掉这条");
     s.sees("这一条已经不在了，或者刚刚变过");
     // 编号还是那个编号，内容已经不是刚才看到的：不删。
@@ -847,10 +794,10 @@ fn interests_belong_to_this_channel_and_guessed_ones_stay_blocked() -> Test {
     s.click("添加").submit(" 显卡   价格 ");
     s.sees("✅ 已加上「显卡 价格」");
     assert_eq!(app.db.interests(10)?[0].1, "manual");
-    let old = s.shown.clone();
+    let old = s.screen.shown.clone();
     s.choose("显卡 价格").click("删掉");
     s.sees("还没有。");
-    s.shown = old;
+    s.screen.shown = old;
     s.choose("显卡 价格");
     s.sees("这一条已经不在了");
     assert_eq!(app.db.interests(15)?.len(), 1);
@@ -915,7 +862,11 @@ fn announcements_go_to_local_text_channels_with_send_rights() -> Test {
     let mut s = app.session()?;
     s.open().click("公告频道");
     s.sees("现在：不收");
-    assert!(!support::buttons(&s.shown).iter().any(|b| b.1 == "不收了"));
+    assert!(
+        !support::buttons(&s.screen.shown)
+            .iter()
+            .any(|b| b.1 == "不收了")
+    );
     let set = |s: &Session<'_>, cid: &str| {
         s.event(
             3,
@@ -946,15 +897,15 @@ fn announcements_go_to_local_text_channels_with_send_rights() -> Test {
     assert!(support::text(&s.run(unknown)).contains("看不出它在 <#15> 能不能发言"));
     assert_eq!(app.db.announce_channel(1)?, None);
     let event = set(&s, "15");
-    s.shown = s.run(event);
+    s.screen.shown = s.run(event);
     s.sees("✅ 以后更新公告会发到 <#15>");
     assert_eq!(app.db.announce_channel(1)?, Some(15));
-    let select = &s.shown["data"]["components"][0]["components"][2]["components"][0];
+    let select = &s.screen.shown["data"]["components"][0]["components"][2]["components"][0];
     assert_eq!(select["default_values"][0]["id"], "15");
     s.click("就发到这个频道");
     assert_eq!(app.db.announce_channel(1)?, Some(10));
     assert!(
-        !support::buttons(&s.shown)
+        !support::buttons(&s.screen.shown)
             .iter()
             .any(|b| b.1 == "就发到这个频道")
     );
@@ -963,7 +914,7 @@ fn announcements_go_to_local_text_channels_with_send_rights() -> Test {
     // 设着的频道删掉以后，写进默认值会让 Discord 拒收整个面板。
     app.db.set_announce_channel(1, Some(987))?;
     s.open().click("公告频道");
-    let select = &s.shown["data"]["components"][0]["components"][2]["components"][0];
+    let select = &s.screen.shown["data"]["components"][0]["components"][2]["components"][0];
     assert!(select["default_values"].is_null());
     Ok(())
 }
@@ -991,7 +942,7 @@ fn memes_are_listed_per_server_and_in_pages() -> Test {
     s.sees("**通用的**：1 张，都在前面几页");
     s.choose("图39");
     s.sees("### 表情包 · 图39");
-    support::button(&s.shown, "删掉这张");
+    support::button(&s.screen.shown, "删掉这张");
     s.click("‹ 返回列表");
     s.sees("第 2 / 2 页");
     library.remove(1, "图38").unwrap();
@@ -999,7 +950,7 @@ fn memes_are_listed_per_server_and_in_pages() -> Test {
     s.sees("这一条已经不在了");
     // 页数变少了，就看最后一页。
     let gone = s.event(3, support::press("p8admin:c:img:9"));
-    s.shown = s.run(gone);
+    s.screen.shown = s.run(gone);
     s.sees("图39");
     // 和通用的同名：选单里那张删掉以后，不能点开通用的那张。
     library.add(1, "通用_图", gif).unwrap();
@@ -1017,7 +968,7 @@ fn memes_are_listed_per_server_and_in_pages() -> Test {
     s.sees("**这个服务器的**：29 张，都在前面几页");
     s.sees("通用\\_图");
     s.click("上传一张");
-    let fields = s.form["data"]["components"].as_array().unwrap();
+    let fields = s.screen.form["data"]["components"].as_array().unwrap();
     assert_eq!(fields[0]["component"]["type"], 19);
     assert!(fields[0]["description"].as_str().unwrap().contains("8 MB"));
     s.open()
@@ -1029,46 +980,12 @@ fn memes_are_listed_per_server_and_in_pages() -> Test {
     Ok(())
 }
 
-/// 使用手册的表格里写着面板上有什么，名字和顺序都要对得上。
 #[test]
 fn the_guide_lists_what_is_on_the_panel() -> Test {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/guide.md");
-    let guide = std::fs::read_to_string(path).unwrap();
-    let table = guide.split("| 面板上的 | 作用 |").nth(1).unwrap();
-    let written: Vec<_> = (table.lines().skip(2))
-        .take_while(|line| line.starts_with('|'))
-        .map(|line| line.split('|').nth(1).unwrap().trim().to_owned())
-        .collect();
-
     let app = App::new()?;
     let mut s = app.session()?;
-    s.open();
-    let mut shown: Vec<_> = (s.text().lines())
-        .filter_map(|line| Some(line.strip_prefix("**")?.split_once("**")?.0.to_owned()))
-        .collect();
-    assert!(
-        s.shown
-            .to_string()
-            .contains(r#""placeholder":"要改哪一项""#)
-    );
-    shown.push("要改哪一项".into());
-    // 每行右边的「关掉」「调整」「修改」不算，下面两排才是另外的页面。
-    let pages = support::buttons(&s.shown)
-        .into_iter()
-        .filter(|b| b.0.is_empty());
-    shown.extend(pages.map(|b| b.1.to_owned()));
-    assert_eq!(written, shown);
+    support::check_guide("/dsadmin", &s.open().screen.shown);
     Ok(())
-}
-
-/// 面板上所有能点的：按钮，和每个选单的每个选项。
-fn everything(answer: &Value) -> Vec<Value> {
-    let buttons = (support::buttons(answer).into_iter())
-        .filter(|(.., b)| b["disabled"] != true)
-        .map(|(.., b)| support::press(b["custom_id"].as_str().unwrap()));
-    let options = (support::options(answer).into_iter())
-        .map(|(id, o)| support::pick(id, o["value"].as_str().unwrap()));
-    buttons.chain(options).collect()
 }
 
 /// 让它知道组里另一个服务器叫什么。
@@ -1170,7 +1087,7 @@ fn status_covers_every_switch_and_explains_what_is_wrong() -> Test {
     s.open();
     s.sees("⚠️ 这个频道现在不是公开频道：连通暂停");
     let last = s.event(3, support::press("p8admin:c:info:99"));
-    s.shown = s.run(last);
+    s.screen.shown = s.run(last);
     s.sees("今天本频道");
     Ok(())
 }

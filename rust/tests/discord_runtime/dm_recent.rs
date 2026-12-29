@@ -273,8 +273,7 @@ async fn private_input_awaiting_reply_during_a_move_is_never_an_excerpt_in_the_n
     old["content"] = NOTE.into();
     bot.event(event("MESSAGE_CREATE", old), app.at).await?;
     let mut change = command(602);
-    change["data"] = json!({"name":"ds-dm","options":[{"type":1,"name":"服务器",
-        "options":[{"type":3,"name":"服务器","value":"2"}]}]});
+    change["data"] = support::press("p8me:dm-sure:2");
     bot.event(event("INTERACTION_CREATE", change), app.at + 1.)
         .await?;
     assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));

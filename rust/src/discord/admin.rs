@@ -2,6 +2,7 @@
 use super::{
     commands::{Context, Interaction, manages, reply},
     id, incoming, naming,
+    pages::{self, Click, tag},
     ui::{self, Tone},
 };
 use crate::{
@@ -22,7 +23,7 @@ use crate::{
     textutil::{discord_safe, one_line},
     voice::Place,
 };
-use panel::{At, Click};
+use panel::At;
 use rusqlite::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -220,7 +221,7 @@ fn save_persona(
         .get("persona")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let new = (!text.is_empty() && panel::tag(text) != base).then(|| text.to_string());
+    let new = (!text.is_empty() && tag(text) != base).then(|| text.to_string());
     let done = match (&new, scope) {
         (Some(_), _) => "人设已更新",
         (None, Scope::Guild(_)) => "用的是默认人设",
@@ -325,7 +326,7 @@ fn delete_memory(
     let scope = ctx.db.memory_scope(at.gid as i64)?;
     let no = click.arg(0).parse().unwrap_or(0);
     let found = match e.memory {
-        Some(memory) => (memory.get(scope, no)?).filter(|m| panel::tag(&m.text) == click.arg(1)),
+        Some(memory) => (memory.get(scope, no)?).filter(|m| tag(&m.text) == click.arg(1)),
         None => None,
     };
     Ok(match (e.memory, found) {
@@ -353,8 +354,7 @@ fn add_interest(at: &At<'_>, i: &Interaction, ctx: &Context<'_>) -> Result<Strin
 fn delete_interest(at: &At<'_>, ctx: &Context<'_>, mark: &str) -> Result<String> {
     let cid = at.cid as i64;
     let all = ctx.db.interests(cid)?;
-    let Some((topic, kind, ..)) = all.into_iter().find(|(name, ..)| panel::tag(name) == mark)
-    else {
+    let Some((topic, kind, ..)) = all.into_iter().find(|(name, ..)| tag(name) == mark) else {
         return Ok(GONE.into());
     };
     let shown = discord_safe(&topic);
@@ -514,7 +514,7 @@ fn can_send(input: &AdminInput<'_>, channel: &Value, here: bool) -> Option<bool>
 
 /// 公告要发到的频道。外层还要看这个频道在不在允许的范围里。
 pub(super) fn announcing(i: &Interaction) -> Option<u64> {
-    let click = Click::parse(&i.custom_id)?;
+    let (_, click) = panel::click(&i.custom_id)?;
     (click.verb == "news-set").then(|| id(&i.options["value"]))?
 }
 
@@ -717,8 +717,7 @@ impl Admin {
                     "确定要清空{whose}的全部 {count} 条长期记忆吗？清空以后找不回来，请在 60 秒内确认。"
                 );
                 let sure = self.reserve(i, at, ctx.now, Action::Memories(before));
-                let blocks = panel::confirm(at, "清空长期记忆", &text, &sure, "mem:0");
-                Some(ui::panel(true, Tone::Danger, blocks))
+                Some(panel::confirm(at, "清空长期记忆", &text, &sure, "mem:0"))
             }
 
             "int" => view(lists::interests(at, e, ctx, page, "")?),
@@ -792,12 +791,18 @@ impl Admin {
 
             "area" => {
                 let text = lists::areas(e, input.guild, at.room);
-                view(panel::reading(at, "area", "它会在哪里回应", &text, page))
+                view(pages::reading(
+                    &at.prefix(),
+                    "area",
+                    "它会在哪里回应",
+                    &text,
+                    page,
+                ))
             }
             "info" => {
                 let text = status::details(e, ctx, at.room)?;
                 let title = format!("<#{}> 的详细状态", at.cid);
-                view(panel::reading(at, "info", &title, &text, page))
+                view(pages::reading(&at.prefix(), "info", &title, &text, page))
             }
             "wipe" => {
                 let text = format!(
@@ -805,8 +810,7 @@ impl Admin {
                     at.cid
                 );
                 let sure = self.reserve(i, at, ctx.now, Action::Chat);
-                let blocks = panel::confirm(at, "清空记忆", &text, &sure, "home");
-                Some(ui::panel(true, Tone::Danger, blocks))
+                Some(panel::confirm(at, "清空记忆", &text, &sure, "home"))
             }
             "sure" => view(self.confirmed(i, at, e, ctx, first)?),
             _ => None,
@@ -886,11 +890,11 @@ impl Admin {
             let home = panel::home(&at, e, ctx, "")?;
             return Ok(ui::panel(false, Tone::Normal, home));
         }
-        let Some(click) = Click::parse(&i.custom_id) else {
+        let Some((code, click)) = panel::click(&i.custom_id) else {
             return Ok(reply(EXPIRED));
         };
-        let Some(scope) = panel::scope(click.code, gid, room) else {
-            return Ok(if panel::category(click.code).is_some() {
+        let Some(scope) = panel::scope(code, gid, room) else {
+            return Ok(if panel::category(code).is_some() {
                 ui::panel(true, Tone::Normal, panel::home(&at, e, ctx, MOVED)?)
             } else {
                 reply(EXPIRED)

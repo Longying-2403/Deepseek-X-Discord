@@ -1,4 +1,4 @@
-use super::{SCHEMA, choices, reply};
+use super::{SCHEMA, reply};
 use crate::discord::id;
 use serde_json::{Value, json};
 
@@ -10,11 +10,9 @@ pub struct Interaction {
     pub guild: Option<u64>,
     pub channel: u64,
     pub display_name: String,
+    /// 点按钮、交弹窗的时候是空的。
     pub command: String,
-    /// 例如 “提醒 取消”。普通命令和按钮的路径为空。
-    pub path: String,
     pub options: Value,
-    pub focus: Option<String>,
     pub custom_id: String,
 }
 
@@ -37,78 +35,19 @@ fn nodes(value: &Value) -> Option<&[Value]> {
     }
 }
 
-fn valid_argument(def: &Value, value: &Value) -> bool {
-    let valid = match def["type"].as_u64() {
-        Some(3) => value.as_str().is_some_and(|s| {
-            let len = s.chars().count() as u64;
-            len >= def["min_length"].as_u64().unwrap_or(0)
-                && len <= def["max_length"].as_u64().unwrap_or(6000)
-        }),
-        Some(4) => value.as_i64().is_some_and(|n| {
-            n >= def["min_value"].as_i64().unwrap_or(i64::MIN)
-                && n <= def["max_value"].as_i64().unwrap_or(i64::MAX)
-        }),
-        Some(5) => value.is_boolean(),
-        Some(6..=9 | 11) => id(value).is_some(),
-        _ => false,
-    };
-    valid
-        && def["choices"]
-            .as_array()
-            .is_none_or(|all| all.iter().any(|pick| pick["value"] == *value))
-}
-
-/// 由注册清单驱动路径和参数校验。拒绝同名覆盖、兄弟分支混用、缺少必填项等过期交互。
-fn slash(i: &mut Interaction, data: &Value, definition: &Value) -> Option<()> {
-    let mut payload = nodes(&data["options"])?;
-    let mut defs = nodes(&definition["options"])?;
-    let mut path = Vec::new();
-    while defs
-        .first()
-        .is_some_and(|o| matches!(o["type"].as_u64(), Some(1 | 2)))
-    {
-        let [item] = payload else { return None };
-        let def = defs
-            .iter()
-            .find(|d| d["name"] == item["name"] && d["type"] == item["type"])?;
-        path.push(def["name"].as_str()?);
-        payload = nodes(&item["options"])?;
-        defs = nodes(&def["options"])?;
-    }
-    i.path = path.join(" ");
-    for o in payload {
-        let name = o["name"].as_str()?;
-        let def = defs
-            .iter()
-            .find(|d| d["name"] == name && o["type"] == d["type"])?;
-        if i.options.get(name).is_some() {
+/// 按注册清单核对参数。旧菜单发来的子命令，不认识的、重复的参数都不收。
+fn slash(options: &mut Value, data: &Value, definition: &Value) -> Option<()> {
+    let defs = nodes(&definition["options"])?;
+    for given in nodes(&data["options"])? {
+        let name = given["name"].as_str()?;
+        let def = (defs.iter()).find(|d| d["name"] == name && d["type"] == given["type"])?;
+        let len = given["value"].as_str()?.chars().count() as u64;
+        let limit = |key: &str, none| def[key].as_u64().unwrap_or(none);
+        let fits = (limit("min_length", 0)..=limit("max_length", 6000)).contains(&len);
+        if !fits || options.get(name).is_some() {
             return None;
         }
-        if o["focused"] == true {
-            if i.kind != 4
-                || i.focus.is_some()
-                || def["autocomplete"] != true
-                || !(o["value"].is_string() || o["value"].is_number())
-            {
-                return None;
-            }
-            i.focus = Some(name.into());
-        } else if !valid_argument(def, &o["value"]) {
-            // 还在填命令的时候，别的选项可能没填完：先当没填。
-            if i.kind == 4 {
-                continue;
-            }
-            return None;
-        }
-        i.options[name] = o["value"].clone();
-    }
-    if i.kind == 4 {
-        i.focus.as_ref()?;
-    } else if defs
-        .iter()
-        .any(|d| d["required"] == true && i.options.get(d["name"].as_str().unwrap()).is_none())
-    {
-        return None;
+        options[name] = given["value"].clone();
     }
     Some(())
 }
@@ -126,7 +65,7 @@ fn chosen(options: &mut Value, data: &Value) -> Option<()> {
     Some(())
 }
 
-/// Discord 既能回传新的 Label 组件，也能回传旧式 Action Row。传上来的文件只记编号。
+/// Discord 既能回传新的 Label 组件，也能回传旧式 Action Row。选单只收单选，传上来的文件只记编号。
 fn fields(options: &mut Value, data: &Value) -> Option<()> {
     let rows = data["components"].as_array()?;
     for row in rows {
@@ -138,7 +77,7 @@ fn fields(options: &mut Value, data: &Value) -> Option<()> {
         for child in children {
             let value = match (child["type"].as_u64()?, nodes(&child["values"])?) {
                 (4, _) => child["value"].as_str()?,
-                (19, [one]) => one.as_str()?,
+                (3 | 19, [one]) => one.as_str().filter(|s| s.chars().count() <= 100)?,
                 _ => return None,
             };
             let key = child["custom_id"].as_str()?;
@@ -151,21 +90,14 @@ fn fields(options: &mut Value, data: &Value) -> Option<()> {
     Some(())
 }
 
-/// 返回的错误是可直接交给 Discord 的临时回复。自动补全失败只返回空选择。
+/// 返回的错误是可直接交给 Discord 的临时回复。
 pub fn parse(
     event: &Value,
     owner: Option<u64>,
     control_guild: Option<u64>,
 ) -> Result<Interaction, Value> {
     let kind = event["type"].as_u64().unwrap_or(0);
-    let denied = |text: &str| {
-        if kind == 4 {
-            choices(Vec::new())
-        } else {
-            reply(text)
-        }
-    };
-    let invalid = || denied("这个交互无效或已过期，请重新使用命令。");
+    let invalid = || reply("这个交互无效或已过期，请重新使用命令。");
     let guild = if event["guild_id"].is_null() {
         None
     } else {
@@ -208,14 +140,12 @@ pub fn parse(
         channel,
         display_name: name.into(),
         command: String::new(),
-        path: String::new(),
         options: json!({}),
-        focus: None,
         custom_id: String::new(),
     };
     let controls = guild.is_some() && guild == control_guild && owner == Some(i.user);
     match kind {
-        2 | 4 => {
+        2 => {
             if data.get("type").is_some_and(|t| *t != 1) {
                 return Err(invalid());
             }
@@ -223,12 +153,12 @@ pub fn parse(
             let scope = match i.command.as_str() {
                 "dsowner" => {
                     if !controls {
-                        return Err(denied("只有 bot 主人能在控制服务器使用这个命令。"));
+                        return Err(reply("只有 bot 主人能在控制服务器使用这个命令。"));
                     }
                     "control"
                 }
-                "dsadmin" if !manages(event) => return Err(denied("需要管理服务器权限。")),
-                "ds-music" if guild.is_none() => return Err(denied("请在服务器内使用这个命令。")),
+                "dsadmin" if !manages(event) => return Err(reply("需要管理服务器权限。")),
+                "ds-music" if guild.is_none() => return Err(reply("请在服务器内使用这个命令。")),
                 _ => "global",
             };
             let def = SCHEMA[scope]
@@ -237,7 +167,7 @@ pub fn parse(
                 .iter()
                 .find(|d| d["name"] == i.command)
                 .ok_or_else(invalid)?;
-            slash(&mut i, data, def).ok_or_else(invalid)?;
+            slash(&mut i.options, data, def).ok_or_else(invalid)?;
         }
         3 | 5 => {
             i.custom_id = data["custom_id"]
@@ -248,10 +178,10 @@ pub fn parse(
             if (i.custom_id.starts_with("p8owner:") || i.custom_id.starts_with("news:"))
                 && !controls
             {
-                return Err(denied("只有 bot 主人能在控制服务器使用这个操作。"));
+                return Err(reply("只有 bot 主人能在控制服务器使用这个操作。"));
             }
             if i.custom_id.starts_with("p8admin:") && !manages(event) {
-                return Err(denied("需要管理服务器权限。"));
+                return Err(reply("需要管理服务器权限。"));
             }
             if kind == 5 {
                 fields(&mut i.options, data).ok_or_else(invalid)?;

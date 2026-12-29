@@ -144,7 +144,7 @@ async fn a_round_is_sent_as_one_request_with_merged_removals_and_channel_facts()
         plain,
         ask(5, MusicOp::Play("七里香".into())),
     ];
-    let work = r.voice.request(1, 100, &asks, true);
+    let work = r.voice.request(1, 100, &asks);
     let msg = sent(&mut r.worker).pop().unwrap();
     assert_eq!(
         (&msg["op"], &msg["round"]),
@@ -162,9 +162,54 @@ async fn a_round_is_sent_as_one_request_with_merged_removals_and_channel_facts()
     assert_eq!(items[3]["voice"]["problem"], "「小房间」满员了，我进不去");
     assert_eq!(items[4]["voice"]["problem"], "我没有进「密室」的权限");
 
-    let done = json!({"op":"done","key":msg["key"],"texts":["甲","乙"],"queued":3});
+    let done = json!({"op":"done","key":msg["key"],"texts":["甲","乙"]});
     r.voice.observe("VOICE_WORKER", &done, 2.);
-    assert_eq!(work.await, (vec!["甲".to_owned(), "乙".into()], 3));
+    assert_eq!(work.await, ["甲", "乙"]);
+}
+
+/// 播放面板上的一次操作：办了什么，和面板现在该写什么，一起回来。
+#[tokio::test(flavor = "current_thread")]
+async fn a_press_on_the_player_card_brings_the_new_board_back() {
+    let mut r = rig();
+    assert!(r.voice.present(1, 7));
+    assert!(!r.voice.present(1, 5) && !r.voice.present(2, 7));
+    let board = Board {
+        place: Some("客厅".into()),
+        playing: true,
+        queued: 1,
+        text: "正在放：《晴天》".into(),
+        songs: vec![("正在放：晴天（阿明 点的）".into(), "id:1".into())],
+        ..Board::default()
+    };
+    let work = r.voice.press(1, 100, ask(7, MusicOp::Play("稻香".into())));
+    let msg = sent(&mut r.worker).pop().unwrap();
+    assert_eq!(
+        (&msg["op"], &msg["round"], &msg["items"][0]["query"]),
+        (&json!("request"), &json!(false), &json!("稻香"))
+    );
+    let mut done = json!({"op":"done","key":msg["key"],"texts":["加进队列了"],
+        "board":board,"added":"id:2","outside":false});
+    r.voice.observe("VOICE_WORKER", &done, 2.);
+    let pressed = work.await.unwrap();
+    assert_eq!(pressed.text(), "加进队列了");
+    assert_eq!(
+        (pressed.added.as_deref(), pressed.outside),
+        (Some("id:2"), false)
+    );
+    assert_eq!(pressed.board, board);
+
+    let look = r.voice.board(1);
+    let msg = sent(&mut r.worker).pop().unwrap();
+    assert_eq!(msg, json!({"op":"board","guild_id":1,"key":msg["key"]}));
+    let answer = json!({"op":"done","key":msg["key"],"board":board});
+    r.voice.observe("VOICE_WORKER", &answer, 3.);
+    assert_eq!(look.await, Ok(board));
+    // 回来的东西看不懂，说出错了，不当成办好了。
+    let odd = r.voice.press(1, 100, ask(7, MusicOp::Skip));
+    done["key"] = sent(&mut r.worker).pop().unwrap()["key"].clone();
+    done["board"] = Value::Null;
+    r.voice.observe("VOICE_WORKER", &done, 4.);
+    assert_eq!(odd.await.err(), Some(ODD));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -175,14 +220,17 @@ async fn a_dead_helper_answers_everyone_leaves_voice_and_is_started_again_later(
     let playing = json!({"op":"status","guild_id":1,"text":"语音频道「客厅」正在放：《晴天》"});
     r.voice.observe("VOICE_WORKER", &playing, 1.);
     assert!(r.voice.status(1).unwrap().contains("晴天"));
-    let work = r.voice.request(1, 100, &[ask(7, MusicOp::Skip)], false);
+    let work = r.voice.request(1, 100, &[ask(7, MusicOp::Skip)]);
+    let press = r.voice.press(1, 100, ask(7, MusicOp::Skip));
     r.voice.observe("VOICE_WORKER_EXIT", &Value::Null, 10.);
-    assert_eq!(work.await.0, [BROKEN]);
+    assert_eq!(work.await, [BROKEN]);
+    assert_eq!(press.await.err(), Some(BROKEN));
     assert!(r.voice.status(1).is_none() && r.voice.failed());
     let left = r.gateway.try_recv().unwrap();
     assert_eq!((left.guild, left.channel), (1, None));
-    let again = r.voice.request(1, 100, &[ask(7, MusicOp::Skip)], false);
-    assert_eq!(again.await.0, [BROKEN]);
+    let again = r.voice.request(1, 100, &[ask(7, MusicOp::Skip)]);
+    assert_eq!(again.await, [BROKEN]);
+    assert_eq!(r.voice.board(1).await, Err(BROKEN));
 
     assert!(r.voice.restart(12.).is_none(), "别马上重启");
     assert!(r.voice.restart(16.).is_some());

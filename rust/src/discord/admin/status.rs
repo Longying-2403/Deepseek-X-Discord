@@ -408,11 +408,11 @@ pub(super) fn details(e: &mut Engine<'_>, ctx: &Context<'_>, room: Room) -> Resu
     let cards_on = enabled("cards") && e.cards.is_some();
     match e.cards.filter(|_| cards_on) {
         Some(cards) if one_card => lines.push(format!(
-            "人设卡：开 · 所有服务器共用，每人一张，一共 {} 张（群友用 /ds-rp 管自己的卡）",
+            "人设卡：开 · 所有服务器共用，每人一张，一共 {} 张（群友用 /ds 管自己的卡）",
             cards.count(SHARED)?
         )),
         Some(cards) => lines.push(format!(
-            "人设卡：开 · 这个服务器{}有 {} 张（群友用 /ds-rp 管自己的卡）",
+            "人设卡：开 · 这个服务器{}有 {} 张（群友用 /ds 管自己的卡）",
             if others.is_empty() { "" } else { "组" },
             cards.count(scope)?
         )),

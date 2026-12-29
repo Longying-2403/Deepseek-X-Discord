@@ -185,7 +185,9 @@ pub fn plan_link(
         .iter()
         .any(|&(guild, _)| guild == guild_id || guild == other_id)
     {
-        return Err(GroupError::Invalid("有一个服务器上次退出组还没做完：再执行一次命令（比如 `/dsowner 服务器组 查看`）就会接着做完。".into()));
+        return Err(GroupError::Invalid(
+            "有一个服务器上次退出组还没做完，再选一次就会接着做完。".into(),
+        ));
     }
     let (joining, base, group_id) = match (store.group_of(guild_id)?, store.group_of(other_id)?) {
         (Some(mine), Some(theirs)) if mine == theirs => {

@@ -49,7 +49,7 @@ aliases = ""                      # 别名，逗号分隔；消息里出现也�
 persona = ""                      # 留空 = 默认人设；建议在 Discord 里用 /dsadmin 改
 share_memory = false              # 跨频道记忆，默认关；用 /dsadmin 打开（私密频道要单独开才会分享出去）
 images = true                     # 让它自己发表情包库里的图、上网找图（找到的图它会先看一遍再决定发不发）
-cards = true                      # 人设卡：记住群友自己说的称呼、设定、喜好（群友用 /ds-rp 管自己的卡，管理员看不到）
+cards = true                      # 人设卡：记住群友自己说的称呼、设定、喜好（群友用 /ds 管自己的卡，管理员看不到）
 long_memory = true                # 长期记忆：记住这个服务器的约定、大事、长期的梗和剧情（在 /dsadmin 里管理）
 dm = true                         # 私信：服务器成员可以私信它（私信里用这个服务器的人设、记忆和人设卡；用 /dsadmin 关掉）
 dm_memory = true                  # 私信记忆：私信里聊的、他和它之间的事记进他自己的私信记忆；他在这里叫它时带上不敏感的那些
@@ -66,10 +66,10 @@ vision = true                     # 是否把群里的图片发给模型
 files = true                      # 是否读取群友上传的文件（文本、代码、PDF、Word、Excel、PPT）
 web_search = true                 # 被叫到时，需要最新信息就上网搜（DeepSeek 的搜索，填了 TAVILY_API_KEY 就拿它当备用）
 daily_search_limit = 30           # 每个服务器每天最多搜几次（0 = 不搜）
-proactive_search = true           # 主动搜索：没人叫它、它自己想接话时，碰到不懂的可以先上网搜一下再说（/dsowner 设置 参数:主动搜索 值:关 关掉）
+proactive_search = true           # 主动搜索：没人叫它、它自己想接话时，碰到不懂的可以先上网搜一下再说（在 /dsowner 里关）
 daily_proactive_search_limit = 0  # 每个服务器每天最多主动搜几次（0 = 不限；不占上面的每日搜索上限，花费照样算进预算）
 links = true                      # 被叫到时打开消息里的链接（推文走 FxTwitter；别的网页由 DeepSeek 读，填了 TAVILY_API_KEY 就拿它当备用）
-proactive_links = true            # 主动读链接：没人叫它、它自己想接话时，可以先打开大家在聊的那个链接再说（/dsowner 设置 参数:主动读链接 值:关 关掉）
+proactive_links = true            # 主动读链接：没人叫它、它自己想接话时，可以先打开大家在聊的那个链接再说（在 /dsowner 里关）
 daily_image_limit = 10            # 每个服务器每天最多上网找几次图（要 TAVILY_API_KEY；0 = 不找，表情包库照常能用）
 dm_daily_budget_usd = 0.2         # 每个人每天私信它最多花多少美元（也算进那个服务器的预算；你自己不受限）
 desktop = true                    # 桌面操作：你私信叫它时替你开关电脑上登记过的程序、打开网址（没填 DESKTOP_TOKEN 时不管这项）
@@ -79,7 +79,7 @@ desktop = true                    # 桌面操作：你私信叫它时替你开�
 bubble_from_hour = 8              # 冒泡：几点以后才冒（上面 timezone 的时间）
 bubble_until_hour = 23            # 几点以后不冒
 bubble_greet_share = 0.3          # 多少比例的冒泡不去搜新鲜事（打个招呼，或者提起以前聊过的事）
-reach_search_share = 0.3          # 主动私信（/ds-dm 主动）：多少比例先替它搜一条他感兴趣的新鲜事（其余它自己决定说什么）
+reach_search_share = 0.3          # 主动私信（每个人在 /ds 里自己开）：多少比例先替它搜一条他感兴趣的新鲜事（其余它自己决定说什么）
 reach_max_unanswered = 3          # 主动私信连着几次没人回就停下，等他说话了再继续
 bubble_x_share = 0.7              # 去搜新鲜事时，多少比例先只搜 X 上的（其余搜全网的新闻；X 上没搜到也会改搜全网）
 bubble_fresh_days = 3             # 只要最近几天的

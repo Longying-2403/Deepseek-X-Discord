@@ -46,16 +46,16 @@ async fn the_overview_says_when_the_model_is_out_of_credit() -> Test {
     let app = App::new()?;
     let svc = app.services();
     let mut bot = app.online(&svc, policy()).await?;
-    let look = json!({"name":"dsowner","options":[{"name":"总览","type":1,"options":[]}]});
+    let look = json!({"name":"dsowner"});
     bot.event(owner(901, 2, look.clone()), now()).await?;
-    let before = callback(&app, 901)["data"]["content"].to_string();
-    assert!(before.contains("花费总览") && !before.contains("暂停中"));
+    let before = support::text(&callback(&app, 901));
+    assert!(before.contains("一共花了") && !before.contains("暂停中"));
     *app.mock.response.borrow_mut() = Some((402, json!({"error":{"message":"余额不足"}})));
     bot.event(event("MESSAGE_CREATE", message(902, "<@999> 在吗")), now())
         .await?;
     bot.drain().await?;
     bot.event(owner(903, 2, look), now()).await?;
-    let after = callback(&app, 903)["data"]["content"].to_string();
+    let after = support::text(&callback(&app, 903));
     assert!(
         after.contains("⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）"),
         "{after}"
@@ -86,21 +86,16 @@ async fn check_notice(change: Option<Event>, rejection: DiscordError, warning: &
         g["members"][0]["roles"] = json!(["50"]);
         bot.event(event("GUILD_CREATE", g), now()).await?;
     }
-    let link = json!({"name":"dsowner","options":[{"name":"chatsync","type":2,"options":[
-        {"name":"连通","type":1,"options":[
-            {"name":"频道","type":3,"value":"100"},{"name":"连到","type":3,"value":"200"}]}]}]});
-    bot.event(owner(911, 2, link), now()).await?;
+    // 频道 100 已经选好，再选 200。
+    let link = support::pick("p8owner:all:room-pick:0:2:100", "200");
+    bot.event(owner(911, 3, link), now()).await?;
     let preview = callback(&app, 911);
-    let button = &preview["data"]["components"][0]["components"][0]["custom_id"];
-    let press = json!({"custom_id":button,"component_type":2});
+    support::check(&preview);
+    let sure = support::button(&preview, "确认连通")["custom_id"].as_str();
+    let press = support::press(sure.unwrap());
     bot.event(owner(912, 3, press), now()).await?;
-    let done = callback(&app, 912)["data"]["content"].clone();
-    assert!(
-        done.as_str()
-            .unwrap()
-            .starts_with("已经连通：连通组 1 现在有"),
-        "{done}"
-    );
+    let done = support::text(&callback(&app, 912));
+    assert!(done.contains("✅ 已经连通：连通组 1 现在有"), "{done}");
     let should_send = change.is_none();
     if let Some(change) = change {
         bot.event(change, now()).await?;
@@ -108,17 +103,16 @@ async fn check_notice(change: Option<Event>, rejection: DiscordError, warning: &
     bot.drain().await?;
     assert_eq!(attempted.get(), should_send);
     assert_eq!(app.mock.sent("/channels/100/messages").len(), 1);
+    // 另外告诉主人一句，面板不动：他可能已经点到别处去了。
+    let told = app.mock.sent("/webhooks/999/test-callback");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["flags"], 64);
+    assert_eq!(
+        told[0]["content"],
+        format!("说明没有全部发出去：\n⚠️ {warning}")
+    );
     let calls = app.mock.calls.borrow();
-    let edits: Vec<_> = calls.iter().filter(|c| c[0] == "PATCH").collect();
-    assert_eq!(edits.len(), 1);
-    assert_eq!(
-        edits[0][1],
-        "/webhooks/999/test-callback/messages/@original"
-    );
-    assert_eq!(
-        edits[0][2]["content"],
-        format!("{}\n⚠️ {warning}", done.as_str().unwrap())
-    );
+    assert!(calls.iter().all(|c| c[0] != "PATCH"));
     Ok(())
 }
 

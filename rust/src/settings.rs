@@ -210,6 +210,11 @@ impl<S> Settings<S> {
             .or_else(|| self.defaults.get(key))
     }
 
+    /// 一级都没设过时的值。
+    pub fn default_of(&self, key: &str) -> Option<&Value> {
+        self.defaults.get(key)
+    }
+
     pub fn origin(&self, key: &str, context: Context) -> Option<Scope> {
         self.resolve(key, context).map(|(_, scope, _)| scope)
     }

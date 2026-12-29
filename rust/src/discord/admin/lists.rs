@@ -1,120 +1,27 @@
 //! 面板里一条一条列出来的东西：长期记忆、兴趣、提醒、表情包，还有哪些地方会回应。
 use super::{
-    Context, Room, Scope, id, interest_label, memory_line, origin, panel::At, panel::head,
-    panel::tag, reminder_line, rows, status::on,
+    Context, Room, Scope, id, interest_label, memory_line, origin, panel::At, reminder_line, rows,
+    status::on,
 };
 use crate::{
     config::AppConfig,
     discord::{
         naming::{others, safe},
+        pages::{self, List, head, numbered, tag, turn},
         ui::{self, Style},
     },
     engine::{
         Engine,
         reminders::{when_text, whom_text},
     },
-    textutil::{discord_safe, one_line},
+    textutil::discord_safe,
 };
 use rusqlite::Result;
 use serde_json::{Value, json};
-use std::ops::Range;
-
-/// 一页最多几条、几个字。选单最多 25 项，整个面板最多 4000 个字，标题和提示也算在里面。
-const PAGE_ITEMS: usize = 20;
-const PAGE_CHARS: usize = 2600;
-/// 列表里一条最多显示几个字，点开能看全文。
-const LINE_CHARS: usize = 300;
-
-/// 分页。每次都重新查过再分，页数变少了就退回最后一页。
-fn paged(lines: &[String], page: usize) -> (Range<usize>, usize, usize) {
-    let (mut starts, mut chars) = (vec![0], 0);
-    for (n, line) in lines.iter().enumerate() {
-        let size = line.chars().count() + 1;
-        let start = *starts.last().unwrap();
-        if n > start && (n - start == PAGE_ITEMS || chars + size > PAGE_CHARS) {
-            starts.push(n);
-            chars = 0;
-        }
-        chars += size;
-    }
-    let page = page.min(starts.len() - 1);
-    let end = starts.get(page + 1).copied().unwrap_or(lines.len());
-    (starts[page]..end, page, starts.len())
-}
-
-/// 正文最后写第几页，只有一页就不写。
-pub(super) fn numbered(text: &str, page: usize, pages: usize) -> Value {
-    ui::text(if pages < 2 {
-        text.to_owned()
-    } else {
-        format!("{text}\n-# 第 {} / {pages} 页", page + 1)
-    })
-}
-
-/// 翻页的两个按钮，只有一页就不放。同一条消息里的编号不能重复，所以后面加上方向。
-pub(super) fn turn(prefix: &str, verb: &str, page: usize, pages: usize) -> Vec<Value> {
-    if pages < 2 {
-        return Vec::new();
-    }
-    let button = |to: usize, way: &str, name: &str, off: bool| {
-        let mut b = ui::button(format!("{prefix}{verb}:{to}:{way}"), name, Style::Plain);
-        b["disabled"] = off.into();
-        b
-    };
-    vec![
-        button(page.saturating_sub(1), "back", "上一页", page == 0),
-        button(page + 1, "next", "下一页", page + 1 == pages),
-    ]
-}
-
-/// 列表页：上面是说明，中间一条一条列出来，下面选一条点开。
-struct List<'a> {
-    verb: &'a str,
-    title: String,
-    about: Vec<String>,
-    lines: Vec<String>,
-    /// 选单里每一条的编号和名字，和 lines 一一对应。
-    picks: Vec<(String, String)>,
-    hint: &'a str,
-    empty: &'a str,
-    buttons: Vec<Value>,
-}
-
-impl List<'_> {
-    fn view(self, at: &At<'_>, page: usize, notice: &str) -> Vec<Value> {
-        let lines: Vec<_> = (self.lines.iter().map(|l| one_line(l, LINE_CHARS))).collect();
-        let (range, page, pages) = paged(&lines, page);
-        let mut text = self.about;
-        text.extend_from_slice(&lines[range.clone()]);
-        if lines.is_empty() {
-            text.push(self.empty.into());
-        }
-        let mut blocks = vec![
-            head(&self.title, notice, ""),
-            numbered(&text.join("\n"), page, pages),
-        ];
-        if !lines.is_empty() {
-            let options = (self.picks[range].iter())
-                .map(|(value, name)| ui::option(value, name, ""))
-                .collect();
-            let id = at.id(&format!("{}-pick:{page}", self.verb));
-            blocks.push(ui::select(id, self.hint, options));
-        }
-        let mut buttons = vec![at.back()];
-        buttons.extend(turn(&at.prefix(), self.verb, page, pages));
-        buttons.extend(self.buttons);
-        blocks.push(ui::row(buttons));
-        blocks
-    }
-}
 
 /// 点开的一条。红色按钮做完就回到原来那一页。
-fn opened(at: &At<'_>, title: &str, text: String, list: &str, act: Value) -> Vec<Value> {
-    vec![
-        head(title, "", ""),
-        ui::text(text),
-        ui::row(vec![at.button(list, "‹ 返回列表", Style::Plain), act]),
-    ]
+fn opened(at: &At<'_>, title: &str, text: &str, list: &str, act: Value) -> Vec<Value> {
+    pages::opened(title, "", text, &at.id(list), vec![act])
 }
 
 pub(super) fn areas(e: &Engine<'_>, guild: &Value, room: Room) -> String {
@@ -230,8 +137,9 @@ pub(super) fn memories(
         hint: "选一条看全文，或者删掉",
         empty: "还没有。聊天时有人叫它记住群里的事，或者它整理聊天时觉得值得记，就会记在这里。",
         buttons,
+        ..List::default()
     };
-    Ok(list.view(at, page, notice))
+    Ok(list.view(&at.prefix(), page, notice))
 }
 
 pub(super) fn memory(
@@ -250,7 +158,7 @@ pub(super) fn memory(
         opened(
             at,
             &format!("长期记忆 · 第 {no} 条"),
-            format!("{}{whose}", m.text),
+            &format!("{}{whose}", m.text),
             &format!("mem:{page}"),
             at.button(
                 &format!("mem-del:{no}:{}:{page}", tag(&m.text)),
@@ -298,8 +206,9 @@ pub(super) fn interests(
         hint: "选一个来删掉",
         empty: "还没有。打开冒泡以后，这里聊上几句、停下来一阵，它会把看出来的大家感兴趣的话题记在这里，冒泡时拿去搜。也可以自己加。",
         buttons: vec![at.button("int-add", "添加", Style::Plain)],
+        ..List::default()
     };
-    Ok(list.view(at, page, notice))
+    Ok(list.view(&at.prefix(), page, notice))
 }
 
 pub(super) fn interest(
@@ -322,7 +231,7 @@ pub(super) fn interest(
         opened(
             at,
             &format!("兴趣 · {}", safe(&topic)),
-            about.into(),
+            about,
             &format!("int:{page}"),
             at.button(&format!("int-del:{mark}:{page}"), act, Style::Danger),
         )
@@ -355,8 +264,9 @@ pub(super) fn reminders(
         hint: "选一条来取消",
         empty: "现在没有。群友叫它时说“明天九点提醒我……”就能设。不想让这里设提醒，就在「要改哪一项」里把「提醒」关掉。",
         buttons: Vec::new(),
+        ..List::default()
     };
-    Ok(list.view(at, page, notice))
+    Ok(list.view(&at.prefix(), page, notice))
 }
 
 pub(super) fn reminder(
@@ -370,7 +280,7 @@ pub(super) fn reminder(
         opened(
             at,
             "取消这条提醒？",
-            reminder_line(r, ctx),
+            &reminder_line(r, ctx),
             &format!("rem:{page}"),
             at.button(&format!("rem-del:{no}:{page}"), "取消提醒", Style::Danger),
         )
@@ -431,8 +341,8 @@ pub(super) fn memes(
         blocks.push(ui::select(id, "选一张来删掉", options));
     }
     let button = |what: &str, name| ui::button(format!("{prefix}{what}"), name, Style::Plain);
-    let mut buttons = vec![button("home", "‹ 返回")];
-    buttons.extend(turn(prefix, "img", page, pages));
+    let mut buttons = vec![pages::back(prefix)];
+    buttons.extend(turn(prefix, ("img", ""), page, pages));
     buttons.push(button("img-add", "上传一张"));
     blocks.push(ui::row(buttons));
     blocks
@@ -451,7 +361,7 @@ pub(super) fn meme(at: &At<'_>, cfg: &AppConfig, mark: &str, page: usize) -> Opt
         opened(
             at,
             &format!("表情包 · {}", safe(&name)),
-            "删掉以后找不回来，想再用要重新上传。".into(),
+            "删掉以后找不回来，想再用要重新上传。",
             &format!("img:{page}"),
             at.button(&format!("img-del:{mark}:{page}"), "删掉这张", Style::Danger),
         )

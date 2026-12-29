@@ -23,45 +23,38 @@ fn page(name: &str) -> (PathBuf, String) {
     (path, text.replace("\r\n", "\n"))
 }
 
-/// 照着命令菜单一层层找。「歌:周杰伦 晴天」这样的内容里可以有空格。
+/// 命令只有两种写法：光写名字，或者后面跟着“栏:内容”。内容里可以有空格。
 fn check(menu: &[Value], command: &str) -> Result<(), String> {
-    let mut words = command.split_whitespace();
-    let name = words.next().unwrap().trim_start_matches('/');
-    let mut at = menu.iter().find(|c| c["name"] == name);
-    let mut filling = false;
-    for word in words {
-        let here = at.ok_or("没有这条命令")?;
-        let options = here["options"].as_array().map_or(&[][..], Vec::as_slice);
-        let sub = |o: &&Value| o["name"] == word && matches!(o["type"].as_u64(), Some(1 | 2));
-        if let Some(next) = options.iter().find(sub) {
-            (at, filling) = (Some(next), false);
-        } else if let Some((key, value)) = word.split_once(':') {
-            if !options.iter().any(|o| o["name"] == key) {
-                return Err(format!("没有「{key}」这一栏"));
-            }
-            if key == "参数" && !SPECS.iter().any(|s| s.label == value) {
-                return Err(format!("没有「{value}」这个参数"));
-            }
-            filling = true;
-        } else if !filling {
-            return Err(format!("没有「{word}」"));
-        }
+    let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+    let found = menu
+        .iter()
+        .find(|c| c["name"] == name.trim_start_matches('/'));
+    let options = found.ok_or("没有这条命令")?["options"].as_array();
+    let key = rest.split_once(':').map(|(key, _)| key);
+    if rest.is_empty()
+        || options
+            .into_iter()
+            .flatten()
+            .any(|o| key == o["name"].as_str())
+    {
+        return Ok(());
     }
-    at.map(|_| ()).ok_or_else(|| "没有这条命令".into())
+    Err(format!("没有「{rest}」这种写法"))
 }
 
 #[test]
 fn every_command_in_the_docs_exists() {
-    let menu: Vec<Value> = [global(false), control(false)]
+    let menu: Vec<Value> = [global(), control()]
         .iter()
         .flat_map(|list| list.as_array().unwrap().clone())
         .collect();
-    assert!(check(&menu, "/dsowner 设置 参数:联网搜索 值:关").is_ok());
+    assert!(check(&menu, "/ds-music 歌:周杰伦 晴天").is_ok());
     for wrong in [
+        "/ds-rp",
         "/ds 状态",
+        "/ds-music 切歌",
         "/dsadmin 状态",
-        "/dsowner 总览 值:开",
-        "/dsowner 设置 参数:胡说",
+        "/dsowner 设置 参数:联网搜索 值:关",
     ] {
         assert!(check(&menu, wrong).is_err(), "{wrong}");
     }
@@ -80,6 +73,26 @@ fn every_command_in_the_docs_exists() {
         }
     }
     assert!(seen > 100);
+}
+
+/// 新加了参数，使用手册的参数表和 config.toml 里都要写。人设太长，不在表里。
+#[test]
+fn every_setting_is_in_the_guide_and_in_the_config() {
+    let (_, guide) = page("docs/guide.md");
+    let (_, config) = page("config.toml");
+    let about = guide.split("\n## 参数说明\n").nth(1).unwrap();
+    let about = about.split("\n## ").next().unwrap();
+    for spec in SPECS {
+        let row = format!("\n| {} |", spec.label);
+        let named = about.contains(&row) || about.contains(&format!("「{}」默认", spec.label));
+        assert!(
+            named || spec.key == "persona",
+            "参数表里没有「{}」",
+            spec.label
+        );
+        let line = format!("\n{} = ", spec.key);
+        assert!(config.contains(&line), "config.toml 里没有 {}", spec.key);
+    }
 }
 
 /// GitHub 给标题起锚点的办法：去掉标点，空格换成短横，字母小写。

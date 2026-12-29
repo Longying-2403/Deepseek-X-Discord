@@ -1,7 +1,7 @@
 //! 上传只保留图片地址、名字和大小上限。解析任务不持有交互令牌、库路径或写权限。
 use super::{
     bits, id, library, lists,
-    panel::{Click, PREFIX},
+    panel::{PREFIX, click},
     rows,
 };
 use crate::{
@@ -43,14 +43,14 @@ pub(in crate::discord) struct Board {
 impl Board {
     /// 只认上传弹窗和删除按钮，别的操作不用排队。
     pub(in crate::discord) fn of(i: &Interaction) -> Option<Self> {
-        let click = Click::parse(&i.custom_id)?;
+        let (code, click) = click(&i.custom_id)?;
         let page = match (i.kind, click.verb) {
             (5, "img-new") => 0,
             (3, "img-del") => click.number(1),
             _ => return None,
         };
         Some(Self {
-            prefix: format!("{PREFIX}{}:", click.code),
+            prefix: format!("{PREFIX}{code}:"),
             guild: i.guild?,
             page,
         })
@@ -79,7 +79,7 @@ impl Edit {
         event: &Value,
         cfg: &AppConfig,
     ) -> Outcome<Self> {
-        let click = Click::parse(&i.custom_id).ok_or("这个按钮已经过期了。")?;
+        let (_, click) = click(&i.custom_id).ok_or("这个按钮已经过期了。")?;
         if click.verb == "img-del" {
             let guild = i.guild.unwrap_or_default();
             let name = lists::own_meme(cfg, guild, click.arg(0));

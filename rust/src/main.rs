@@ -218,16 +218,10 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
             MemoryStore::in_memory()?,
         );
         Engine::new(&db, &cfg, None)?.with_memory(&cards, &memory, now())?;
-        if commands::global(cfg.bot.shared_cards)
-            .as_array()
-            .map(Vec::len)
-            != Some(4)
-            || commands::control(cfg.bot.shared_cards)
-                .as_array()
-                .map(Vec::len)
-                != Some(1)
-        {
-            return Err("命令清单不完整".into());
+        for (list, count) in [(commands::global(), 3), (commands::control(), 1)] {
+            if list.as_array().map(Vec::len) != Some(count) {
+                return Err("命令清单不完整".into());
+            }
         }
         // 点歌缺东西不影响聊天，只说明原因。真的把辅助进程启动起来，才知道它在这个镜像里能不能用。
         if cfg.bot.music {
@@ -302,8 +296,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         }=>r?,
     };
     if mode == "--sync" {
-        return command_sync::sync(&api, &r, cfg.bot.shared_cards, command_sync::Mode::Explicit)
-            .await;
+        return command_sync::sync(&api, &r, command_sync::Mode::Explicit).await;
     }
     dsbot::log::init(&cfg.bot.log_level, &cfg.bot.timezone);
     dsbot::info!("dsbot {}（Rust）启动中", dsbot::VERSION);
@@ -400,7 +393,7 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
     let synced = async {
         if production && cfg.bot.sync_commands_on_start {
             let mode = command_sync::Mode::Startup;
-            command_sync::sync(&api, &r, cfg.bot.shared_cards, mode).await?;
+            command_sync::sync(&api, &r, mode).await?;
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     };

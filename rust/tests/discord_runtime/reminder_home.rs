@@ -24,9 +24,7 @@ fn bound_app() -> Result<App, Box<dyn std::error::Error>> {
 
 async fn switch_home(app: &App, bot: &mut Client<'_>, gid: i64) -> Test {
     let mut cmd = command(880 + gid as u64);
-    cmd["data"]["options"] = json!([{"name":"服务器","type":1,"options":[
-        {"name":"服务器","type":3,"value":gid.to_string()}
-    ]}]);
+    cmd["data"] = support::press(&format!("p8me:dm-sure:{gid}"));
     bot.event(event("INTERACTION_CREATE", cmd), app.at).await?;
     assert_eq!(app.db.dm_home(11)?, Some((gid, Some(900))));
     Ok(())

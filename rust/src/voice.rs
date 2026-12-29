@@ -13,8 +13,10 @@ use crate::{
         gateway::{Event, VoiceState},
         id,
     },
+    music::Board,
     textutil::one_line,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -27,9 +29,11 @@ use tokio::sync::{mpsc, oneshot};
 
 /// 一次点歌最多等多久。找歌、拿信息、进频道、等第一首下载，各有自己的时限，加起来不会超过它。
 const REQUEST_WAIT: Duration = Duration::from_secs(240);
-const CHOICES_WAIT: Duration = Duration::from_millis(2000);
+/// 只是看看在放什么，马上就有结果。
+const BOARD_WAIT: Duration = Duration::from_millis(2000);
 const RESTART: [f64; 4] = [5., 30., 120., 600.];
 const BROKEN: &str = "点歌的程序出错了，正在重启，过一会儿再点";
+const ODD: &str = "点歌的时候出错了";
 
 #[derive(Clone)]
 pub struct Voice(Rc<RefCell<Inner>>);
@@ -50,6 +54,23 @@ pub struct Ask {
     pub name: String,
     pub said: String,
     pub op: MusicOp,
+}
+
+/// 播放面板上的一次操作，和办完以后面板该写什么。
+#[derive(Clone, Debug, Deserialize)]
+pub struct Pressed {
+    #[serde(rename = "texts")]
+    text: [String; 1],
+    /// 他不在它放歌的语音频道里，所以什么都没做。
+    pub outside: bool,
+    /// 这次点上的那首，点错了就删它。
+    pub added: Option<String>,
+    pub board: Board,
+}
+impl Pressed {
+    pub fn text(&self) -> &str {
+        &self.text[0]
+    }
 }
 
 /// 辅助进程请这边按歌名搜 B站视频。
@@ -187,54 +208,45 @@ impl Voice {
         guild: u64,
         channel: u64,
         asks: &[Ask],
-        round: bool,
-    ) -> impl Future<Output = (Vec<String>, u64)> + use<> {
+    ) -> impl Future<Output = Vec<String>> + use<> {
         let count = asks.len();
-        let answer = self.0.borrow_mut().request(guild, channel, asks, round);
+        let answer = (self.0.borrow_mut()).request(guild, channel, asks, true);
         async move {
-            let failed = |text: &str| (vec![text.to_owned(); count.max(1)], 0);
-            let Some(answer) = answer else {
-                return failed(BROKEN);
-            };
-            match tokio::time::timeout(REQUEST_WAIT, answer).await {
-                Ok(Ok(done)) => {
-                    let texts = done["texts"].as_array().into_iter().flatten();
-                    let texts: Vec<_> =
-                        texts.filter_map(Value::as_str).map(str::to_owned).collect();
-                    if texts.is_empty() {
-                        return failed("点歌的时候出错了");
-                    }
-                    (texts, done["queued"].as_u64().unwrap_or(0))
-                }
-                Ok(Err(_)) => failed(BROKEN),
-                Err(_) => failed("点歌太久没有结果，过一会儿再试"),
+            let failed = |text: &str| vec![text.to_owned(); count.max(1)];
+            match done(answer, REQUEST_WAIT).await {
+                Ok(done) => match serde_json::from_value::<Vec<String>>(done["texts"].clone()) {
+                    Ok(texts) if !texts.is_empty() => texts,
+                    _ => failed(ODD),
+                },
+                Err(why) => failed(why),
             }
         }
     }
 
-    /// 从队列里删歌时列出来的选项。
-    pub fn choices(
+    /// 播放面板上的一次操作。马上交给辅助进程，办完才有结果。
+    pub fn press(
         &self,
         guild: u64,
-        typed: &str,
-    ) -> impl Future<Output = Vec<(String, String)>> + use<> {
-        let mut inner = self.0.borrow_mut();
-        let answer =
-            inner.ask(json!({"op":"choices","guild_id":guild,"typed":one_line(typed, 100)}));
+        channel: u64,
+        ask: Ask,
+    ) -> impl Future<Output = Result<Pressed, &'static str>> + use<> {
+        let answer = (self.0.borrow_mut()).request(guild, channel, &[ask], false);
+        async move { serde_json::from_value(done(answer, REQUEST_WAIT).await?).map_err(|_| ODD) }
+    }
+
+    /// 播放面板现在该写什么。
+    pub fn board(&self, guild: u64) -> impl Future<Output = Result<Board, &'static str>> + use<> {
+        let answer = (self.0.borrow_mut()).ask(json!({"op":"board","guild_id":guild}));
         async move {
-            let Some(answer) = answer else {
-                return Vec::new();
-            };
-            let Ok(Ok(done)) = tokio::time::timeout(CHOICES_WAIT, answer).await else {
-                return Vec::new();
-            };
-            done["choices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| Some((c[0].as_str()?.to_owned(), c[1].as_str()?.to_owned())))
-                .collect()
+            let mut done = done(answer, BOARD_WAIT).await?;
+            serde_json::from_value(done["board"].take()).map_err(|_| ODD)
         }
+    }
+
+    /// 他在不在这个服务器的语音频道里。
+    pub fn present(&self, guild: u64, user: u64) -> bool {
+        let inner = self.0.borrow();
+        (inner.guilds.get(&guild)).is_some_and(|g| g.people.contains_key(&user))
     }
 
     pub fn take_searches(&self) -> Vec<SongSearch> {
@@ -380,6 +392,18 @@ impl Voice {
     }
     pub fn failed(&self) -> bool {
         self.0.borrow().worker.is_none()
+    }
+}
+
+/// 等辅助进程办完。
+async fn done(
+    answer: Option<oneshot::Receiver<Value>>,
+    wait: Duration,
+) -> Result<Value, &'static str> {
+    match tokio::time::timeout(wait, answer.ok_or(BROKEN)?).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(_)) => Err(BROKEN),
+        Err(_) => Err("点歌太久没有结果，过一会儿再试"),
     }
 }
 

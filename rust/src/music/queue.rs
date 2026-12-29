@@ -1,19 +1,34 @@
-//! 对播放队列的操作：切歌、暂停、停止、删歌、清空、查看。/ds-music 和模型写的动作共用。
+//! 对播放队列的操作：切歌、暂停、停止、删歌、清空、查看。播放面板和模型写的动作共用。
 use super::{
     Source, Stage, Track, Voice, among,
-    links::{positions, squash, title_matches},
+    links::positions,
     player::{Guild, Player},
     same,
 };
 use crate::textutil::one_line;
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
 /// 看队列时最多列几首。
 const SHOWN: usize = 15;
-/// /ds-music 删除 输入时最多列几首，Discord 最多 25 个。
-const CHOICES: usize = 25;
+/// 播放面板的选单里最多列几首，Discord 最多 25 个。
+const LISTED: usize = 25;
 const NOT_PLAYING: &str = "现在没在放歌";
 const NOT_QUEUED: &str = "这首已经不在队列里了（可能刚放完，或者被删了）";
+
+/// 播放面板要写的：在哪里放、放到哪了、能删哪几首。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Board {
+    /// 它在哪个语音频道。
+    pub place: Option<String>,
+    pub playing: bool,
+    pub paused: bool,
+    /// 后面排着几首。
+    pub queued: usize,
+    pub text: String,
+    /// 显示的字和值。值是 "id:编号"，看过以后队列往前走了也不会删错。
+    pub songs: Vec<(String, String)>,
+}
 
 type Songs<A> = Vec<Rc<Track<A>>>;
 /// 找到的，和找不到的原因。
@@ -243,7 +258,7 @@ impl<'a, A> Sight<'a, A> {
     }
 }
 
-/// /ds-music 删除 输入时选的那一首。
+/// 播放面板上选的那一首。
 fn picked(target: &str) -> Option<u64> {
     let digits = target.strip_prefix("id:")?;
     let plain = (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
@@ -357,8 +372,8 @@ impl<S: Source + 'static, V: Voice + 'static> Player<S, V> {
         }
     }
 
-    /// 从队列里删歌。targets 每一项是队列里的编号（"2"、"第2首"、"2 3"、"2-4"）、歌名，或者 /ds-music 删除
-    /// 输入时选的那一首（"id:17"）。都没写就是这个人自己最近点的那首。删到正在放的那首就是切歌。
+    /// 从队列里删歌。targets 每一项是队列里的编号（"2"、"第2首"、"2 3"、"2-4"）、歌名，或者播放面板上
+    /// 选的那一首（"id:17"）。都没写就是这个人自己最近点的那首。删到正在放的那首就是切歌。
     /// 一次删好几首时，编号都按删之前的队列算。
     pub fn remove(
         &self,
@@ -608,60 +623,49 @@ impl<S: Source + 'static, V: Voice + 'static> Player<S, V> {
     }
 
     /// 后面排着几首。
-    pub fn queued(&self, id: u64) -> usize {
+    fn queued(&self, id: u64) -> usize {
         self.with(id, |g| g.queue.len()).unwrap_or(0)
     }
 
-    /// /ds-music 删除 输入时列出来的歌：显示的字和值。值是 "id:编号"，选好之后队列往前走了也不会删错。
-    /// typed 是已经输入的字：编号的开头，或者歌名、点歌的人的一部分。
-    pub fn choices(&self, id: u64, typed: &str) -> Vec<(String, String)> {
-        let typed = typed.split_whitespace().collect::<Vec<_>>().join(" ");
-        let numbers = positions(&typed);
-        if numbers.as_ref().is_some_and(|numbers| numbers.len() != 1) {
-            return Vec::new(); // 一次写了好几个编号：不列出来，照写的删
-        }
-        let listed = self.with(id, |g| {
-            let prefix = numbers.map(|numbers| match numbers[0] {
-                _ if typed.bytes().all(|b| b.is_ascii_digit()) => typed.clone(),
-                n if n < 0 => (g.queue.len() as i64 + n + 1).to_string(),
-                n => n.to_string(),
-            });
-            let fits = |place: &str, track: &Track<S::Audio>| {
-                if let Some(prefix) = &prefix {
-                    return place.starts_with(prefix.as_str());
-                }
-                let wanted = squash(&typed);
-                let words = [&track.song.title, &track.song.uploader, &track.name];
-                wanted.is_empty()
-                    || words.iter().any(|text| squash(text).contains(&wanted))
-                    || title_matches(&typed, &track.song.title, &track.song.uploader)
-            };
-            let current = g.current.iter().map(|track| (String::new(), track));
+    /// 这一轮最后点上的那首。已经放不成、被切掉了就没有。
+    pub fn added(&self, id: u64, round: &Round<S::Audio>) -> Option<String> {
+        let track = round.added.last()?;
+        let here = self.with(id, |g| {
+            let mut all = g.current.iter().chain(&g.queue);
+            all.any(|t| same(t, track))
+        })?;
+        here.then(|| track.choice())
+    }
+
+    /// 播放面板现在该写什么。正在放的那首排在最前面。
+    pub fn board(&self, id: u64) -> Board {
+        let here = self.0.voice.bot_channel(id);
+        let mut board = Board {
+            place: here.map(|here| self.0.voice.channel_name(here)),
+            text: self.queue_text(id, "\n"),
+            ..Board::default()
+        };
+        self.with(id, |g| {
+            board.playing = g.current.is_some();
+            board.paused = g.current.is_some() && g.paused;
+            board.queued = g.queue.len();
+            let current = g.current.iter().map(|track| ("正在放：".to_owned(), track));
             let queue = g.queue.iter().enumerate();
-            let rows = current.chain(queue.map(|(i, track)| ((i + 1).to_string(), track)));
-            let rows = rows
-                .filter(|(place, track)| fits(place, track))
-                .take(CHOICES);
-            rows.map(|(place, track)| {
-                let head = if place.is_empty() {
-                    "正在放：".into()
-                } else {
-                    format!("{place}. ")
-                };
-                let title = one_line(&track.song.title, 70);
-                let title = if title.is_empty() {
-                    "没有标题"
-                } else {
-                    &title
-                };
-                let name = format!("{head}{title}（{} 点的）", one_line(&track.name, 20));
-                (
-                    name.chars().take(100).collect(),
-                    format!("id:{}", track.serial),
-                )
-            })
-            .collect()
+            let rows = current.chain(queue.map(|(i, track)| (format!("{}. ", i + 1), track)));
+            board.songs = rows
+                .take(LISTED)
+                .map(|(head, track)| {
+                    let title = one_line(&track.song.title, 70);
+                    let title = if title.is_empty() {
+                        "没有标题"
+                    } else {
+                        &title
+                    };
+                    let name = format!("{head}{title}（{} 点的）", one_line(&track.name, 20));
+                    (name.chars().take(100).collect(), track.choice())
+                })
+                .collect();
         });
-        listed.unwrap_or_default()
+        board
     }
 }

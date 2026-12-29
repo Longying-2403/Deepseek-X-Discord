@@ -28,8 +28,13 @@ fn parts(answer: &Value) -> Vec<&Value> {
     out
 }
 
-/// 超过这些上限 Discord 会整条拒收，按钮点了就没反应。
+/// 超过这些上限 Discord 会整条拒收，按钮点了就没反应。只有本人看得到的面板。
 pub fn check(answer: &Value) {
+    check_seen_by(answer, false);
+}
+
+/// everyone：这个面板是不是大家都看得到。
+pub fn check_seen_by(answer: &Value, everyone: bool) {
     let parts = parts(answer);
     let data = &answer["data"];
     let mut ids = HashSet::new();
@@ -76,8 +81,8 @@ pub fn check(answer: &Value) {
             }
             18 => {
                 length(&p["label"], 1, 45)
-                    && length(&p["description"], 1, 100)
-                    && matches!(p["component"]["type"].as_u64(), Some(4 | 19))
+                    && (p["description"].is_null() || length(&p["description"], 1, 100))
+                    && matches!(p["component"]["type"].as_u64(), Some(3 | 4 | 19))
             }
             19 => {
                 all(&p["file_types"]).count() <= 10
@@ -95,7 +100,9 @@ pub fn check(answer: &Value) {
         return;
     }
     assert!(answer["type"] == 4 || answer["type"] == 7, "{answer}");
-    let flags = if answer["type"] == 4 { 32832 } else { 32768 };
+    // 新发的那条要写明只给本人看，换掉原来那条的时候不用写。
+    let private = answer["type"] == 4 && !everyone;
+    let flags = if private { 32832 } else { 32768 };
     assert_eq!(data["flags"], flags, "{answer}");
     assert_eq!(data["allowed_mentions"]["parse"], json!([]));
     assert!(data["content"].is_null());
@@ -173,7 +180,7 @@ pub fn fill(form: &Value, values: &[&str]) -> Value {
         .map(|(field, value)| {
             let input = &field["component"];
             let mut out = json!({"type":input["type"],"custom_id":input["custom_id"]});
-            if input["type"] == 19 {
+            if input["type"] == 19 || input["type"] == 3 {
                 out["values"] = json!([value]);
             } else {
                 out["value"] = json!(value);
@@ -182,4 +189,44 @@ pub fn fill(form: &Value, values: &[&str]) -> Value {
         })
         .collect();
     json!({"custom_id":form["data"]["custom_id"],"components":filled})
+}
+
+/// 使用手册里写这条命令的那张表，要和面板上从上到下能点的对得上：每一行、选单、下面的按钮。
+pub fn check_guide(command: &str, answer: &Value) {
+    let mut shown = Vec::new();
+    for p in parts(answer) {
+        match p["type"].as_u64().unwrap() {
+            1 => shown.extend(all(&p["components"]).filter_map(|b| b["label"].as_str())),
+            3 => shown.extend(p["placeholder"].as_str().unwrap().split('：').next()),
+            9 => shown.extend(
+                p["components"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .split("**")
+                    .nth(1),
+            ),
+            _ => {}
+        }
+    }
+    // 后面带着条数的，比如“提醒 3”。
+    let count = |c: char| c == ' ' || c.is_ascii_digit();
+    let mut shown: Vec<_> = (shown.iter()).map(|s| s.trim_end_matches(count)).collect();
+    shown.dedup();
+
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/guide.md");
+    let guide = std::fs::read_to_string(path).unwrap();
+    let title = format!("`{command}`");
+    let section = guide
+        .split("\n### ")
+        .find(|s| s.starts_with(&title))
+        .unwrap();
+    let table = section
+        .lines()
+        .skip_while(|line| !line.starts_with("|--"))
+        .skip(1);
+    let written: Vec<_> = table
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| line.split('|').nth(1).unwrap().trim())
+        .collect();
+    assert_eq!(written, shown, "{command} 的面板和使用手册对不上");
 }

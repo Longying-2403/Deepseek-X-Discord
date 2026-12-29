@@ -1,36 +1,38 @@
-//! 控制服专用命令。公告由 announce 处理，外围路由还会核对控制服务器。
-//! 确认按钮只带一次性编号，目标、状态和权限不从客户端传回的字符串恢复。
+//! 主人面板。只有主人能在控制服务器里用，外围路由还会再核对一次。写公告、发公告在 runtime 里。
+//! 要紧的操作先给看会怎样，再点一次才办：确认按钮只带编号，目标、状态和权限到时候重新核对。
+mod panel;
 mod texts;
 
 use super::{
     admin::{TextAccess, text_access},
-    commands::{Context, Interaction, choices, reply},
-    delivery::reminder_response,
+    commands::{Context, Interaction, reply},
     id,
     incoming::place,
+    pages::Click,
+    ui::{self, Tone},
 };
 use crate::{
-    config::{Level, RESET_WORDS, SPECS, Spec, format_value},
-    engine::{Engine, budget::Budget},
+    config::{Level, RESET_WORDS, SPECS, Spec},
+    engine::Engine,
     models::ChannelPlace,
     render::neutralize,
-    settings::{Context as Target, Scope},
+    settings::Context as Target,
     store::{
         Store,
         groups::{self, group_name},
         sync::SyncError,
     },
-    textutil::{DISCORD_LIMIT, one_line},
+    textutil::{DISCORD_LIMIT, discord_safe, one_line},
 };
+use panel::At;
 use rusqlite::Result;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 type Guilds = BTreeMap<u64, Value>;
 
-fn option<'a>(i: &'a Interaction, key: &str) -> &'a str {
-    i.options[key].as_str().unwrap_or_default().trim()
-}
+const EXPIRED: &str = "这个按钮已经失效了，请重新输入 `/dsowner`。";
+const CONFIRM_SECONDS: f64 = 120.;
 
 fn specs() -> impl Iterator<Item = &'static Spec> {
     [Level::Owner, Level::Admin].into_iter().flat_map(|level| {
@@ -63,123 +65,37 @@ fn available(guilds: &Guilds, gid: u64) -> bool {
         .is_some_and(|g| id(&g["id"]) == Some(gid) && g["unavailable"] != true)
 }
 
-fn set(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>, guilds: &Guilds) -> Result<Value> {
-    let key = option(i, "参数");
-    let Some(s) = specs().find(|s| s.key == key || s.label == key) else {
-        return Ok(reply("没有这个参数，请从列表中选择。"));
-    };
-    let (scope, label) = match option(i, "服务器id") {
-        "" => (Scope::Global, "全局默认".to_string()),
-        raw => {
-            let Some(gid) = id(&json!(raw)) else {
-                return Ok(reply("服务器 ID 应该是一串数字。"));
-            };
-            if !available(guilds, gid) {
-                return Ok(reply("这个服务器不可用，未修改任何设置。"));
-            }
-            if s.key == "global_daily_budget_usd" {
-                return Ok(reply("全局预算只对所有服务器生效，请留空服务器 ID。"));
-            }
-            (Scope::Guild(gid), guild_name(guilds, gid as i64))
-        }
-    };
-    let raw = option(i, "值");
-    let change = if RESET_WORDS.contains(&raw) {
-        e.settings
-            .unset(scope, s.key)
-            .map(|_| "已恢复默认值".to_string())
-    } else {
-        e.settings
-            .set(scope, s.key, &json!(raw))
-            .map(|value| format!("= {}\n{}", format_value(s, &value), s.help))
-    };
-    let result = match change {
-        Ok(desc) => {
-            e.refresh_privacy(ctx.now)?;
-            format!("{label}「{}」{desc}", s.label)
-        }
-        Err(err) => format!("未修改参数。{err}"),
-    };
-    Ok(reply(result))
-}
-
-fn overview(
-    e: &Engine<'_>,
+/// 改一项设置，返回写在面板上的话。
+fn change(
+    at: &At<'_>,
+    e: &mut Engine<'_>,
     ctx: &Context<'_>,
-    guilds: &Guilds,
-    page: Option<usize>,
-) -> Result<Value> {
-    let day = Budget::new(ctx.db, ctx.cfg)?.day(ctx.now)?;
-    let spend = ctx.db.spend_by_guild(&day)?;
-    let limit = |key, guild_id| {
-        e.settings
-            .get(
-                key,
-                Target {
-                    guild_id,
-                    ..Default::default()
-                },
-            )
-            .and_then(Value::as_f64)
-            .unwrap_or_default()
+    spec: &Spec,
+    raw: &str,
+) -> Result<String> {
+    let reset = raw == "-" || RESET_WORDS.contains(&raw);
+    let saved = if reset {
+        e.settings.unset(at.scope(), spec.key)
+    } else {
+        let done = e.settings.set(at.scope(), spec.key, &json!(raw));
+        done.map(|_| ())
     };
-    let mut header = format!(
-        "**{day} 花费总览**　合计 ${:.4}，全局上限 ${}",
-        spend.values().sum::<f64>(),
-        limit("global_daily_budget_usd", None)
-    );
-    if e.paused(ctx.now) {
-        header.push_str("\n⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）");
+    if let Err(why) = saved {
+        return Ok(format!("⚠️ 没改：{}", discord_safe(&why)));
     }
-    // 每页都保留合计和警告，给页码留出余量。服务器名可能含有占两个 UTF-16 单元的表情。
-    let budget = DISCORD_LIMIT - header.encode_utf16().count() - 48;
-    let mut left = budget;
-    let mut pages = vec![header.clone()];
-    let cost = |gid: &u64| spend.get(&(*gid as i64)).copied().unwrap_or_default();
-    let mut order: Vec<_> = guilds.keys().copied().collect();
-    order.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
-    for gid in order {
-        let stats = ctx.db.day_stats(&day, Some(gid as i64), None)?;
-        let hit = stats
-            .hit_rate
-            .map(|p| format!(" · 命中率 {:.0}%", p * 100.))
-            .unwrap_or_default();
-        let group = ctx
-            .db
-            .group_of(gid as i64)?
-            .map(|g| format!(" · {}", group_name(g)))
-            .unwrap_or_default();
-        let row = format!(
-            "\n{}　${:.4} / ${} · 调用 {} 次{}{hit}{group}",
-            guild_name(guilds, gid as i64),
-            cost(&gid),
-            limit("daily_budget_usd", Some(gid)),
-            stats.calls,
-            super::commands::estimate_note(stats.estimates)
-        );
-        let size = row.encode_utf16().count();
-        if size > left {
-            pages.push(header.clone());
-            left = budget;
-        }
-        pages.last_mut().unwrap().push_str(&row);
-        left -= size;
-    }
-    let count = pages.len();
-    let index = page.unwrap_or_default().min(count - 1);
-    let text = &mut pages[index];
-    if count > 1 {
-        text.push_str(&format!("\n第 {} / {count} 页", index + 1));
-    }
-    let mut response = reminder_response(text, page.is_some());
-    if count > 1 {
-        let next = (index + 1) % count;
-        response["data"]["components"] = json!([{"type":1,"components":[{
-            "type":2,"style":2,"label":if next == 0 {"回到首页"} else {"下一页"},
-            "custom_id":format!("p8owner:overview:{next}")
-        }]}]);
-    }
-    Ok(response)
+    e.refresh_privacy(ctx.now)?;
+    let room = Target {
+        guild_id: at.guild,
+        ..Default::default()
+    };
+    let now = discord_safe(&panel::show(e, room, spec));
+    let place = discord_safe(&at.place());
+    let how = if reset {
+        "不单独设了，现在是"
+    } else {
+        "改成了"
+    };
+    Ok(format!("✅ {place}：「{}」{how}「{now}」", spec.label))
 }
 
 fn channels(guilds: &Guilds) -> impl Iterator<Item = (u64, &Value, &Value)> {
@@ -384,98 +300,7 @@ fn unlinked_notices(members: &[(u64, String)], gone: u64) -> Vec<(u64, String)> 
         .collect()
 }
 
-fn resolve(guilds: &Guilds, raw: &str) -> Result<u64, String> {
-    let text = raw
-        .strip_prefix("<#")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(raw);
-    if let Some(cid) = id(&json!(text)) {
-        return Ok(cid);
-    }
-    let want = raw.to_lowercase();
-    let mut matches = channels(guilds).filter_map(|(cid, g, ch)| {
-        let n = ch["name"].as_str()?.to_lowercase();
-        let server = g["name"].as_str()?.to_lowercase();
-        (want.trim_start_matches('#').trim() == n
-            || want == format!("{server} · #{n}")
-            || want == format!("{server} #{n}")
-            || want == format!("{server} {n}"))
-        .then_some(cid)
-    });
-    let cid = matches
-        .next()
-        .ok_or("没有找到这个文字频道，请从列表中选择。")?;
-    if matches.next().is_some() {
-        return Err("有多个同名频道，请从列表中选择。".into());
-    }
-    Ok(cid)
-}
-
-fn autocomplete(i: &Interaction, db: &Store, guilds: &Guilds) -> Result<Value> {
-    let filter = option(i, i.focus.as_deref().unwrap_or_default()).to_lowercase();
-    if i.path == "设置" {
-        return Ok(choices(
-            specs()
-                .filter(|s| {
-                    [s.key, s.label, s.help]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&filter))
-                })
-                .map(|s| json!({"name":s.label,"value":s.key}))
-                .collect(),
-        ));
-    }
-    let mut labels = BTreeMap::new();
-    if i.path.starts_with("服务器组 ") {
-        for &gid in guilds.keys() {
-            labels.insert(gid, guild_name(guilds, gid as i64));
-        }
-        for (group, members) in db.groups()? {
-            for gid in members {
-                let label = labels.entry(gid as u64).or_insert_with(|| gid.to_string());
-                label.push_str(&format!(" · {}", group_name(group)));
-            }
-        }
-    } else if i.path.starts_with("chatsync ") {
-        for (cid, g, ch) in channels(guilds) {
-            let label = format!(
-                "{} · #{}",
-                g["name"].as_str().unwrap_or_default(),
-                ch["name"].as_str().unwrap_or_default()
-            );
-            labels.insert(cid, label);
-        }
-        for (sync, members) in db.syncs()? {
-            for cid in members {
-                let label = labels
-                    .entry(cid as u64)
-                    .or_insert_with(|| format!("频道 {cid}（已暂停）"));
-                label.push_str(&format!(" · 连通{}", group_name(sync)));
-            }
-        }
-    }
-    let mut sorted: Vec<_> = labels
-        .into_iter()
-        .filter(|(id, s)| s.to_lowercase().contains(&filter) || id.to_string().contains(&filter))
-        .collect();
-    sorted.sort_by_cached_key(|(_, s)| s.to_lowercase());
-    Ok(choices(
-        sorted
-            .into_iter()
-            .take(25)
-            .map(|(id, name)| json!({"name":name,"value":id.to_string()}))
-            .collect(),
-    ))
-}
-
-fn list(e: &Engine<'_>, ctx: &Context<'_>, guilds: &Guilds, sync: bool) -> Result<Value> {
-    Ok(reply(if sync {
-        texts::syncs(ctx, guilds)?
-    } else {
-        texts::groups(e, ctx, guilds)?
-    }))
-}
-
+/// 要再点一次才办的事。
 #[derive(Clone, Copy)]
 enum Action {
     Delete(i64),
@@ -497,21 +322,15 @@ fn database(_: rusqlite::Error) -> String {
 }
 
 impl Action {
-    fn parse(i: &Interaction, guilds: &Guilds) -> Result<Self, String> {
-        let number = |key| {
-            id(&json!(option(i, key)))
-                .map(|id| id as i64)
-                .ok_or_else(|| format!("{key} 应该是有效的数字 ID。"))
-        };
-        let channel = |key| resolve(guilds, option(i, key));
-        Ok(match i.path.as_str() {
-            "删除人设卡" => Self::Delete(number("用户id")?),
-            "服务器组 连起来" => Self::Join(number("服务器")?, number("连到")?),
-            "服务器组 退出" => Self::Leave(number("服务器")?),
-            "chatsync 连通" => Self::Connect(channel("频道")?, channel("连到")?),
-            "chatsync 断开" => Self::Disconnect(channel("频道")?),
-            _ => return Err("没有这个主人命令。".into()),
-        })
+    /// 确认页的标题、办完或者取消以后回到哪一页、确认按钮上的字。
+    fn page(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Delete(_) => ("删除人设卡", "home", "确认删除"),
+            Self::Join(..) => ("连成服务器组", "groups", "确认连起来"),
+            Self::Leave(_) => ("退出服务器组", "groups", "确认退出"),
+            Self::Connect(..) => ("连通频道", "links", "确认连通"),
+            Self::Disconnect(_) => ("断开连通", "links", "确认断开"),
+        }
     }
 
     // 只保留计划和元数据。确认前再计算一次，避免将旧授权用于新的成员范围。
@@ -676,121 +495,201 @@ impl Owner {
         ctx: &Context<'_>,
         guilds: &Guilds,
     ) -> Result<Value> {
-        if ctx.owner != Some(i.user)
-            || i.user == 0
-            || i.guild.is_none()
-            || i.kind != 3 && i.command != "dsowner"
-        {
-            return Ok(if i.kind == 4 {
-                choices(vec![])
-            } else {
-                reply("仅限 Bot 主人在控制服务器使用。")
-            });
+        if ctx.owner != Some(i.user) || i.user == 0 || i.guild.is_none() {
+            return Ok(reply("仅限 Bot 主人在控制服务器使用。"));
         }
         self.pending.retain(|_, p| p.expires > ctx.now);
-        match i.kind {
-            4 => return autocomplete(i, ctx.db, guilds),
-            3 => {
-                // 翻页只传页码，权限已重新核对，用量和暂停状态也要重新查。
-                if let Some(page) = i
-                    .custom_id
-                    .strip_prefix("p8owner:overview:")
-                    .and_then(|s| s.parse().ok())
-                {
-                    return overview(e, ctx, guilds, Some(page));
+        let whole = At {
+            guilds,
+            guild: None,
+        };
+        if i.kind == 2 {
+            let blocks = panel::home(&whole, e, ctx, "")?;
+            return Ok(ui::panel(false, Tone::Normal, blocks));
+        }
+        let Some((code, click)) = panel::click(&i.custom_id) else {
+            return Ok(reply(EXPIRED));
+        };
+        let Some(at) = At::new(guilds, code) else {
+            return Ok(view(panel::home(&whole, e, ctx, UNSEEN)?));
+        };
+        let answer = if i.kind == 5 {
+            self.submit(i, &click, &at, e, ctx)?
+        } else {
+            self.press(i, &click, &at, e, ctx)?
+        };
+        Ok(answer.unwrap_or_else(|| reply(EXPIRED)))
+    }
+
+    /// 点了按钮、选了选单。认不出来的返回 None。
+    fn press(
+        &mut self,
+        i: &Interaction,
+        click: &Click<'_>,
+        at: &At<'_>,
+        e: &mut Engine<'_>,
+        ctx: &Context<'_>,
+    ) -> Result<Option<Value>> {
+        let picked = i.options["value"].as_str().unwrap_or("");
+        let chosen: u64 = picked.parse().unwrap_or(0);
+        let (page, first) = (click.number(0), click.arg(1).parse().unwrap_or(0));
+        Ok(Some(match click.verb {
+            "home" => view(panel::home(at, e, ctx, "")?),
+            "go" | "cost-pick" => match At::new(at.guilds, picked) {
+                Some(at) => view(panel::home(&at, e, ctx, "")?),
+                None => view(panel::home(at, e, ctx, UNSEEN)?),
+            },
+            "cost" => view(panel::costs(at, e, ctx, page)?),
+            "mine" | "more" => return Ok(panel::item(at, e, picked, "").map(view)),
+            "ask" => return Ok(panel::ask(at, e, click.arg(0))),
+            "put" => {
+                let (spec, raw) = (panel::find(at, click.arg(0)), click.arg(1));
+                let Some(spec) = spec.filter(|_| !raw.is_empty()) else {
+                    return Ok(None);
+                };
+                let notice = change(at, e, ctx, spec, raw)?;
+                return Ok(panel::item(at, e, spec.key, &notice).map(view));
+            }
+            "news" => view(panel::news(at)),
+
+            "groups" => view(panel::groups(at, e, ctx, "")?),
+            "join" => view(panel::join(at, ctx, page, first)?),
+            "join-pick" if first == 0 => view(panel::join(at, ctx, 0, chosen)?),
+            "join-pick" => {
+                let action = Action::Join(first as i64, chosen as i64);
+                self.propose(i, at, e, ctx, action)?
+            }
+            "leave" => view(panel::leave(at, ctx, page)?),
+            "leave-pick" => self.propose(i, at, e, ctx, Action::Leave(chosen as i64))?,
+
+            "links" => view(panel::links(at, ctx, "")?),
+            "side" => view(panel::side(at, ctx, page, first)?),
+            "side-pick" => view(panel::room(at, ctx, 0, chosen, first)?),
+            "room" | "room-pick" => {
+                // first 在这里是频道所在的服务器，前面选好的频道再往后一位。
+                let other = click.arg(2).parse().unwrap_or(0);
+                match (click.verb, other) {
+                    ("room", _) => view(panel::room(at, ctx, page, first, other)?),
+                    (_, 0) => view(panel::side(at, ctx, 0, chosen)?),
+                    _ => self.propose(i, at, e, ctx, Action::Connect(other, chosen))?,
                 }
-                return self.confirm(i, e, ctx, guilds);
             }
-            2 => {}
-            _ => return Ok(reply("无效的交互。")),
-        }
-        match i.path.as_str() {
-            "设置" => return set(i, e, ctx, guilds),
-            "总览" => return overview(e, ctx, guilds, None),
-            "服务器组 查看" | "chatsync 查看" => {
-                return list(e, ctx, guilds, i.path.starts_with("chatsync"));
+            "unlink" => view(panel::unlink(at, ctx, page)?),
+            "unlink-pick" => self.propose(i, at, e, ctx, Action::Disconnect(chosen))?,
+
+            "card" => panel::card_form(at),
+            "yes" => self.confirm(i, click.arg(0), at, e, ctx)?,
+            _ => return Ok(None),
+        }))
+    }
+
+    /// 交了弹窗。
+    fn submit(
+        &mut self,
+        i: &Interaction,
+        click: &Click<'_>,
+        at: &At<'_>,
+        e: &mut Engine<'_>,
+        ctx: &Context<'_>,
+    ) -> Result<Option<Value>> {
+        let given = |key: &str| i.options[key].as_str().map(str::trim);
+        match click.verb {
+            "fill" => {
+                let (Some(spec), Some(raw)) = (panel::find(at, click.arg(0)), given("text")) else {
+                    return Ok(None);
+                };
+                let notice = change(at, e, ctx, spec, raw)?;
+                Ok(panel::item(at, e, spec.key, &notice).map(view))
             }
-            _ => {}
+            "card-who" => {
+                let user = given("user").and_then(|s| id(&json!(s)));
+                Ok(Some(match user {
+                    Some(user) => self.propose(i, at, e, ctx, Action::Delete(user as i64))?,
+                    None => {
+                        let notice = "⚠️ 没有删：用户 ID 是一串数字。";
+                        view(panel::home(at, e, ctx, notice)?)
+                    }
+                }))
+            }
+            _ => Ok(None),
         }
-        let action = match Action::parse(i, guilds) {
-            Ok(a) => a,
-            Err(msg) => return Ok(reply(msg)),
-        };
+    }
+
+    /// 先写清楚会怎样，等着再点一次。办不了的话说原因。
+    fn propose(
+        &mut self,
+        i: &Interaction,
+        at: &At<'_>,
+        e: &mut Engine<'_>,
+        ctx: &Context<'_>,
+        action: Action,
+    ) -> Result<Value> {
         e.refresh_privacy(ctx.now)?;
-        let preview = match action.preview(e, ctx, guilds) {
-            Ok(p) => p,
-            Err(msg) => return Ok(reply(msg)),
+        let preview = match action.preview(e, ctx, at.guilds) {
+            Ok(preview) => preview,
+            Err(why) => return after(at, e, ctx, action, &format!("⚠️ {why}")),
         };
-        if self.pending.len() >= 32 {
-            return Ok(reply("待确认的操作过多，请先取消旧操作。"));
-        }
-        let mut response = reply(&preview.text);
-        let token = rand::random::<u64>();
-        response["data"]["components"] = json!([{"type":1,"components":[
-            {"type":2,"style":4,"label":"确认","custom_id":format!("p8owner:yes:{token}")},
-            {"type":2,"style":2,"label":"取消","custom_id":format!("p8owner:no:{token}")}
-        ]}]);
+        let page = panel::sure(at, action.page(), &preview.text, i.id);
         self.pending.insert(
-            token,
+            i.id,
             Pending {
                 action,
                 user: i.user,
                 guild: i.guild,
                 channel: i.channel,
-                expires: ctx.now + 120.,
+                expires: ctx.now + CONFIRM_SECONDS,
                 preview,
             },
         );
-        Ok(response)
+        Ok(page)
     }
 
     /// 频道里正说着话，这会儿不能换记录。按钮留着，说完再点一次就行。
-    fn later(&mut self, token: u64, mut pending: Pending, targets: Vec<NoticeTarget>) -> Value {
+    fn later(
+        &mut self,
+        at: &At<'_>,
+        key: u64,
+        mut pending: Pending,
+        targets: Vec<NoticeTarget>,
+    ) -> Value {
+        const BUSY: &str = "⚠️ 频道里有一轮对话还没说完，这次没改。过几秒再点一次确认。";
+        let text = format!("{BUSY}\n\n{}", pending.preview.text);
+        let page = panel::sure(at, pending.action.page(), &text, key);
         pending.preview.targets = targets;
-        self.pending.insert(token, pending);
-        reply("频道里有一轮对话还没说完，这次没改。过几秒再点一次“确认”。")
+        self.pending.insert(key, pending);
+        page
     }
 
     fn confirm(
         &mut self,
         i: &Interaction,
+        key: &str,
+        at: &At<'_>,
         e: &mut Engine<'_>,
         ctx: &Context<'_>,
-        guilds: &Guilds,
     ) -> Result<Value> {
-        let Some((op, token)) = i
-            .custom_id
-            .strip_prefix("p8owner:")
-            .and_then(|s| s.split_once(':'))
-            .and_then(|(op, s)| Some((op, s.parse::<u64>().ok()?)))
-        else {
-            return Ok(reply("未知的确认请求。"));
+        let guilds = at.guilds;
+        let key = key.parse().unwrap_or(0);
+        let mine = (self.pending.get(&key))
+            .is_some_and(|p| (p.user, p.guild, p.channel) == (i.user, i.guild, i.channel));
+        let Some(mut pending) = mine.then(|| self.pending.remove(&key)).flatten() else {
+            let notice = "⚠️ 没有动：超过 2 分钟没确认，或者已经点过一次了。要做的话重新选一次。";
+            return Ok(view(panel::home(at, e, ctx, notice)?));
         };
-        if !matches!(op, "yes" | "no")
-            || !self
-                .pending
-                .get(&token)
-                .is_some_and(|p| p.user == i.user && p.guild == i.guild && p.channel == i.channel)
-        {
-            return Ok(reply("请求已失效，请重新执行命令。"));
-        }
-        let mut pending = self.pending.remove(&token).expect("checked");
-        let update = |msg: &str| reminder_response(msg, true);
-        if op == "no" {
-            return Ok(update("已取消。"));
-        }
+        let action = pending.action;
         e.refresh_privacy(ctx.now)?;
-        if pending.action.preview(e, ctx, guilds).as_ref() != Ok(&pending.preview) {
-            return Ok(update("状态或权限已变化，请重新执行命令。"));
+        if action.preview(e, ctx, guilds).as_ref() != Ok(&pending.preview) {
+            let notice = "⚠️ 没有动：状态或权限刚刚变过，请重新选一次。";
+            return after(at, e, ctx, action, notice);
         }
         // 断开以后就查不到了：名字、原来有谁先记下。
         let targets = std::mem::take(&mut pending.preview.targets);
         let before: Vec<_> = targets.iter().map(|t| (t.cid, t.label.clone())).collect();
         let mut notices = Vec::new();
-        let msg = match pending.action {
+        let msg = match action {
             Action::Delete(uid) => {
                 let Some(cards) = e.cards else {
-                    return Ok(update("未启用人设卡。"));
+                    return after(at, e, ctx, action, "⚠️ 未启用人设卡。");
                 };
                 let (count, versions) = cards.delete_user(uid, ctx.now)?;
                 let notes = e.clear_dm_memory(uid, ctx.now)?;
@@ -800,16 +699,16 @@ impl Owner {
             }
             Action::Join(a, b) => match e.link_guilds(a, b, ctx.now) {
                 Ok(done) => texts::joined(&done, ctx.cfg, guilds),
-                Err(err) => err.to_string(),
+                Err(err) => return after(at, e, ctx, action, &format!("⚠️ {err}")),
             },
             Action::Leave(gid) => match e.unlink_guild(gid, ctx.now) {
                 Ok(done) => texts::left(&done, ctx.cfg, guilds),
-                Err(err) => err.to_string(),
+                Err(err) => return after(at, e, ctx, action, &format!("⚠️ {err}")),
             },
             Action::Connect(a, b) => {
                 for cid in targets.iter().map(|t| t.cid) {
                     let Some(p) = locate(guilds, cid).filter(|p| p.public) else {
-                        return Ok(update("频道不再公开。"));
+                        return after(at, e, ctx, action, "⚠️ 没有连：频道不再公开。");
                     };
                     let label = guilds
                         .get(&p.guild_id)
@@ -837,8 +736,8 @@ impl Owner {
                             join(names.iter().map(|(_, n)| n.as_str()))
                         )
                     }
-                    Err(SyncError::Busy) => return Ok(self.later(token, pending, targets)),
-                    Err(err) => return Ok(update(&err.to_string())),
+                    Err(SyncError::Busy) => return Ok(self.later(at, key, pending, targets)),
+                    Err(err) => return after(at, e, ctx, action, &format!("⚠️ {err}")),
                 }
             }
             Action::Disconnect(cid) => {
@@ -848,8 +747,8 @@ impl Owner {
                         notices = unlinked_notices(&before, cid);
                         texts::disconnected(&before, cid, group, (&left, &rest), &stale)
                     }
-                    Err(SyncError::Busy) => return Ok(self.later(token, pending, targets)),
-                    Err(err) => return Ok(update(&err.to_string())),
+                    Err(SyncError::Busy) => return Ok(self.later(at, key, pending, targets)),
+                    Err(err) => return after(at, e, ctx, action, &format!("⚠️ {err}")),
                 }
             }
         };
@@ -870,6 +769,28 @@ impl Owner {
                 self.notices.push((cid, target.label.clone(), notice));
             }
         }
-        Ok(update(&with_warnings(msg, warnings)))
+        let done = with_warnings(format!("✅ {msg}"), warnings);
+        after(at, e, ctx, action, &done)
     }
+}
+
+const UNSEEN: &str = "⚠️ 那个服务器现在看不到了，这里是全局默认。";
+
+fn view(blocks: Vec<Value>) -> Value {
+    ui::panel(true, Tone::Normal, blocks)
+}
+
+/// 办完、没办成以后回到它原来那一页，结果写在标题下面。
+fn after(
+    at: &At<'_>,
+    e: &Engine<'_>,
+    ctx: &Context<'_>,
+    action: Action,
+    notice: &str,
+) -> Result<Value> {
+    Ok(view(match action.page().1 {
+        "groups" => panel::groups(at, e, ctx, notice)?,
+        "links" => panel::links(at, ctx, notice)?,
+        _ => panel::home(at, e, ctx, notice)?,
+    }))
 }

@@ -44,10 +44,9 @@ pub fn now() -> f64 {
 pub async fn sync_commands(
     api: &impl Api,
     r: &Restrictions,
-    shared: bool,
 ) -> std::result::Result<(), DiscordError> {
     let mut failed = None;
-    for (guild, path, body) in commands::targets(r, shared) {
+    for (guild, path, body) in commands::targets(r) {
         if let Err(err) = api.call("PUT", &path, Some(body)).await {
             if guild.is_none() {
                 return Err(err);

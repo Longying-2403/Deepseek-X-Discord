@@ -25,9 +25,9 @@ impl Api for ApiMock {
             assert_eq!(
                 body,
                 Some(if is_control {
-                    commands::control(false)
+                    commands::control()
                 } else {
-                    commands::global(false)
+                    commands::global()
                 })
             );
         } else {
@@ -55,14 +55,14 @@ fn fail(status: u16) -> Reply {
 const PATH: &str = "/applications/999/guilds/1/commands";
 
 async fn run(api: &ApiMock, mode: Mode) -> Result<Verified> {
-    group(api, mode, PATH, &commands::control(false), 999, Some(1)).await
+    group(api, mode, PATH, &commands::control(), 999, Some(1)).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn failed_control_write_with_safe_existing_commands_keeps_other_scopes_running() -> Result<()>
 {
-    let global = commands::global(false);
-    let mut old = commands::control(false);
+    let global = commands::global();
+    let mut old = commands::control();
     old[0]["default_member_permissions"] = json!("32");
     old[0]["description"] = "此前的描述".into();
     old[0]["application_id"] = "999".into();
@@ -72,8 +72,8 @@ async fn failed_control_write_with_safe_existing_commands_keeps_other_scopes_run
         Ok(global),
         fail(403),
         Ok(old),
-        Ok(commands::control(false)),
-        Ok(commands::control(false)),
+        Ok(commands::control()),
+        Ok(commands::control()),
     ]);
     let policy = Restrictions {
         application: 999,
@@ -83,7 +83,7 @@ async fn failed_control_write_with_safe_existing_commands_keeps_other_scopes_run
         channels: vec![],
         direct_messages: true,
     };
-    sync(&api, &policy, false, Mode::Startup).await?;
+    sync(&api, &policy, Mode::Startup).await?;
     let calls = api.calls.borrow();
     assert_eq!(calls.len(), 6);
     assert_eq!(calls[2].1, PATH);
@@ -93,7 +93,7 @@ async fn failed_control_write_with_safe_existing_commands_keeps_other_scopes_run
 
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_sync_fails_on_write_readback_and_partial_results() {
-    let c = commands::control(false);
+    let c = commands::control();
     let api = ApiMock::script([fail(503)]);
     assert!(run(&api, Mode::Explicit).await.is_err());
     for read in [fail(503), Ok(json!([]))] {
@@ -104,7 +104,7 @@ async fn explicit_sync_fails_on_write_readback_and_partial_results() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn readback_retries_once_without_another_write_and_requires_evidence() -> Result<()> {
-    let api = ApiMock::script([Ok(commands::control(false)), fail(503), fail(503)]);
+    let api = ApiMock::script([Ok(commands::control()), fail(503), fail(503)]);
     assert_eq!(run(&api, Mode::Startup).await?, Verified::WriteReceipt);
     assert_eq!(
         api.calls
@@ -121,11 +121,7 @@ async fn readback_retries_once_without_another_write_and_requires_evidence() -> 
 
 #[tokio::test(flavor = "current_thread")]
 async fn transient_write_failure_retries_once_and_unauthorized_fails_immediately() -> Result<()> {
-    let api = ApiMock::script([
-        fail(503),
-        Ok(commands::control(false)),
-        Ok(commands::control(false)),
-    ]);
+    let api = ApiMock::script([fail(503), Ok(commands::control()), Ok(commands::control())]);
     assert_eq!(run(&api, Mode::Startup).await?, Verified::ReadBack);
     assert_eq!(api.calls.borrow().len(), 3);
     assert!(
@@ -135,7 +131,7 @@ async fn transient_write_failure_retries_once_and_unauthorized_fails_immediately
     );
     assert!(
         run(
-            &ApiMock::script([Ok(commands::control(false)), fail(401)]),
+            &ApiMock::script([Ok(commands::control()), fail(401)]),
             Mode::Startup
         )
         .await
@@ -146,7 +142,7 @@ async fn transient_write_failure_retries_once_and_unauthorized_fails_immediately
 
 #[tokio::test(flavor = "current_thread")]
 async fn denied_write_is_not_replayed_while_retrying_readback() -> Result<()> {
-    let api = ApiMock::script([fail(403), fail(503), Ok(commands::control(false))]);
+    let api = ApiMock::script([fail(403), fail(503), Ok(commands::control())]);
     assert_eq!(run(&api, Mode::Startup).await?, Verified::Existing);
     assert_eq!(api.calls.borrow()[1].0, "GET");
     assert_eq!(api.calls.borrow()[2].0, "GET");
@@ -157,7 +153,7 @@ async fn denied_write_is_not_replayed_while_retrying_readback() -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn startup_allows_a_known_subset_but_not_ambiguous_scope() -> Result<()> {
-    let global = commands::global(false);
+    let global = commands::global();
     let path = "/applications/999/commands";
     let mut subset = json!([global[0]]);
     subset[0]["contexts"] = json!([0]);
@@ -177,7 +173,7 @@ async fn startup_allows_a_known_subset_but_not_ambiguous_scope() -> Result<()> {
     assert!(!compatible(&duplicated, &global, 999, None));
     subset[0]["contexts"] = Value::Null;
     assert!(!compatible(&subset, &global, 999, None));
-    let mut wrong_receipt = commands::control(false);
+    let mut wrong_receipt = commands::control();
     wrong_receipt[0]["guild_id"] = json!("2");
     assert!(
         run(&ApiMock::script([Ok(wrong_receipt)]), Mode::Startup)
@@ -189,14 +185,14 @@ async fn startup_allows_a_known_subset_but_not_ambiguous_scope() -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn missing_dm_context_can_only_be_used_as_a_verified_subset() -> Result<()> {
-    let global = commands::global(false);
+    let global = commands::global();
     let path = "/applications/999/commands";
     let mut actual = global.clone();
     let index = actual
         .as_array()
         .unwrap()
         .iter()
-        .position(|v| v["name"] == "ds-dm")
+        .position(|v| v["name"] == "ds")
         .unwrap();
     actual[index]["contexts"] = json!([0]);
     actual[index]
@@ -223,9 +219,9 @@ async fn missing_dm_context_can_only_be_used_as_a_verified_subset() -> Result<()
 /// 应用在后台允许“装给个人”时，Discord 给没写范围的命令补上 [0, 1]，不能因此启动不了。
 #[tokio::test(flavor = "current_thread")]
 async fn commands_of_an_app_that_users_may_install_are_accepted() {
-    let mut actual = commands::control(false);
+    let mut actual = commands::control();
     actual[0]["integration_types"] = json!([0, 1]);
-    let api = ApiMock::script([Ok(commands::control(false)), Ok(actual)]);
+    let api = ApiMock::script([Ok(commands::control()), Ok(actual)]);
     assert!(run(&api, Mode::Startup).await.is_ok());
 }
 
@@ -237,19 +233,23 @@ async fn stale_permissions_wrong_scope_and_changed_arguments_never_fall_back() {
         ("application_id", json!("987")),
         ("contexts", json!([0, 1])),
         ("dm_permission", json!(true)),
-        ("options", json!([])),
+        ("options", json!([{"name":"值","type":3}])),
         ("integration_types", json!([1])),
     ] {
-        let mut actual = commands::control(false);
+        let mut actual = commands::control();
         actual[0][key] = value;
-        let api = ApiMock::script([Ok(commands::control(false)), Ok(actual)]);
+        let api = ApiMock::script([Ok(commands::control()), Ok(actual)]);
         assert!(run(&api, Mode::Startup).await.is_err(), "{key}");
     }
-    let mut global = commands::global(false);
-    global[0] = commands::control(false)[0].clone();
-    assert!(!compatible(&global, &commands::global(false), 999, None));
-    let mut changed = commands::control(false);
-    changed[0]["options"][0]["type"] = json!(99);
-    let api = ApiMock::script([fail(403), Ok(changed)]);
-    assert!(run(&api, Mode::Startup).await.is_err());
+    let mut global = commands::global();
+    global[0] = commands::control()[0].clone();
+    assert!(!compatible(&global, &commands::global(), 999, None));
+    let wanted = commands::global();
+    for (key, value) in [("type", json!(99)), ("name", json!("值"))] {
+        let mut changed = wanted.clone();
+        let songs = changed.as_array_mut().unwrap().last_mut().unwrap();
+        assert_eq!(songs["options"][0]["name"], "歌");
+        songs["options"][0][key] = value;
+        assert!(!compatible(&changed, &wanted, 999, None), "{key}");
+    }
 }

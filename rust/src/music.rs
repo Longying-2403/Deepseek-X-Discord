@@ -13,6 +13,7 @@ mod tests;
 pub use bili::{Audio, Bili};
 pub use links::{pick_link, rank};
 pub use player::Player;
+pub use queue::Board;
 
 use crate::textutil::one_line;
 use std::{
@@ -92,7 +93,7 @@ pub struct Track<A> {
     /// 谁点的。
     user: u64,
     name: String,
-    /// 第几个点的。/ds-music 删除 选的就是它，队列往前走了也认得出是哪一首。
+    /// 第几个点的。播放面板上选的就是它，队列往前走了也认得出是哪一首。
     serial: u64,
     stage: Cell<Stage>,
     error: RefCell<String>,
@@ -123,6 +124,10 @@ impl<A> Track<A> {
             cancelled: Flag::default(),
             finished: Flag::default(),
         }
+    }
+    /// 播放面板上选这首时的值。
+    fn choice(&self) -> String {
+        format!("id:{}", self.serial)
     }
     /// 《标题》（UP主：xx） [4:29]
     fn label(&self) -> String {

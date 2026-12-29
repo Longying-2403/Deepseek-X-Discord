@@ -14,7 +14,8 @@ async fn spoke(bot: &mut Client<'_>, at: f64) -> Test {
     Ok(())
 }
 
-fn personal(id: u64, kind: u64, data: Value) -> Event {
+/// 在私信里打开 /ds、点按钮、交弹窗。
+pub(super) fn personal(id: u64, kind: u64, data: Value) -> Event {
     event(
         "INTERACTION_CREATE",
         json!({
@@ -22,6 +23,12 @@ fn personal(id: u64, kind: u64, data: Value) -> Event {
             "application_id":"999","token":"test-callback","user":{"id":"11"},"data":data
         }),
     )
+}
+pub(super) fn open(id: u64) -> Event {
+    personal(id, 2, json!({"name":"ds"}))
+}
+pub(super) fn tap(id: u64, custom_id: &str) -> Event {
+    personal(id, 3, support::press(custom_id))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -122,19 +129,21 @@ async fn prompt_form_and_submission_cannot_reuse_departed_membership() -> Test {
     app.db.set_dm_prompt(11, 1, "原提示词")?;
     let svc = app.services();
     let mut bot = app.online(&svc, policy()).await?;
-    let prompt = json!({"name":"ds-dm","options":[{"type":1,"name":"个人提示词"}]});
-    bot.event(personal(701, 2, prompt.clone()), app.at).await?;
+    bot.event(tap(701, "p8me:prompt"), app.at).await?;
     let out = app.mock.sent("/interactions/701/test-callback/callback");
     assert_eq!(out[0]["type"], 9);
-    let submit = json!({"custom_id":out[0]["data"]["custom_id"],
-        "components":[{"type":18,"component":{"type":4,"custom_id":"text","value":"不应写入"}}]});
+    let submit = support::fill(&out[0], &["不应写入"]);
     *app.mock.primary.borrow_mut() = Some(departed());
     bot.event(personal(702, 5, submit), app.at + 1.).await?;
-    bot.event(personal(703, 2, prompt), app.at + 2.).await?;
+    bot.event(tap(703, "p8me:prompt"), app.at + 2.).await?;
     assert_eq!(app.db.dm_prompt(11, 1)?, "原提示词");
-    let denied = app.mock.sent("/interactions/703/test-callback/callback");
-    assert_eq!(denied[0]["type"], 4);
-    assert!(!denied[0].to_string().contains("原提示词"));
+    for iid in [702, 703] {
+        let path = format!("/interactions/{iid}/test-callback/callback");
+        let denied = app.mock.sent(&path);
+        assert_eq!(denied[0]["type"], 7);
+        assert!(!denied[0].to_string().contains("原提示词"));
+        assert!(support::text(&denied[0]).contains("先选好私信用哪个服务器"));
+    }
     Ok(())
 }
 
@@ -147,9 +156,8 @@ async fn manual_switch_requires_fresh_membership_of_requested_server() -> Test {
     let mut bot = app.online(&svc, policy()).await?;
     spoke(&mut bot, app.at).await?;
     *app.mock.primary.borrow_mut() = Some(departed());
-    let switch = json!({"name":"ds-dm","options":[{"type":1,"name":"服务器",
-        "options":[{"type":3,"name":"服务器","value":"1"}]}]});
-    bot.event(personal(704, 2, switch), app.at + 1.).await?;
+    let switch = tap(704, "p8me:dm-sure:1");
+    bot.event(switch, app.at + 1.).await?;
     assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
     assert_eq!(app.db.channel_notes(900)?[0].1, "仍在二服");
     assert!(
@@ -317,8 +325,7 @@ async fn departure_detected_by_command_or_gateway_invalidates_inflight_dm_even_a
         app.mock.paused.interrupt("model", bot.drain()).await?;
         if command {
             *app.mock.primary.borrow_mut() = Some(departed());
-            let status = json!({"name":"ds-dm","options":[{"type":1,"name":"状态"}]});
-            bot.event(personal(705, 2, status), app.at + 10.).await?;
+            bot.event(open(705), app.at + 10.).await?;
         } else {
             bot.event(
                 event(
@@ -354,8 +361,7 @@ async fn audit_pending_switch() -> Test {
     bot.event(event("MESSAGE_CREATE", dm(512)), app.at + 1.)
         .await?;
     assert!(bot.engine.pending(900).is_empty());
-    let c = json!({"name":"ds-dm","options":[{"type":1,"name":"服务器","options":[{"type":3,"name":"服务器","value":"2"}]}]});
-    bot.event(personal(704, 2, c), app.at + 2.).await?;
+    bot.event(tap(704, "p8me:dm-sure:2"), app.at + 2.).await?;
     assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
     bot.tick(app.at + 30.).await?;
     bot.tick(app.at + 45.).await?;
@@ -386,13 +392,13 @@ async fn audit_pending_clear() -> Test {
         .await?;
     assert!(bot.engine.pending(900).is_empty());
     *app.mock.primary.borrow_mut() = None;
-    let c = json!({"name":"ds-dm","options":[{"type":1,"name":"清空"}]});
-    bot.event(personal(705, 2, c), app.at + 2.).await?;
+    bot.event(personal(705, 3, wipe(app.at)), app.at + 2.)
+        .await?;
     assert!(
         app.mock
             .sent("/interactions/705/test-callback/callback")
             .iter()
-            .any(|c| c.to_string().contains("已清空私信聊天记录")),
+            .any(|c| c.to_string().contains("✅ 私信聊天记录清空了")),
         "没有收到清空回执"
     );
     // 重连时网关补发同一条消息，也不能当成清空后新发来的问题。
@@ -432,8 +438,7 @@ async fn a_waiting_batch_is_still_answered_after_leaving_the_server() -> Test {
         match cause {
             "retry" => bot.tick(app.at + 3.).await?,
             "command" => {
-                let status = json!({"name":"ds-dm","options":[{"type":1,"name":"状态"}]});
-                bot.event(personal(707, 2, status), app.at + 1.).await?;
+                bot.event(open(707), app.at + 1.).await?;
             }
             "member" => {
                 let removed = json!({"guild_id":"1","user":{"id":"11"}});
@@ -554,11 +559,9 @@ async fn checking_status_and_reselecting_the_same_home_preserve_waiting_edits() 
     });
     bot.event(event("MESSAGE_CREATE", dm(512)), app.at).await?;
     *app.mock.primary.borrow_mut() = None;
-    let status = json!({"name":"ds-dm","options":[{"type":1,"name":"状态"}]});
-    bot.event(personal(705, 2, status), app.at + 1.).await?;
-    let same = json!({"name":"ds-dm","options":[{"type":1,"name":"服务器",
-        "options":[{"type":3,"name":"服务器","value":"1"}]}]});
-    bot.event(personal(706, 2, same), app.at + 1.).await?;
+    bot.event(open(705), app.at + 1.).await?;
+    let same = support::pick("p8me:dm-set", "1");
+    bot.event(personal(706, 3, same), app.at + 1.).await?;
     let edit = json!({"id":"512","channel_id":"900","content":"改后的问题"});
     bot.event(event("MESSAGE_UPDATE", edit), app.at + 1.)
         .await?;
@@ -590,7 +593,7 @@ async fn unbound_first_batch_recovers_together_unless_explicitly_cleared() -> Te
         assert!(app.db.dm_home(11)?.is_none());
         if clear {
             let mut c = command(706);
-            c["data"] = json!({"name":"ds-dm","options":[{"type":1,"name":"清空"}]});
+            c["data"] = wipe(app.at);
             bot.event(event("INTERACTION_CREATE", c), app.at + 1.)
                 .await?;
         }

@@ -1,7 +1,9 @@
 //! 更新公告只使用主人确认的正文。私信预览只列人数，发送结果不会记录收件人名单。
 use super::{
     delivery::{open_dm, text_body},
+    pages,
     rest::Api,
+    ui,
 };
 use crate::{
     engine::Engine,
@@ -17,8 +19,8 @@ pub const MAX_TITLE_CHARS: usize = 80;
 pub const MAX_CHARS: usize = 1700;
 pub(super) const DM_DAYS: f64 = 30.;
 const GAP: Duration = Duration::from_millis(1500);
-const FOOT: &str = "-# 不想再收到更新公告：`/ds-dm 更新公告 值:关`";
-/// 这一版改了什么，说给用的人听。/dsowner 公告 的编辑框先填好这些，发之前主人照样能改。
+const FOOT: &str = "-# 不想再收到更新公告：打开 `/ds`，把「更新公告」关掉";
+/// 这一版改了什么，说给用的人听。主人点「发公告」时框里先填好这些，发之前照样能改。
 /// server 只和服务器有关，dm 只和私信有关，both 两边都有关。
 const NOTES: &[(&str, &str)] = &[
     (
@@ -55,6 +57,16 @@ pub fn draft(scope: &str) -> String {
         .chars()
         .take(MAX_CHARS)
         .collect()
+}
+
+/// 写公告、发公告的每一页，都换在主人面板原来的那条消息上。
+pub(super) fn page(text: &str, more: Vec<Value>, buttons: Vec<Value>) -> Vec<Value> {
+    let mut row = vec![pages::back("p8owner:all:")];
+    row.extend(buttons);
+    let mut blocks = vec![pages::head("发公告", "", ""), ui::text(text)];
+    blocks.extend(more);
+    blocks.push(ui::row(row));
+    blocks
 }
 
 fn clean_title(raw: &str) -> String {

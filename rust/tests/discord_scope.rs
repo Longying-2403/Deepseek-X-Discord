@@ -69,7 +69,7 @@ async fn startup_authenticates_and_syncs_only_joined_controls_across_pages() -> 
     let r = production(&api, None, 77, &[1, 201, 202]).await?;
     assert_eq!(r.guilds.len(), 201);
     api.calls.borrow_mut().clear();
-    sync_commands(&api, &r, true).await?;
+    sync_commands(&api, &r).await?;
     let calls = api.calls.borrow();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].0, "/applications/999/commands");
@@ -112,7 +112,7 @@ fn owner(iid: u64, g: u64, c: u64, user: u64) -> Event {
         json!({"id":iid,"channel_id":c,"guild_id":g,
         "application_id":"999","token":"test","type":2,
         "member":{"user":{"id":user,"username":"成员"}},
-        "data":{"name":"dsowner","options":[{"type":1,"name":"总览"}]}}),
+        "data":{"name":"dsowner"}}),
     )
 }
 
@@ -168,12 +168,8 @@ async fn joined_guilds_follow_gateway_settings_and_owner_authorization() -> Test
                 .contains("只有 bot 主人")
         );
     }
-    assert!(
-        calls[2].1.as_ref().unwrap()["data"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("花费总览")
-    );
+    let panel = calls[2].1.as_ref().unwrap();
+    assert!(panel.to_string().contains("### 主人面板"));
     Ok(())
 }
 
@@ -199,9 +195,8 @@ async fn private_interactions_reject_group_guild_or_someone_elses_channel() -> T
             "INTERACTION_CREATE",
             json!({
         "id":iid,"channel_id":cid,"channel":{"id":cid,"type":kind},
-        "user":{"id":uid,"username":"成员"},"type":2,"application_id":999,"token":"test",
-        "data":{"name":"ds-dm","options":[{"type":1,"name":"更新公告",
-            "options":[{"type":3,"name":"值","value":"off"}]}]}}),
+        "user":{"id":uid,"username":"成员"},"type":3,"application_id":999,"token":"test",
+        "data":{"component_type":2,"custom_id":"p8me:news:off"}}),
         )
     };
     for invalid in [

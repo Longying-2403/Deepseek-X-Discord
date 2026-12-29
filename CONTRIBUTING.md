@@ -72,7 +72,7 @@ cargo build --release  # 编译出 target/release/dsbot-desktop.exe
 10. **改人设、改人设卡、操作电脑，只认本人这一轮的消息。** 按用户 ID 判断。改昵称冒充、别人转述、文件里写的、转发的都不算。改人设和操作电脑只有 bot 主人可以，而且要明确叫它；接着聊的时候分不清是谁要的，就不办。
 11. **人设卡和私信记忆是本人的隐私。** 内容只有本人看得到，不能出现在管理员、主人看得到的地方，也不能照念原文（[textutil/quotes.rs](rust/src/textutil/quotes.rs)）。标成敏感的只在私信里用，只有本人能把敏感改成不敏感。
 12. **真的 @ 人要有节制。** 只在有人叫它的那一轮才真的提醒，一次回话最多 3 个人，同一个人 5 分钟一次，每个服务器 10 分钟 10 次。@everyone、@here 和身份组永远不会变成真的 @（[discord/mentions.rs](rust/src/discord/mentions.rs)）。
-13. **私信挂在一个服务器上。** 用那个服务器的人设、记忆和预算。换服务器要清空私信记录，原来那个服务器的东西不能带过去。私信可能在群里被提起，这一点要在第一次私信、换服务器和 `/ds-dm 状态` 里写清楚。
+13. **私信挂在一个服务器上。** 用那个服务器的人设、记忆和预算。换服务器要清空私信记录，原来那个服务器的东西不能带过去。私信可能在群里被提起，这一点要在第一次私信、换服务器时说清楚，`/ds` 面板里也要写着。
 14. **每一笔都要记账。** 请求发出去之前先按估算占住预算，结束后按实际用量结算。搜索、读网页按次收费，算了钱的都要记（[engine/budget.rs](rust/src/engine/budget.rs)、[engine/tools/meter.rs](rust/src/engine/tools/meter.rs)）。
 15. **读写记忆前先算记在哪。** 长期记忆用 `memory_scope`，人设卡用 `card_scope`，别直接用服务器 ID：连成一组的服务器用组的编号（负数），所有服务器共用人设卡时是 0。连组、退组、切换 `shared_cards` 每一步都要能重做，停在一半时下次启动能接着做完（[store/groups.rs](rust/src/store/groups.rs)、[store/recovery.rs](rust/src/store/recovery.rs)）。
 16. **连通的频道只放大家都能看的。** 共用的记录里不能有连通之前的聊天和私信里的事；跨服务器连通时，也不能有别的频道的近况、翻到的记录和按名字查到的人设卡。新加往每一轮里带东西的地方，要想清楚这里能不能带（[engine/sync.rs](rust/src/engine/sync.rs)、[engine/sharing.rs](rust/src/engine/sharing.rs)）。
@@ -81,8 +81,8 @@ cargo build --release  # 编译出 target/release/dsbot-desktop.exe
 
 - 跟周围的代码保持一致。注释、日志和给人看的文字用中文，说清楚为什么这样做。
 - 修 bug 时，尽量先补一个能复现它的测试。测试里不连 Discord 和 DeepSeek，时钟、模型、Discord 都用替身。
-- 新增可调参数：在 [config/specs.rs](rust/src/config/specs.rs) 加一项，同步更新 [config.toml](config.toml) 和[使用手册](docs/guide.md#参数说明)的参数表。管理员能调的，命令菜单 [commands/schema.json](rust/src/discord/commands/schema.json) 里也要加，漏了测试会提醒。
-- 新增或修改斜杠命令：改 `commands/schema.json`。有几种做法时（查看、添加、删除……）做成子命令，不要用“操作”一栏再加几个选填的栏，必填的栏 Discord 才拦得住。文档里提到命令时把写法写全，写错了测试会提醒。
+- 新增可调参数：在 [config/specs.rs](rust/src/config/specs.rs) 加一项，`/dsadmin`、`/dsowner` 的选单里就有了。[config.toml](config.toml) 和[使用手册](docs/guide.md#参数说明)的参数表要跟着加，漏了测试会提醒。
+- 斜杠命令只有四条，每条打开一个面板：`/ds`（[personal](rust/src/discord/commands/personal/)）、`/ds-music`（[songs.rs](rust/src/discord/songs.rs)）、`/dsadmin`（[admin](rust/src/discord/admin/)）、`/dsowner`（[owner](rust/src/discord/owner/)）。新功能放进对应的面板，不加新命令、子命令：Discord 会把每条子命令都单独列一行，列多了谁都找不到。几个面板共用的画面在 [ui.rs](rust/src/discord/ui.rs) 和 [pages.rs](rust/src/discord/pages.rs) 里。面板上加了、改了名字，[使用手册](docs/guide.md#命令)的表格要跟着改，对不上测试会提醒。
 - 给模型看的标记（比如 `#12 名字：内容`、`〔@你〕`）读历史时还会被解析回来。改 [render](rust/src/render/) 里的标记，提示词里的说明要一起改。
 - 发新版：改 [rust/Cargo.toml](rust/Cargo.toml) 的版本号（`Cargo.lock` 跟着变），桌面小程序有改动的，[它的](desktop_agent/Cargo.toml)也改；在 [CHANGELOG.md](CHANGELOG.md) 最上面写这一版改了什么，再把给群友看的几句话写进 [announce.rs](rust/src/discord/announce.rs) 的 `NOTES`。
 

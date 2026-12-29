@@ -255,7 +255,7 @@ async fn a_card_can_be_edited_in_private_even_if_the_server_closed_private_chats
     edit["channel_id"] = "900".into();
     edit["user"] = edit["member"]["user"].take();
     edit["member"] = Value::Null;
-    edit["data"] = json!({"name":"ds-rp"});
+    edit["data"] = support::press("p8me:card-edit");
     bot.event(event("INTERACTION_CREATE", edit), now()).await?;
     let answer = &app.mock.sent("/interactions/820/test-callback/callback")[0];
     assert_eq!(answer["type"], 9, "{answer}");
@@ -274,26 +274,27 @@ async fn the_preview_of_a_private_announcement_shows_how_to_opt_out() -> Test {
     let mut bot = app.online(&svc, policy()).await?;
     let mut ask = command(830);
     ask["member"] = json!({"user":{"id":"77","username":"主人"},"permissions":"8"});
-    ask["data"] = json!({"name":"dsowner","options":[{"type":1,"name":"公告",
-        "options":[{"name":"范围","type":3,"value":"dm"}]}]});
+    ask["data"] = support::press("news:open:dm");
     let mut form = ask.clone();
     bot.event(event("INTERACTION_CREATE", ask), now()).await?;
     let opened = app.mock.sent("/interactions/830/test-callback/callback");
     form["id"] = "831".into();
     form["type"] = 5.into();
-    form["data"] = json!({"custom_id":opened[0]["data"]["custom_id"],"components":[
-        {"type":18,"component":{"type":4,"custom_id":"title","value":"新功能"}},
-        {"type":18,"component":{"type":4,"custom_id":"body","value":"能点歌了"}}]});
+    form["data"] = support::fill(&opened[0], &["新功能", "能点歌了"]);
     bot.event(event("INTERACTION_CREATE", form.clone()), now())
         .await?;
     let shown = app.mock.sent("/interactions/831/test-callback/callback");
-    let text = shown[0]["data"]["embeds"][0]["description"].to_string();
-    assert!(text.contains("能点歌了"), "{shown:?}");
-    assert!(text.contains("/ds-dm 更新公告 值:关"), "{shown:?}");
+    support::check(&shown[0]);
+    let text = support::text(&shown[0]);
+    assert!(text.contains("能点歌了"), "{text}");
+    assert!(
+        text.contains("不想再收到更新公告：打开 `/ds`，把「更新公告」关掉"),
+        "{text}"
+    );
     // 点了发送，Discord 没收下这次点击：先不发，按钮还能再点一次，不会发两遍。
-    let button = &shown[0]["data"]["components"][0]["components"][0]["custom_id"];
+    let send = support::button(&shown[0], "确认发送")["custom_id"].as_str();
     form["type"] = 3.into();
-    form["data"] = json!({"component_type":2,"custom_id":button});
+    form["data"] = support::press(send.unwrap());
     form["id"] = "832".into();
     app.mock
         .refuse("/interactions/832/test-callback/callback", &[404]);
@@ -404,9 +405,7 @@ async fn the_server_can_be_chosen_from_a_new_private_channel() -> Test {
     cmd["channel_id"] = "900".into();
     cmd["user"] = cmd["member"]["user"].take();
     cmd["member"] = Value::Null;
-    cmd["data"]["options"] = json!([{"name":"服务器","type":1,"options":[
-        {"name":"服务器","type":3,"value":"2"}
-    ]}]);
+    cmd["data"] = support::press("p8me:dm-sure:2");
     bot.event(event("INTERACTION_CREATE", cmd), now()).await?;
     assert_eq!(app.db.dm_home(11)?, Some((2, Some(900))));
     // 回话里说清空了，旧频道的记录就要真的清掉。

@@ -265,11 +265,10 @@ enum Message {
         names: Vec<(u64, String)>,
     },
     Request(Request),
-    Choices {
+    /// 播放面板现在该写什么。
+    Board {
         guild_id: Id,
         key: u64,
-        #[serde(default)]
-        typed: String,
     },
     Found {
         key: u64,
@@ -304,13 +303,12 @@ impl TryFrom<Value> for Id {
     }
 }
 
-/// 一次点歌，或者模型一轮里的几个动作。
 #[derive(Deserialize)]
 struct Request {
     guild_id: Id,
     channel_id: Id,
     key: u64,
-    #[serde(default)]
+    /// 模型一轮里的动作。不是的话就是播放面板上的一次操作，办完以后把面板该写的一起带回去。
     round: bool,
     items: Vec<Item>,
 }
@@ -403,13 +401,9 @@ impl<S: Source + 'static> Worker<S> {
                 let worker = self.clone();
                 spawn_local(async move { worker.request(request).await });
             }
-            Message::Choices {
-                guild_id,
-                key,
-                typed,
-            } => {
-                let choices = self.player.choices(guild_id.0, &typed);
-                (lobby.send)(json!({"op": "done", "key": key, "choices": choices}));
+            Message::Board { guild_id, key } => {
+                let board = self.player.board(guild_id.0);
+                (lobby.send)(json!({"op": "done", "key": key, "board": board}));
             }
             Message::Found { key, found } => {
                 let waiting = lobby.asks.borrow_mut().remove(&key);
@@ -468,8 +462,9 @@ impl<S: Source + 'static> Worker<S> {
     /// 按顺序办，编号都照这一轮开始时的队列算。
     async fn request(&self, request: Request) {
         let guild = request.guild_id.0;
-        let mut round = request.round.then(|| self.player.round(guild));
+        let mut round = self.player.round(guild);
         let mut texts = Vec::new();
+        let mut outside = false;
         for item in request.items {
             if let Some(place) = item.voice {
                 self.lobby.names.borrow_mut().insert(place.id, place.name);
@@ -479,6 +474,8 @@ impl<S: Source + 'static> Worker<S> {
                     .insert(place.id, place.problem);
             }
             let (player, user) = (&self.player, item.user_id);
+            outside = item.op != "play" && player.apart(guild, user);
+            let mut whole = request.round.then_some(&mut round);
             texts.push(match item.op.as_str() {
                 "play" => {
                     let query = match &item.said {
@@ -491,11 +488,11 @@ impl<S: Source + 'static> Worker<S> {
                         user,
                         name: item.name,
                     };
-                    player.play(&asker, &query, round.as_mut()).await
+                    player.play(&asker, &query, Some(&mut round)).await
                 }
-                "skip" => player.skip(guild, user, round.as_mut()),
-                "remove" => player.remove(guild, user, &item.targets, round.as_mut()),
-                "clear" => player.clear(guild, user, round.as_mut()),
+                "skip" => player.skip(guild, user, whole.take()),
+                "remove" => player.remove(guild, user, &item.targets, whole.take()),
+                "clear" => player.clear(guild, user, whole.take()),
                 "pause" => player.pause(guild, user),
                 "resume" => player.resume(guild, user),
                 "stop" => player.stop(guild, user).await,
@@ -503,10 +500,13 @@ impl<S: Source + 'static> Worker<S> {
             });
         }
         self.report();
-        let queued = self.player.queued(guild);
-        (self.lobby.send)(
-            json!({"op": "done", "key": request.key, "texts": texts, "queued": queued}),
-        );
+        let mut done = json!({"op": "done", "key": request.key, "texts": texts});
+        if !request.round {
+            done["board"] = json!(self.player.board(guild));
+            done["added"] = json!(self.player.added(guild, &round));
+            done["outside"] = outside.into();
+        }
+        (self.lobby.send)(done);
     }
 
     /// 在放什么变了就告诉主程序，它写进给模型看的那一句。

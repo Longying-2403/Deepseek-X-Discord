@@ -28,7 +28,6 @@ pub(super) enum GuildQuery<'a> {
     ById(u64),
     /// 改自己的人设卡，不看那里开没开私信。
     Card(u64),
-    ByName(&'a str),
     Suggest {
         words: &'a str,
         home: Option<u64>,
@@ -413,13 +412,13 @@ impl State {
         ranked
     }
 
-    /// 自动补全可以返回部分已确认的成员结果。按名称换服则必须完整消歧，
-    /// 否则一个临时失败就可能选错同名服务器并清空私信记录。
+    /// 列给他选的可以只有一部分，查不到的先不列。换服、改人设卡必须查清楚那一个。
     pub async fn candidates(
         &mut self,
         api: &impl Api,
         e: &mut Engine<'_>,
         user: u64,
+        here: Option<u64>,
         now: f64,
         query: GuildQuery<'_>,
     ) -> Option<Vec<(u64, String)>> {
@@ -431,24 +430,6 @@ impl State {
                     return Some(Vec::new());
                 };
                 vec![(gid, name(g).to_owned())]
-            }
-            GuildQuery::ByName(want) => {
-                // 暂时不可用或重连后还没收到快照的服务器不在 ranked 里。
-                // 只用旧名字排除明显不同的服务器，名字未知或同名时不能自动换服。
-                if self.unavailable.iter().any(|&gid| {
-                    dm_open(e, gid)
-                        && e.guild_names
-                            .get(&(gid as i64))
-                            .is_none_or(|known| known == want)
-                }) {
-                    return None;
-                }
-                let mut matching = self.ranked(e, user);
-                matching.retain(|(_, name)| name == want);
-                if matching.len() > MAX_CANDIDATES {
-                    return None;
-                }
-                matching
             }
             GuildQuery::Suggest { words, home } => {
                 let words = words.to_lowercase();
@@ -481,7 +462,15 @@ impl State {
                     let Some((idx, &(gid, _))) = remaining.next() else {
                         break;
                     };
-                    pending.push(async move { (idx, gid, Self::lookup(api, gid, user).await) });
+                    pending.push(async move {
+                        // 人就在这个服务器里点的按钮，不用再问。
+                        let ok = if here == Some(gid) {
+                            Some(true)
+                        } else {
+                            Self::lookup(api, gid, user).await
+                        };
+                        (idx, gid, ok)
+                    });
                 }
                 let Some((idx, gid, ok)) = pending.next().await else {
                     break;
@@ -593,7 +582,7 @@ impl State {
                 return Ok(Home::Nowhere(None));
             }
             self.notices.insert(user, now);
-            return Ok(Home::Nowhere(Some("暂时没有找到我们共同加入、允许私信的服务器。可以在服务器里用 `/ds-dm 服务器` 选择。".into())));
+            return Ok(Home::Nowhere(Some("暂时没有找到我们共同加入、允许私信的服务器。可以在服务器里打开 `/ds`，在「私信用的服务器」里选。".into())));
         };
         let changed = old.is_some_and(|g| g != gid);
         let first = prev.is_none_or(|(_, channel)| channel.is_none());
@@ -619,7 +608,7 @@ impl State {
             note.push_str("原服务器不再可用，已清除原来的私信对话记录。\n");
         }
         if first || changed {
-            note.push_str(&format!("私信沿用「{}」的人设、长期记忆和人设卡。聊天内容可能写入记忆，或在群里叫我时被提起。不想公开的事请告诉我“保密”。用 `/ds-dm 服务器` 切换归属。",crate::textutil::one_line(name(&self.guilds[&gid]),80)));
+            note.push_str(&format!("私信沿用「{}」的人设、长期记忆和人设卡。聊天内容可能写入记忆，或在群里叫我时被提起。不想公开的事请告诉我“保密”。想换服务器就打开 `/ds`。",crate::textutil::one_line(name(&self.guilds[&gid]),80)));
             if db.group_of(gid as i64)?.is_some() {
                 note.push_str("\n已连接的服务器组也可能使用这些记忆。");
             }
@@ -638,7 +627,7 @@ impl State {
                 )
                 .is_some_and(|v| v == true)
         {
-            note.push_str("\n可用 `/ds-dm 记忆` 查看和管理自己的私信记忆。");
+            note.push_str("\n打开 `/ds`，点「私信记忆」就能看、能删。");
         }
         Ok(Home::Bound(gid, (!note.is_empty()).then_some(note)))
     }
