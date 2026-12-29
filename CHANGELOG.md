@@ -6,12 +6,20 @@
 
 ### 中文
 
+**改动**
+
+- **`/dsadmin` 变成一个面板**：以前打 `/` 会列出 23 条 `/dsadmin …`，要记住参数名。现在只有一条，打开就看得到这个频道现在的设置，点按钮、选单就能改。原来的功能都在：范围（本频道、本类别、全服务器）、所有参数、人设、长期记忆、表情包、兴趣、提醒、公告频道、状态和清空记忆。
+
 **修复**
 
 - **话多时不再少掉结尾**：一轮还是最多发 5 条。以前第 6 条起直接丢掉，念长菜单会少最后几样，现在接在第 5 条里。一个人的回复很长时，也会给后面的人和图片留位置。一段超过 2000 字要切开的，尽量断在换行或句子结尾，不再从句子中间断。
 - **英文版的版本写错了**：更新记录和 README 说英文版停在 v2.0.0，其实最后一版是 v2.6.0，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
 
 ### English
+
+**Changed**
+
+- **`/dsadmin` is now a panel**: typing `/` used to list 23 `/dsadmin …` commands with option names to remember. There is one now. It opens on this channel's current settings, and buttons and menus change them. Everything is still there: the scope (channel, category or whole server), all settings, persona, long-term memory, memes, interests, reminders, the announcement channel, status and clearing the memory.
 
 **Fixed**
 

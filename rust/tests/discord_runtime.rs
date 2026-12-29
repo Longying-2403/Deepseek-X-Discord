@@ -55,6 +55,8 @@ mod reconnect;
 mod reminder_home;
 #[path = "discord_runtime/shutdown_usage.rs"]
 mod shutdown_usage;
+#[path = "panel/support.rs"]
+mod support;
 #[path = "discord_runtime/waiting.rs"]
 mod waiting;
 

@@ -15,9 +15,9 @@ use crate::{
 use rusqlite::{Error, Result};
 use serde_json::{Value, json};
 
-/// 这一级不单独设置时会用的人设。
-pub fn inherited<S>(settings: &Settings<S>, place: Context, scope: Scope) -> String {
-    let above = match scope {
+/// 这一级不单独设置时，该看哪些上级的设置。
+pub fn above(place: Context, scope: Scope) -> Context {
+    match scope {
         Scope::Channel(id) if place.channel_id == Some(id) => Context {
             channel_id: None,
             ..place
@@ -32,9 +32,13 @@ pub fn inherited<S>(settings: &Settings<S>, place: Context, scope: Scope) -> Str
             ..Default::default()
         },
         Scope::Guild(_) | Scope::Global => Context::default(),
-    };
+    }
+}
+
+/// 这一级不单独设置时会用的人设。
+pub fn inherited<S>(settings: &Settings<S>, place: Context, scope: Scope) -> String {
     settings
-        .get("persona", above)
+        .get("persona", above(place, scope))
         .and_then(Value::as_str)
         .map(clean_persona)
         .filter(|s| !s.is_empty())

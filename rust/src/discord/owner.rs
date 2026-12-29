@@ -373,7 +373,7 @@ fn unlinked_notices(members: &[(u64, String)], gone: u64) -> Vec<(u64, String)> 
                         .map(|(_, n)| n.as_str()),
                 );
                 let tail = if rest {
-                    "，还连着的频道也还记得：要让它们也忘掉，在这里用 /dsadmin 清空记忆"
+                    "，还连着的频道也还记得：要让它们也忘掉，在这里打开 /dsadmin，点「清空记忆」"
                 } else {
                     ""
                 };

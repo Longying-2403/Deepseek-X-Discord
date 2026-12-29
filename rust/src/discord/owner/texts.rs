@@ -108,17 +108,19 @@ pub(super) fn join(plan: &LinkPlan, cfg: &AppConfig, guilds: &Guilds) -> String 
     );
     if total > limit {
         memory += &format!(
-            "，超过上限 {limit} 条：⚠️ 删到 {} 条以内之前不会记新的。整理记忆时每个服务器只合并、删改自己服务器记的，别的服务器记的不动，所以最好用 `/dsadmin 长期记忆 删除` 删几条（连之前、连之后都行）",
+            "，超过上限 {limit} 条：⚠️ 删到 {} 条以内之前不会记新的。整理记忆时每个服务器只合并、删改自己服务器记的，别的服务器记的不动，所以最好在 `/dsadmin` 的「长期记忆」里删几条（连之前、连之后都行）",
             limit.saturating_sub(1)
         );
     } else if total == limit && limit > 0 {
         memory += &format!(
-            "，正好到上限 {limit} 条：整理记忆时每个服务器只合并、删改自己服务器记的，腾不出地方就记不进新的，可以用 `/dsadmin 长期记忆 删除` 删几条（连之前、连之后都行）"
+            "，正好到上限 {limit} 条：整理记忆时每个服务器只合并、删改自己服务器记的，腾不出地方就记不进新的，可以在 `/dsadmin` 的「长期记忆」里删几条（连之前、连之后都行）"
         );
     }
     lines.push(memory + "。");
     if plan.renumbered {
-        lines.push(format!("- {joining}原来的长期记忆会接在组里原来的后面、重新编号：要删哪条，先重新 `/dsadmin 长期记忆 查看`。"));
+        lines.push(format!(
+            "- {joining}原来的长期记忆会接在组里原来的后面、重新编号。"
+        ));
     }
     let both = plan.cards_kept.saturating_sub(plan.cards_deleted);
     if both > 0 {
@@ -155,14 +157,12 @@ pub(super) fn joined(done: &Linked, cfg: &AppConfig, guilds: &Guilds) -> String 
         done.memory_total
     );
     if done.renumbered {
-        text += &format!(
-            "\n{joining}原来的长期记忆接在组里原来的后面，编号变了：要删哪条，先重新 `/dsadmin 长期记忆 查看`。"
-        );
+        text += &format!("\n{joining}原来的长期记忆接在组里原来的后面，编号变了。");
     }
     let limit = cfg.engine.memory_max_entries;
     if done.memory_total > limit {
         text += &format!(
-            "\n⚠️ 长期记忆超过上限 {limit} 条了：删到 {} 条以内之前不会记新的。整理记忆时每个服务器只合并、删改自己服务器记的，最好用 `/dsadmin 长期记忆 删除` 删几条。",
+            "\n⚠️ 长期记忆超过上限 {limit} 条了：删到 {} 条以内之前不会记新的。整理记忆时每个服务器只合并、删改自己服务器记的，最好在 `/dsadmin` 的「长期记忆」里删几条。",
             limit.saturating_sub(1)
         );
     }
@@ -386,7 +386,7 @@ pub(super) fn disconnect(
         });
     } else {
         let names = (rest.iter().map(|&c| label(c))).collect::<Result<Vec<_>>>()?;
-        lines.push(format!("- 组里还剩{}，照样共用（{me}连通期间说过的，它们还记得；要让它们也忘掉，在{me}用 `/dsadmin 清空记忆`）。", names.join("、")));
+        lines.push(format!("- 组里还剩{}，照样共用（{me}连通期间说过的，它们还记得；要让它们也忘掉，在{me}打开 `/dsadmin`，点「清空记忆」）。", names.join("、")));
     }
     Ok(lines.join("\n"))
 }

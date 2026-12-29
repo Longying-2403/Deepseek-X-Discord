@@ -3,11 +3,10 @@ use super::*;
 use crate::discord::{
     admin::{
         self,
-        upload::{self, Edit, Prepared},
+        upload::{self, Board, Edit, Prepared},
     },
     commands::{Interaction, reply},
 };
-use serde_json::json;
 use std::{result::Result as StdResult, sync::Arc};
 
 const MAX_ACTIVE: usize = 2;
@@ -20,6 +19,7 @@ struct Entry {
     channel: u64,
     user: u64,
     path: String,
+    board: Board,
     phase: Phase,
     permit: Option<Arc<()>>,
 }
@@ -36,7 +36,7 @@ pub(super) struct Queue(Vec<Entry>);
 
 pub(super) enum Progress {
     Ack(u64, Option<Edit>),
-    Checked(u64, StdResult<(Prepared, Value), Value>),
+    Checked(u64, StdResult<(Prepared, Value), String>),
     Finished(u64),
 }
 
@@ -94,13 +94,27 @@ impl Queue {
     }
 }
 
-fn cancelled() -> Value {
-    reply("Bot 正在关停，已取消这次表情包操作，请稍后重试。")
+fn cancelled() -> String {
+    "⚠️ Bot 正在关停，已取消这次表情包操作，请稍后重试。".into()
 }
 
 impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
+    /// 图存得进去，但这个频道关着发图的话它不会发，面板上要说一声。
+    fn quiet(&self, guild: u64, channel: u64) -> bool {
+        let place = self.state.channels.get(&channel);
+        let room = Context {
+            guild_id: Some(guild),
+            channel_id: Some(channel),
+            parent_id: place.and_then(|p| p.parent_id),
+            category_id: place.and_then(|p| p.category_id),
+        };
+        self.engine.settings.get("images", room) != Some(&Value::Bool(true))
+    }
+
+    /// 排进队里，先在面板上写“正在保存”。做不了就直接返回要显示的内容。
     pub(super) fn queue_upload(
         &mut self,
+        board: Board,
         i: &Interaction,
         event: &Value,
         token: &str,
@@ -110,15 +124,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             .and_then(|g| self.state.guilds.get(&g))
             .and_then(|guild| admin::authorized(i, event, guild))
         else {
-            return Some(upload::denied());
+            return Some(reply(upload::DENIED));
         };
+        let show = |notice: &str| board.show(self.cfg, self.quiet(gid, i.channel), notice);
         if self.uploads.full(gid) {
-            return Some(reply("表情包队列已满，请稍后重试。"));
+            return Some(show("⚠️ 表情包队列已满，请稍后重试。"));
         }
-        let edit = match Edit::parse(i, event, self.cfg.engine.image_max_bytes) {
+        let edit = match Edit::parse(i, event, self.cfg) {
             Ok(edit) => edit,
-            Err(response) => return Some(response),
+            Err(why) => return Some(show(&why)),
         };
+        let doing = show(edit.doing());
         let iid = i.id;
         self.uploads.0.push(Entry {
             iid,
@@ -129,6 +145,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 "/webhooks/{}/{token}/messages/@original",
                 self.policy.application
             ),
+            board,
             phase: Phase::Confirming,
             permit: Some(Arc::new(())),
         });
@@ -136,15 +153,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         let callback = format!("/interactions/{iid}/{token}/callback");
         let stop = self.stopping.subscribe();
         self.jobs.push(Box::pin(async move {
-            let ok = !*stop.borrow()
-                && api
-                    .call(
-                        "POST",
-                        &callback,
-                        Some(json!({"type":5,"data":{"flags":64}})),
-                    )
-                    .await
-                    .is_ok();
+            let ok = !*stop.borrow() && api.call("POST", &callback, Some(doing)).await.is_ok();
             Ok(Done::Upload(Progress::Ack(iid, ok.then_some(edit))))
         }));
         None
@@ -164,7 +173,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
     }
 
-    fn finish_upload(&mut self, iid: u64, result: StdResult<(Prepared, Value), Value>) {
+    fn finish_upload(&mut self, iid: u64, result: StdResult<(Prepared, Value), String>) {
         let Some(index) = self.uploads.0.iter().position(|e| e.iid == iid) else {
             return;
         };
@@ -173,15 +182,7 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             return;
         }
         let (gid, cid) = (entry.guild, entry.channel);
-        let place = self.state.channels.get(&cid);
-        let room = Context {
-            guild_id: Some(gid),
-            channel_id: Some(cid),
-            parent_id: place.and_then(|p| p.parent_id),
-            category_id: place.and_then(|p| p.category_id),
-        };
-        // 图存得进去，但这里关着发图的话它不会发：要说一声。
-        let quiet = self.engine.settings.get("images", room) != Some(&Value::Bool(true));
+        let quiet = self.quiet(gid, cid);
         let ready = result.and_then(|(prepared, member)| {
             let authorized = self.permitted(cid)
                 && self.state.location(cid) == Some((gid, None))
@@ -195,25 +196,23 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 .as_ref()
                 .filter(|_| authorized)
                 .map(|p| (prepared, Arc::downgrade(p)))
-                .ok_or_else(upload::denied)
+                .ok_or_else(|| upload::DENIED.into())
         });
         let entry = &mut self.uploads.0[index];
         entry.phase = Phase::Finishing;
-        let (path, cfg, api) = (std::mem::take(&mut entry.path), self.cfg, self.api.clone());
+        let (path, board) = (std::mem::take(&mut entry.path), entry.board.clone());
+        let (cfg, api) = (self.cfg, self.api.clone());
         // 已经开始的写入和交互回执参加正常关停收尾。
         self.jobs.push(Box::pin(async move {
-            let mut response = match ready {
+            let notice = match ready {
                 Ok((prepared, permit)) => {
                     prepared
-                        .save(gid, cfg, quiet, move || permit.strong_count() != 0)
+                        .save(gid, cfg, move || permit.strong_count() != 0)
                         .await
                 }
-                Err(response) => response,
+                Err(why) => why,
             };
-            let mut body = response["data"].take();
-            if let Some(map) = body.as_object_mut() {
-                map.remove("flags");
-            }
+            let body = board.show(cfg, quiet, &notice)["data"].take();
             if api.call("PATCH", &path, Some(body)).await.is_err() {
                 crate::warning!("表情包的处理结果没能告诉管理员");
             }
@@ -249,17 +248,18 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             let (api, svc) = (self.api.clone(), self.services);
             self.background(async move {
                 let result = async {
+                    let denied = || upload::DENIED.to_owned();
                     if permit.strong_count() == 0 {
-                        return Err(upload::denied());
+                        return Err(denied());
                     }
                     let prepared = edit.prepare(svc.http(), svc.parser).await?;
                     if permit.strong_count() == 0 {
-                        return Err(upload::denied());
+                        return Err(denied());
                     }
                     let member = api
                         .call("GET", &format!("/guilds/{gid}/members/{user}"), None)
                         .await
-                        .map_err(|_| upload::denied())?;
+                        .map_err(|_| denied())?;
                     Ok((prepared, member))
                 }
                 .await;
@@ -280,6 +280,7 @@ mod tests {
             user: 1,
             channel: 1,
             path: String::new(),
+            board: Board::default(),
             phase: Phase::Waiting(Edit::Delete("旧图".into())),
             permit: Some(Arc::new(())),
         }

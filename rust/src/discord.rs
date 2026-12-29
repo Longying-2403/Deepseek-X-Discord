@@ -12,6 +12,7 @@ pub mod rest;
 mod runtime;
 mod scope;
 mod state;
+pub mod ui;
 pub use runtime::{Bot, now, sync_commands};
 pub use scope::{Restrictions, production};
 

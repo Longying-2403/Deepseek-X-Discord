@@ -56,12 +56,12 @@ fn every_command_in_the_docs_exists() {
         .iter()
         .flat_map(|list| list.as_array().unwrap().clone())
         .collect();
-    assert!(check(&menu, "/dsadmin 设置 参数:人设卡 值:关").is_ok());
+    assert!(check(&menu, "/dsowner 设置 参数:联网搜索 值:关").is_ok());
     for wrong in [
         "/ds 状态",
-        "/dsadmin 删库",
-        "/dsadmin 状态 值:开",
-        "/dsadmin 设置 参数:胡说",
+        "/dsadmin 状态",
+        "/dsowner 总览 值:开",
+        "/dsowner 设置 参数:胡说",
     ] {
         assert!(check(&menu, wrong).is_err(), "{wrong}");
     }

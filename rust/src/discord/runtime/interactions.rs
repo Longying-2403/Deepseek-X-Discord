@@ -2,7 +2,7 @@
 use super::*;
 use crate::actions::{MusicOp, Removal};
 use crate::discord::{
-    admin::AdminInput,
+    admin::{self, AdminInput, upload::Board},
     announce::{self, Plan},
     commands::{Interaction, reply},
     owner::with_warnings,
@@ -454,19 +454,15 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             let Some(guild) = i.guild.and_then(|gid| self.state.guilds.get(&gid)) else {
                 return Ok(Some(reply("找不到这个服务器。")));
             };
-            if i.path == "公告频道 设为"
-                && id(&i.options["频道"]).is_some_and(|n| !self.accepts_channel(n))
-            {
+            if admin::announcing(i).is_some_and(|n| !self.accepts_channel(n)) {
                 return Ok(Some(reply("该频道不在允许的测试范围内。")));
             }
             let visible = self.policy.command_guild(guild);
             let input = AdminInput {
                 guild: &visible,
                 event,
-                http: self.http,
-                parser: self.services.parser,
             };
-            let answer = self.admin.handle(i, &mut self.engine, &ctx, input).await?;
+            let answer = self.admin.handle(i, &mut self.engine, &ctx, input)?;
             self.restore()?;
             return Ok(Some(answer));
         }
@@ -539,12 +535,9 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 return Ok(());
             }
         };
-        if i.command == "dsadmin"
-            && i.kind == 2
-            && matches!(i.path.as_str(), "表情包 上传" | "表情包 删除")
-        {
-            if let Some(error) = self.queue_upload(&i, &event, token) {
-                self.callback(iid, token, error).await;
+        if let Some(board) = Board::of(&i) {
+            if let Some(answer) = self.queue_upload(board, &i, &event, token) {
+                self.callback(iid, token, answer).await;
             }
             return Ok(());
         }

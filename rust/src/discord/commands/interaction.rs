@@ -58,16 +58,6 @@ fn valid_argument(def: &Value, value: &Value) -> bool {
             .is_none_or(|all| all.iter().any(|pick| pick["value"] == *value))
 }
 
-/// 还在填命令的时候，别的选项可能没选完，或者填的是列表里显示的名字。认得出就换成实际的值。
-fn drafted(def: &Value, value: &Value) -> Option<Value> {
-    let all = def["choices"].as_array().into_iter().flatten();
-    let mut named = all.filter(|c| c["name"] == *value || c["value"] == *value);
-    match named.next() {
-        Some(choice) => Some(choice["value"].clone()),
-        None => valid_argument(def, value).then(|| value.clone()),
-    }
-}
-
 /// 由注册清单驱动路径和参数校验。拒绝同名覆盖、兄弟分支混用、缺少必填项等过期交互。
 fn slash(i: &mut Interaction, data: &Value, definition: &Value) -> Option<()> {
     let mut payload = nodes(&data["options"])?;
@@ -103,12 +93,11 @@ fn slash(i: &mut Interaction, data: &Value, definition: &Value) -> Option<()> {
                 return None;
             }
             i.focus = Some(name.into());
-        } else if i.kind == 4 {
-            if let Some(value) = drafted(def, &o["value"]) {
-                i.options[name] = value;
-            }
-            continue;
         } else if !valid_argument(def, &o["value"]) {
+            // 还在填命令的时候，别的选项可能没填完：先当没填。
+            if i.kind == 4 {
+                continue;
+            }
             return None;
         }
         i.options[name] = o["value"].clone();
@@ -124,7 +113,20 @@ fn slash(i: &mut Interaction, data: &Value, definition: &Value) -> Option<()> {
     Some(())
 }
 
-/// Discord 既能回传新的 Label 组件，也能回传旧式 Action Row。
+/// 按钮不带值；选单只收单选，选中的放在 options["value"]。
+fn chosen(options: &mut Value, data: &Value) -> Option<()> {
+    match nodes(&data["values"])? {
+        [] => {}
+        [one] => {
+            let one = one.as_str().filter(|s| s.chars().count() <= 100)?;
+            options["value"] = one.into();
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Discord 既能回传新的 Label 组件，也能回传旧式 Action Row。传上来的文件只记编号。
 fn fields(options: &mut Value, data: &Value) -> Option<()> {
     let rows = data["components"].as_array()?;
     for row in rows {
@@ -134,14 +136,16 @@ fn fields(options: &mut Value, data: &Value) -> Option<()> {
             _ => return None,
         };
         for child in children {
-            if child["type"] != 4 {
-                return None;
-            }
+            let value = match (child["type"].as_u64()?, nodes(&child["values"])?) {
+                (4, _) => child["value"].as_str()?,
+                (19, [one]) => one.as_str()?,
+                _ => return None,
+            };
             let key = child["custom_id"].as_str()?;
             if options.get(key).is_some() {
                 return None;
             }
-            options[key] = child["value"].as_str()?.into();
+            options[key] = value.into();
         }
     }
     Some(())
@@ -251,6 +255,8 @@ pub fn parse(
             }
             if kind == 5 {
                 fields(&mut i.options, data).ok_or_else(invalid)?;
+            } else {
+                chosen(&mut i.options, data).ok_or_else(invalid)?;
             }
         }
         _ => return Err(invalid()),

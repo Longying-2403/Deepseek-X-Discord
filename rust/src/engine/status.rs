@@ -1,4 +1,4 @@
-//! 给 /dsadmin 状态 看的现状，以及每一轮的结果记录。
+//! 给 /dsadmin 面板看的现状，以及每一轮的结果记录。
 use super::{
     Engine,
     channel::{Room, sql_id},

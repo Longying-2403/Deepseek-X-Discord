@@ -1,5 +1,5 @@
-//! /dsadmin 状态 的全文，以及改设置以后多说的几句。
-use super::{Context, Interaction, Level, Room, Scope, interest_label, reply, show};
+//! 面板里「详细状态」的全文，首页用到的几句现状，以及改设置以后多说的几句。
+use super::{Context, Level, Room, Scope, show};
 use crate::{
     config::{self, BUBBLE_LEVELS, Interval, LEVEL_LABELS, PRESETS, check_range, level_of},
     discord::naming::{foreign, safe, server, times},
@@ -48,18 +48,31 @@ fn number(e: &Engine<'_>, room: Room, key: &str) -> f64 {
         .and_then(Value::as_f64)
         .unwrap_or_default()
 }
-fn switch(on: bool) -> &'static str {
+pub(super) fn switch(on: bool) -> &'static str {
     if on { "开" } else { "关" }
 }
 
-fn pace(e: &Engine<'_>, room: Room, s: &Status) -> String {
+/// 现在的节奏正好是哪一档。
+pub(super) fn preset(e: &Engine<'_>, room: Room) -> &'static str {
+    let (every, follows) = (number(e, room, "check_minutes"), on(e, room, "follow"));
+    PRESETS
+        .iter()
+        .find(|(_, minutes, follow)| every == *minutes as f64 && follows == *follow)
+        .map_or("自定义", |(name, _, _)| name)
+}
+
+pub(super) fn rhythm(e: &Engine<'_>, room: Room) -> String {
     let (low, high) = check_range(number(e, room, "check_minutes") as usize);
     let follow = if on(e, room, "follow") {
         "聊起来就跟着"
     } else {
         "不跟着聊"
     };
-    let text = format!("主动的节奏：平时每 {low}～{high} 分钟看一眼，{follow}");
+    format!("平时每 {low}～{high} 分钟看一眼，{follow}")
+}
+
+pub(super) fn pace(e: &Engine<'_>, room: Room, s: &Status) -> String {
+    let text = format!("主动的节奏：{}", rhythm(e, room));
     if !on(e, room, "proactive") {
         return text + "（主动发言没开，现在用不上）";
     }
@@ -89,7 +102,7 @@ fn level(e: &Engine<'_>, channel: u64) -> &'static str {
 pub(super) fn bubble(e: &Engine<'_>, ctx: &Context<'_>, channel: u64, s: &Status) -> String {
     let level = level(e, channel);
     let Some(&(_, interval)) = BUBBLE_LEVELS.iter().find(|(code, _)| *code == level) else {
-        return "冒泡：关（`/dsadmin 设置 参数:冒泡 值:低/中/高` 在这个频道打开）".into();
+        return "冒泡：关".into();
     };
     let (low, high, least, most): Interval = interval;
     let ec = &ctx.cfg.engine;
@@ -133,7 +146,7 @@ pub(super) fn share(e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Str
     let out = if e.shares_out(cid) {
         "这里的内容也会分享给别的共享频道"
     } else if public == Some(false) {
-        "🔒 这是私密频道，这里的内容不会分享出去（要分享就在这里单独执行 `/dsadmin 设置 参数:记忆共享 值:开`）"
+        "🔒 这是私密频道，这里的内容不会分享出去（要分享就在本频道单独打开「记忆共享」）"
     } else {
         "这里的内容不会分享出去"
     };
@@ -167,90 +180,76 @@ pub(super) fn share(e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Str
 
 pub(super) fn announcements(ctx: &Context<'_>, guild: i64) -> Result<String> {
     Ok(match ctx.db.announce_channel(guild)? {
-        None => {
-            "更新公告：不收（没设公告频道。想收 bot 主人发的更新公告，用 `/dsadmin 公告频道 设为`）"
-                .into()
-        }
-        Some(id) => {
-            format!("更新公告：发到 <#{id}>（`/dsadmin 公告频道 设为` 换一个，`取消` 就不再收）")
-        }
+        None => "更新公告：不收（没设公告频道）".into(),
+        Some(id) => format!("更新公告：发到 <#{id}>"),
     })
 }
 
-/// 改完设置以后多说的几句。value 是新的值，恢复默认时是 None。
+/// 改完设置以后要提醒的。面板上已经看得到的不再说。
 pub(super) fn notes(
-    e: &mut Engine<'_>,
-    ctx: &Context<'_>,
+    e: &Engine<'_>,
     room: Room,
     key: &str,
     value: Option<&Value>,
     scope: Scope,
+) -> Vec<&'static str> {
+    let opened = value == Some(&Value::Bool(true));
+    let mut out = Vec::new();
+    if key == "enabled" && value == Some(&Value::Bool(false)) && matches!(scope, Scope::Guild(_)) {
+        out.push(
+            "现在是白名单模式：到要用的频道里打开「允许回应」，或者把范围换成本类别，放开整个区。",
+        );
+    }
+    if key == "proactive" && opened && !on(e, room, "enabled") {
+        out.push("⚠️ 但这个频道没开「允许回应」，它不会说话。");
+    }
+    if key == "share_memory" && opened && !matches!(scope, Scope::Channel(_)) {
+        out.push("私密频道就算在这个范围里也不会把内容分享出去，除非在那个频道里单独开。");
+    }
+    if key == "bubble" && value.is_some_and(|v| v != "off") {
+        out.push("它会从这里的聊天里看大家对什么感兴趣，去搜最近的新鲜事（多半是 X 上的）。话题在首页的「兴趣」里看，能加也能删。");
+    }
+    out
+}
+
+/// 让它没法好好说话的问题。首页和详细状态都放在显眼的地方。
+pub(super) fn troubles(
+    e: &Engine<'_>,
+    ctx: &Context<'_>,
+    room: Room,
+    s: &Status,
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    if key == "proactive" && value == Some(&Value::Bool(true)) && !on(e, room, "enabled") {
-        out.push("⚠️ 但这个频道不在允许的区域，它不会说话。先用 `/dsadmin 区域 允许`。".to_owned());
+    if s.sync_paused {
+        out.push("⚠️ 这个频道现在不是公开频道：连通暂停，它不看这里的消息（请 bot 主人断开连通，或者把频道改回公开）".into());
     }
-    if key == "share_memory" {
-        out.push(share(e, ctx, room)?);
-        if value == Some(&Value::Bool(true)) && !matches!(scope, Scope::Channel(_)) {
-            out.push(
-                "（私密频道就算在这个范围里也不会把内容分享出去，除非在那个频道里单独开。）".into(),
-            );
-        }
+    if on(e, room, "images") && s.media_blocked_for > 0. {
+        out.push(format!("⚠️ 这里最近连着发不出图（多半是 bot 没有“附加文件”权限），约 {} 分钟内先不发图，之后自动再试", (s.media_blocked_for / 60.).round().max(1.)));
     }
-    if key == "bubble"
-        && let Some(cid) = room.channel_id
-    {
-        let s = e.status(room, ctx.now)?;
-        out.push(bubble(e, ctx, cid, &s));
-        if value.is_some_and(|v| v != "off") {
-            out.push("它会从这里的聊天里看大家对什么感兴趣，去搜最近的新鲜事（多半是 X 上的）；`/dsadmin 兴趣 查看` 能看到、能加、能删。只对这个频道生效。".into());
-        }
+    if spent(ctx, room)? >= number(e, room, "daily_budget_usd") {
+        out.push("⚠️ 今天已超预算：只回应点名，不主动说话".into());
+    }
+    if s.paused {
+        out.push("⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）".into());
+    }
+    if s.send_blocked {
+        out.push("⚠️ 最近几轮在这里发不出消息（检查 bot 的发言权限），主动发言暂停 30 分钟".into());
     }
     Ok(out)
 }
 
-/// 频道的兴趣，附上怎么来的、搜过几次。
-pub(super) fn interests(e: &Engine<'_>, ctx: &Context<'_>, channel: u64) -> Result<Vec<String>> {
-    let rows = ctx.db.interests(channel as i64)?;
-    let mut lines = vec!["它冒泡时拿这些话题去搜最近的新鲜事。".to_owned()];
-    for kind in ["manual", "auto", "blocked"] {
-        let label = interest_label(kind);
-        let names = rows
-            .iter()
-            .filter(|(_, k, _, _)| k == kind)
-            .map(|(topic, _, _, uses)| {
-                let used = if *uses > 0 && kind != "blocked" {
-                    format!("（搜过 {uses} 次）")
-                } else {
-                    String::new()
-                };
-                safe(topic) + &used
-            })
-            .collect::<Vec<_>>();
-        if !names.is_empty() {
-            lines.push(format!("{label}：{}", names.join("、")));
-        }
-    }
-    if rows.is_empty() {
-        lines.push("还没有。打开冒泡以后，这里聊上几句、停下来一阵，它会把看出来的大家感兴趣的话题记在这里，冒泡时拿去搜。也可以用 `/dsadmin 兴趣 添加` 自己加。".into());
-    }
-    if level(e, channel) == "off" {
-        lines.push(
-            "⚠️ 这个频道没开冒泡：`/dsadmin 设置 参数:冒泡 值:中` 打开（低 / 中 / 高）".into(),
-        );
-    }
-    Ok(lines)
+/// 这个服务器今天花了多少美元。
+fn spent(ctx: &Context<'_>, room: Room) -> Result<f64> {
+    let day = Budget::new(ctx.db, ctx.cfg)?.day(ctx.now)?;
+    let all = ctx.db.spend_by_guild(&day)?;
+    let guild = room.guild_id.map(|g| g as i64);
+    Ok(guild.and_then(|g| all.get(&g).copied()).unwrap_or(0.))
 }
 
-pub(super) fn panel(
-    i: &Interaction,
-    e: &mut Engine<'_>,
-    ctx: &Context<'_>,
-    room: Room,
-) -> Result<Value> {
-    let (Some(gid), cid) = (i.guild, i.channel) else {
-        return Ok(reply("找不到这个服务器。"));
+/// 「详细状态」的全文。
+pub(super) fn details(e: &mut Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<String> {
+    let (Some(gid), Some(cid)) = (room.guild_id, room.channel_id) else {
+        return Ok(String::new());
     };
     let s = e.status(room, ctx.now)?;
     let e = &*e;
@@ -258,12 +257,6 @@ pub(super) fn panel(
     let day = Budget::new(ctx.db, ctx.cfg)?.day(ctx.now)?;
     let here = ctx.db.day_stats(&day, None, Some(cid as i64))?;
     let total = ctx.db.day_stats(&day, Some(guild), None)?;
-    let spent = ctx
-        .db
-        .spend_by_guild(&day)?
-        .get(&guild)
-        .copied()
-        .unwrap_or(0.);
     let used = |kind| ctx.db.count_usage(&day, guild, kind);
     let enabled = |key| on(e, room, key);
     let n = |key| number(e, room, key);
@@ -275,7 +268,7 @@ pub(super) fn panel(
     };
 
     let tz = &ctx.cfg.bot.timezone;
-    let mut lines = vec![format!("**<#{cid}> 的状态**")];
+    let mut lines = Vec::new();
     if let Ok(now) = now_text(ctx.now, tz) {
         lines.push(format!(
             "现在：{now}（时区 {tz}，在 config.toml 的 timezone 改；它看到的时间就是这个）"
@@ -283,20 +276,16 @@ pub(super) fn panel(
     }
     if !enabled("enabled") {
         lines.push(format!(
-            "🚫 这里不在允许的区域（来自{}），它不会看也不会回这里的消息",
+            "🚫 这里没开「允许回应」（来自{}），它不会看也不会回这里的消息",
             from("enabled")
         ));
     }
-    let preset = PRESETS
-        .iter()
-        .find(|(_, minutes, follow)| {
-            n("check_minutes") == *minutes as f64 && enabled("follow") == *follow
-        })
-        .map_or("自定义", |(name, _, _)| name);
+    lines.extend(troubles(e, ctx, room, &s)?);
     lines.push(format!(
-        "主动发言：{}（来自{}）· 档位：{preset}",
+        "主动发言：{}（来自{}）· 档位：{}",
         switch(enabled("proactive")),
-        from("proactive")
+        from("proactive"),
+        preset(e, room)
     ));
     lines.push(pace(e, room, &s));
     lines.push(format!(
@@ -414,9 +403,6 @@ pub(super) fn panel(
             };
             lines.push(format!("和别的服务器的频道连通：别的频道的记录不翻、别处的近况不带，@ 人只认在这里说过话的，{cards}"));
         }
-        if s.sync_paused {
-            lines.push("⚠️ 这个频道现在不是公开频道：连通暂停，它不看这里的消息（请 bot 主人断开连通，或者把频道改回公开）".into());
-        }
     }
     let scope = ctx.db.memory_scope(guild)?;
     let cards_on = enabled("cards") && e.cards.is_some();
@@ -435,7 +421,7 @@ pub(super) fn panel(
     let memory_on = enabled("long_memory") && e.memory.is_some();
     match e.memory.filter(|_| memory_on) {
         Some(memory) => lines.push(format!(
-            "长期记忆：开 · {} / {} 条{}（/dsadmin 长期记忆 查看）",
+            "长期记忆：开 · {} / {} 条{}",
             memory.count(scope)?,
             ctx.cfg.engine.memory_max_entries,
             if others.is_empty() {
@@ -451,9 +437,6 @@ pub(super) fn panel(
             "🔒 私密频道：这里聊的不会被自动整理进人设卡和长期记忆（有人明确叫它记住的除外）"
                 .into(),
         );
-    }
-    if enabled("images") && s.media_blocked_for > 0. {
-        lines.push(format!("⚠️ 这里最近连着发不出图（多半是 bot 没有“附加文件”权限），约 {} 分钟内先不发图，之后自动再试", (s.media_blocked_for / 60.).round().max(1.)));
     }
     lines.push(if on(e, root, "dm") {
         format!("私信：开（成员可以私信它，用这里的人设和记忆；私信里聊的可能被记进来、在他叫它的频道里被提起；也算进本服务器的预算，每人每天 ≤ ${}）", n("dm_daily_budget_usd"))
@@ -512,24 +495,14 @@ pub(super) fn panel(
         count("pass"),
         count("error")
     ));
-    let budget = n("daily_budget_usd");
     let hit = (total.hit_rate)
         .map(|rate| format!(" · 缓存命中率 {:.0}%", rate * 100.))
         .unwrap_or_default();
     lines.push(format!(
-        "今天本服务器花费：${spent:.4} / ${budget}{hit}{}",
+        "今天本服务器花费：${:.4} / ${}{hit}{}",
+        spent(ctx, room)?,
+        n("daily_budget_usd"),
         super::super::commands::estimate_note(total.estimates)
     ));
-    if spent >= budget {
-        lines.push("⚠️ 今天已超预算：只回应点名，不主动说话".into());
-    }
-    if s.paused {
-        lines.push("⚠️ DeepSeek 调用暂停中（余额不足或 key 无效，详见日志）".into());
-    }
-    if s.send_blocked {
-        lines.push(
-            "⚠️ 最近几轮在这里发不出消息（检查 bot 的发言权限），主动发言暂停 30 分钟".into(),
-        );
-    }
-    Ok(reply(lines.join("\n")))
+    Ok(lines.join("\n"))
 }

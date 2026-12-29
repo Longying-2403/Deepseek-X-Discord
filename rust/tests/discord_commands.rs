@@ -1,6 +1,6 @@
 //! 使用与 Discord 相同的事件形状直接驱动分派器，无需客户端或凭据。
 use dsbot::{
-    config::{AppConfig, Level, PRESETS, REACH_LEVELS, SPECS, check_range},
+    config::{AppConfig, REACH_LEVELS},
     discord::commands::{Context, choices, control, global, manages, parse, personal, reply},
     engine::{Engine, Outgoing, Step, reminders::button_id},
     models::{ChannelInfo, ChannelPlace, Completion, IncomingMessage},
@@ -112,9 +112,9 @@ fn command_scopes_and_both_card_modes_match_original_schema() {
     assert!(!global(false).to_string().contains("本来就共用"));
 }
 
-/// 菜单里的选项写在 schema.json，参数写在 SPECS，两边要一起改。
+/// 菜单里的选项写在 schema.json，间隔写在代码里，两边要一起改。
 #[test]
-fn menus_list_every_admin_setting_and_the_real_intervals() {
+fn the_reach_menu_shows_the_real_intervals() {
     let menu = global(false);
     let find = |path: &[&str]| {
         path.iter().fold(json!({"options": menu}), |at, name| {
@@ -127,20 +127,6 @@ fn menus_list_every_admin_setting_and_the_real_intervals() {
             .map(|c| [&c["name"], &c["value"]].map(|v| v.as_str().unwrap().to_owned()))
             .collect::<Vec<_>>()
     };
-    let settings: Vec<_> = SPECS
-        .iter()
-        .filter(|s| matches!(s.level, Level::Admin))
-        .filter(|s| !["enabled", "persona"].contains(&s.key)) // 用「区域」「人设」来改
-        .map(|s| [s.label.to_owned(), s.key.to_owned()])
-        .collect();
-    assert_eq!(find(&["dsadmin", "设置", "参数"]), settings);
-    let presets = find(&["dsadmin", "档位", "档位"]);
-    assert_eq!(presets.len(), PRESETS.len());
-    for ([label, value], (name, minutes, _)) in presets.iter().zip(PRESETS) {
-        let (low, high) = check_range(*minutes);
-        assert_eq!(value, name);
-        assert!(label.contains(&format!("每 {low}～{high} 分钟")), "{label}");
-    }
     let reach = find(&["ds-dm", "主动", "档位"]);
     for ([label, value], (code, (low, high, least, most))) in reach[1..].iter().zip(REACH_LEVELS) {
         assert_eq!(value, code);
@@ -153,7 +139,7 @@ fn menus_list_every_admin_setting_and_the_real_intervals() {
 #[test]
 fn parses_every_registered_leaf_without_accepting_extra_fields() {
     fn visit(name: &str, opts: &Value, path: Vec<Value>, out: &mut Vec<Value>) {
-        let children = opts.as_array().unwrap();
+        let children = opts.as_array().map_or(&[][..], Vec::as_slice);
         if children
             .first()
             .is_some_and(|c| matches!(c["type"].as_u64(), Some(1 | 2)))
@@ -194,7 +180,7 @@ fn parses_every_registered_leaf_without_accepting_extra_fields() {
             );
         }
     }
-    assert_eq!(leaves.len(), 51);
+    assert_eq!(leaves.len(), 29);
     for mut v in leaves {
         assert!(parse(&v, Some(11), Some(1)).is_ok(), "{v}");
         v["data"]["options"]
@@ -228,10 +214,7 @@ fn actor_and_control_server_are_both_required_even_for_autocomplete() {
     let parsed = parse(&ac, Some(11), Some(1)).unwrap();
     assert_eq!(parsed.path, "服务器组 退出");
     assert_eq!(parsed.focus.as_deref(), Some("服务器"));
-    let mut admin = event(
-        2,
-        json!({"name":"dsadmin","options":[{"name":"清空记忆","type":1}]}),
-    );
+    let mut admin = event(2, json!({"name":"dsadmin"}));
     for (bits, ok) in [
         ("0", false),
         ("16", false),
@@ -255,20 +238,20 @@ fn component_permissions_and_context_are_rechecked_after_the_command() {
         assert!(parse(&press, Some(11), Some(2)).is_err());
         assert!(parse(&private(press), Some(11), None).is_err());
     }
-    let mut restricted = event(
-        4,
-        json!({"name":"dsadmin","options":[{
-            "name":"长期记忆","type":2,"options":[{
-                "name":"查看","type":1,"options":[{"name":"编号","type":4,"value":"","focused":true}]
-            }]
-        }]}),
-    );
-    assert!(parse(&restricted, None, None).is_ok());
-    restricted["member"]["permissions"] = "0".into();
-    assert_eq!(
-        parse(&restricted, Some(11), Some(1)).err().unwrap(),
-        choices(vec![])
-    );
+    // 面板上的按钮、选单、弹窗，每一次都看按的人有没有管理权限。
+    let form = json!({"custom_id":"p8admin:c:mem-new","components":[]});
+    for (kind, data) in [
+        (3, json!({"custom_id":"p8admin:c:home"})),
+        (3, json!({"custom_id":"p8admin:c:go","values":["g"]})),
+        (5, form),
+    ] {
+        let mut press = event(kind, data);
+        assert!(parse(&press, None, None).is_ok());
+        press["member"]["permissions"] = "0".into();
+        assert!(parse(&press, Some(11), Some(1)).is_err());
+        press["member"]["permissions"] = "32".into();
+        assert!(parse(&private(press), Some(11), Some(1)).is_err());
+    }
     let mut actor = dm("状态", json!([]));
     actor["channel"] = json!({"id":"10","guild_id":"2","type":0});
     assert!(parse(&actor, None, None).is_err());
@@ -672,7 +655,7 @@ fn private_commands_say_why_nothing_can_be_sent_and_what_happens_next() -> Test 
         ));
         let here = text(&app.run(&mut e, dm("服务器", json!([])))?);
         assert!(
-            here.starts_with("这个服务器关掉了私信（管理员可以用"),
+            here.starts_with("这个服务器关掉了私信（管理员可以在"),
             "{here}"
         );
     }
@@ -711,47 +694,49 @@ fn private_commands_say_why_nothing_can_be_sent_and_what_happens_next() -> Test 
     Ok(())
 }
 
-/// 填到一半时，别的选项可能还没选好，或者填的是列表里显示的名字。照样给出候选。
+/// 填到一半时，别的选项可能还没填好。照样给出候选；真的提交时逐项核对。
 #[test]
 fn suggestions_accept_a_half_filled_form() {
-    let ask = |options: Value| {
+    let form = |kind: u64, value: Value| {
+        let options = json!([{"name":"参数","type":3,"value":"搜","focused":kind == 4},
+            {"name":"值","type":3,"value":value}]);
         event(
-            4,
-            json!({"name":"dsadmin","options":[{"name":"设置","type":1,"options":options}]}),
+            kind,
+            json!({"name":"dsowner","options":[{"name":"设置","type":1,"options":options}]}),
         )
     };
-    let value = json!({"name":"值","type":3,"value":"","focused":true});
-    let shown = global(false).to_string();
-    assert!(shown.contains("主动发言"));
-    for (key, known) in [("主动发言", true), ("proactive", true), ("主动", false)] {
-        let form = ask(json!([{"name":"参数","type":3,"value":key}, value]));
-        let i = parse(&form, Some(11), Some(1)).unwrap_or_else(|e| panic!("{key}：{e}"));
-        let kept = i.options["参数"].as_str().unwrap_or_default();
-        assert!(
-            if known {
-                matches!(kept, "proactive" | "主动发言")
-            } else {
-                matches!(kept, "" | "主动")
-            },
-            "{key} → {kept}"
-        );
+    let i = parse(&form(4, json!(7)), Some(11), Some(1)).unwrap();
+    assert_eq!(i.focus.as_deref(), Some("参数"));
+    assert_eq!(i.options, json!({"参数":"搜"}));
+    assert!(parse(&form(2, json!(7)), Some(11), Some(1)).is_err());
+    assert!(parse(&form(2, json!("开")), Some(11), Some(1)).is_ok());
+}
+
+/// 选单只收单选，弹窗里能带一个文件。多出来的、写坏的都当成无效交互。
+#[test]
+fn menus_and_uploads_carry_exactly_one_value() {
+    let pick = |values: Value| event(3, json!({"custom_id":"p8admin:c:go","values":values}));
+    let i = parse(&pick(json!(["g"])), None, None).unwrap();
+    assert_eq!(i.options["value"], "g");
+    for bad in [
+        json!(["a", "b"]),
+        json!([7]),
+        json!("g"),
+        json!(["长".repeat(101)]),
+    ] {
+        assert!(parse(&pick(bad.clone()), None, None).is_err(), "{bad}");
     }
-    // 真的提交时照旧逐项核对。
-    let mut sent = ask(json!([{"name":"参数","type":3,"value":"主动"},
-        {"name":"值","type":3,"value":"开"}]));
-    sent["type"] = 2.into();
-    let strict = parse(&sent, Some(11), Some(1));
-    let loose = global(false)
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "dsadmin")
-        .and_then(|c| {
-            c["options"]
-                .as_array()?
-                .iter()
-                .find(|o| o["name"] == "设置")
-        })
-        .is_some_and(|o| o["options"][0]["choices"].is_null());
-    assert_eq!(strict.is_ok(), loose);
+    let send = |file: Value| {
+        event(
+            5,
+            json!({"custom_id":"p8admin:c:img-new","components":[
+                {"type":18,"component":{"type":19,"custom_id":"image","values":file}},
+                {"type":18,"component":{"type":4,"custom_id":"name","value":"叹气"}}]}),
+        )
+    };
+    let i = parse(&send(json!(["17"])), None, None).unwrap();
+    assert_eq!(i.options, json!({"image":"17","name":"叹气"}));
+    for bad in [json!([]), json!(["17", "18"]), json!([17])] {
+        assert!(parse(&send(bad.clone()), None, None).is_err(), "{bad}");
+    }
 }

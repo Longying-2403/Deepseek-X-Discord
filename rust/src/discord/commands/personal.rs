@@ -83,7 +83,7 @@ fn server(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>) -> Result<Valu
     };
     if i.guild == Some(gid) && !dm_open(e, gid) {
         return Ok(reply(
-            "这个服务器关掉了私信（管理员可以用 `/dsadmin 设置 参数:私信 值:开` 打开）。",
+            "这个服务器关掉了私信（管理员可以在 `/dsadmin` 里打开「私信」）。",
         ));
     }
     let Some(name) = ctx.guild(gid) else {

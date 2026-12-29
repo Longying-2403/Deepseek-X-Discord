@@ -8,6 +8,7 @@ const IMAGE: &str = "https://cdn.discordapp.com/attachments/100/17/card.png";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAEklEQVR4nGP8z4AdMOEQJ0MCAGSRAQfIidsoAAAAAElFTkSuQmCC";
 const UPLOAD: &str = "/interactions/701/test-callback/callback";
 const STATUS: &str = "/interactions/702/test-callback/callback";
+const PANEL: &str = "/webhooks/999/test-callback/messages/@original";
 const POSTS: &str = "/channels/200/messages";
 const MEMBER: &str = "/guilds/1/members/11";
 
@@ -115,18 +116,57 @@ fn library(app: &App) -> MemeLibrary {
     )
 }
 
-fn upload(iid: u64, token: &str) -> Event {
+/// 管理员在面板上点一下、交一次弹窗。
+fn admin(iid: u64, token: &str, kind: u64, data: Value) -> Event {
     let mut cmd = command(iid);
+    cmd["type"] = kind.into();
     cmd["token"] = token.into();
     cmd["member"]["permissions"] = "32".into();
     cmd["member"]["roles"] = json!(["17"]);
-    cmd["data"] = json!({
-        "name":"dsadmin",
-        "options":[{"name":"表情包","type":2,"options":[{"name":"上传","type":1,
-            "options":[{"name":"图片","type":11,"value":"17"},{"name":"名字","type":3,"value":"色卡"}]}]}],
-        "resolved":{"attachments":{"17":{"id":"17","filename":"card.png","size":STANDARD.decode(PNG).unwrap().len(),"url":IMAGE}}}
-    });
+    if kind != 2 {
+        cmd["message"] = json!({"id":"900","flags":32832});
+    }
+    cmd["data"] = data;
     event("INTERACTION_CREATE", cmd)
+}
+
+fn upload(iid: u64, token: &str) -> Event {
+    let form = json!({"data":{"custom_id":"p8admin:c:img-new","components":[
+        {"component":{"type":19,"custom_id":"image"}},{"component":{"type":4,"custom_id":"name"}}]}});
+    let mut data = support::fill(&form, &["17", "色卡"]);
+    data["resolved"] = json!({"attachments":{"17":{"id":"17","filename":"card.png",
+        "size":STANDARD.decode(PNG).unwrap().len(),"url":IMAGE}}});
+    admin(iid, token, 5, data)
+}
+
+/// 点一下，拿到面板更新成什么样。
+async fn click(
+    bot: &mut UploadBot<'_>,
+    app: &App,
+    iid: u64,
+    kind: u64,
+    data: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    bot.event(admin(iid, "panel", kind, data), now()).await?;
+    let sent = app
+        .mock
+        .sent(&format!("/interactions/{iid}/panel/callback"));
+    support::check(&sent[0]);
+    Ok(sent[0].clone())
+}
+
+/// 后台做完以后写回面板的内容：路径和看得到的字。
+fn written(app: &App) -> Vec<(String, String)> {
+    let calls = app.mock.calls.borrow();
+    (calls.iter().filter(|row| row[0] == "PATCH"))
+        .map(|row| {
+            let body = &row[2];
+            assert_eq!(body["flags"], 32768);
+            support::check(&json!({"type":7,"data":body}));
+            let text = support::text(&json!({"data":body}));
+            (row[1].as_str().unwrap().to_owned(), text)
+        })
+        .collect()
 }
 
 async fn paused_upload<'a>(
@@ -163,8 +203,9 @@ async fn paused_upload<'a>(
     app.mock.paused.interrupt("fetch", bot.drain()).await?;
     let acks = app.mock.sent(UPLOAD);
     assert_eq!(acks.len(), 1);
-    assert_eq!(acks[0]["type"], 5);
-    assert_eq!(acks[0]["data"]["flags"], 64);
+    support::check(&acks[0]);
+    assert_eq!(acks[0]["type"], 7);
+    assert!(support::text(&acks[0]).contains("⏳ 正在保存这张图"));
     Ok(bot)
 }
 
@@ -180,9 +221,7 @@ async fn a_paused_upload_does_not_block_another_guilds_commands_chat_or_reminder
         channel_id: 200,
         ..due(app.at)
     })?;
-    let mut status = command(702);
-    status["member"]["permissions"] = "32".into();
-    status["data"] = json!({"name":"dsadmin","options":[{"type":1,"name":"状态"}]});
+    let mut status = admin(702, "test-callback", 3, support::press("p8admin:c:info:0")).data;
     let mut mention = message(703, "<@999> 你好");
     for msg in [&mut status, &mut mention] {
         msg["guild_id"] = "2".into();
@@ -201,8 +240,7 @@ async fn a_paused_upload_does_not_block_another_guilds_commands_chat_or_reminder
         result = timeout(Duration::from_secs(5),completed) => result?,
     }
     assert!(!app.mock.paused.replied.get());
-    let answer = &app.mock.sent(STATUS)[0]["data"]["content"];
-    assert!(answer.as_str().unwrap().contains("今天本频道"));
+    assert!(support::text(&app.mock.sent(STATUS)[0]).contains("今天本频道"));
     let posts = app.mock.sent(POSTS);
     assert!(posts.iter().any(|post| post["content"] == "收到啦"));
     assert!(
@@ -240,21 +278,23 @@ async fn same_guild_uploads_are_acknowledged_promptly_and_saved_in_order() -> Te
         done = bot.drain() => panic!("第一次上传应仍在等待 {done:?}"),
         result = timeout(Duration::from_secs(2),acknowledged) => result?,
     }
-    assert_eq!(app.mock.sent(later)[0]["type"], 5);
+    assert_eq!(app.mock.sent(later)[0]["type"], 7);
     assert!(library(&app).find(1, "色卡").is_none());
     app.mock.paused.release.notify_one();
     bot.drain().await?;
-    let calls = app.mock.calls.borrow();
-    let edits = calls
-        .iter()
-        .filter(|row| row[0] == "PATCH")
-        .collect::<Vec<_>>();
+    let edits = written(&app);
     assert_eq!(edits.len(), 2);
-    for (token, expected) in [("test-callback", "已加入"), ("later", "已经有叫「色卡」")]
-    {
+    for (token, expected) in [
+        ("test-callback", "✅ 已加上「色卡」"),
+        ("later", "已经有叫「色卡」"),
+    ] {
         let path = format!("/webhooks/999/{token}/messages/@original");
-        let edit = edits.iter().find(|row| row[1] == path).unwrap();
-        assert!(edit[2]["content"].as_str().unwrap().contains(expected));
+        let (_, text) = edits.iter().find(|row| row.0 == path).unwrap();
+        // 面板上的列表也跟着更新。
+        assert!(
+            text.contains(expected) && text.contains("1 张\n色卡"),
+            "{text}"
+        );
     }
     assert!(library(&app).find(1, "色卡").is_some());
     Ok(())
@@ -269,8 +309,7 @@ async fn an_unnamed_upload_takes_the_original_file_name() -> Test {
     let mut bot = paused_upload(&app, &net, &svc).await?;
     let mut unnamed = upload(705, "later");
     let data = &mut unnamed.data["data"];
-    let options = &mut data["options"][0]["options"][0]["options"];
-    options.as_array_mut().unwrap().pop();
+    data["components"][1]["component"]["value"] = " ".into();
     let picture = &mut data["resolved"]["attachments"]["17"];
     picture["filename"] = "3f95c1a15c67fb9f.png".into();
     picture["title"] = "猫猫叹气".into();
@@ -287,38 +326,36 @@ async fn delete_runs_after_the_upload_and_needs_a_successful_ack() -> Test {
         let tmp = tempfile::tempdir()?;
         let (app, net) = setup(tmp.path())?;
         let svc = Services::new(&net, &app.cfg, &app.parser, "fake", None);
+        library(&app).add(1, "旧图", b"GIF89a0123456789")?;
         let mut bot = paused_upload(&app, &net, &svc).await?;
         // 存得进去，但这里关着发图：要说一声它不会发。
         let guild = dsbot::settings::Scope::Guild(1);
         let off = json!("关");
         bot.engine.settings.set(guild, "images", &off).unwrap();
-        let mut delete = upload(iid, token);
-        delete.data["data"] = json!({"name":"dsadmin","options":[{
-            "name":"表情包","type":2,"options":[{"name":"删除","type":1,
-            "options":[{"name":"名字","type":3,"value":"色卡"}]}]
-        }]});
-        bot.event(delete, now()).await?;
+        // 从首页一路点到“删掉这张”，用的都是面板上真有的按钮。
+        let home = click(&mut bot, &app, 801, 2, json!({"name":"dsadmin"})).await?;
+        let id = |b: &Value| support::press(b["custom_id"].as_str().unwrap());
+        let next = id(support::button(&home, "表情包 1"));
+        let list = click(&mut bot, &app, 802, 3, next).await?;
+        let (menu, value) = support::option(&list, "旧图");
+        let opened = click(&mut bot, &app, 803, 3, support::pick(menu, value)).await?;
+        let delete = id(support::button(&opened, "删掉这张"));
+        bot.event(admin(iid, token, 3, delete), now()).await?;
+        assert!(library(&app).find(1, "旧图").is_some(), "要排在上传后面");
         app.mock.paused.release.notify_one();
         bot.drain().await?;
-        assert_eq!(library(&app).find(1, "色卡").is_some(), saved);
-        let calls = app.mock.calls.borrow();
-        let responses = calls
-            .iter()
-            .filter(|row| row[0] == "PATCH")
-            .collect::<Vec<_>>();
-        let first = responses[0][2]["content"].as_str().unwrap();
-        assert!(first.starts_with("已加入这个服务器的表情包库：「色卡」。"));
-        assert!(first.contains("⚠️ 但这里关掉了发图，它不会发"));
+        assert!(library(&app).find(1, "色卡").is_some());
+        assert_eq!(library(&app).find(1, "旧图").is_some(), saved);
+        let responses = written(&app);
+        let (path, first) = &responses[0];
+        assert_eq!(path, PANEL);
+        assert!(first.contains("✅ 已加上「色卡」"), "{first}");
+        assert!(first.contains("⚠️ 这里关掉了发图，它不会发"));
         if saved {
             assert_eq!(responses.len(), 1);
         } else {
             assert_eq!(responses.len(), 2);
-            assert!(
-                responses[1][2]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("已删除")
-            );
+            assert!(responses[1].1.contains("✅ 已删掉「旧图」"));
         }
     }
     Ok(())
@@ -360,13 +397,73 @@ async fn loss_of_management_rights_or_original_channel_blocks_a_late_upload() ->
         app.mock.paused.release.notify_one();
         bot.drain().await?;
         assert!(library(&app).find(1, "色卡").is_none(), "{change}");
-        assert!(!app.mock.calls.borrow().iter().any(|row| {
-            row[0] == "PATCH"
-                && row[2]["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("已加入"))
-        }));
+        assert!(
+            !written(&app)
+                .iter()
+                .any(|(_, text)| text.contains("已加上"))
+        );
     }
+    Ok(())
+}
+
+/// 图片太大、地址不对、没有管理权限：当场说清楚，不下载。
+#[tokio::test(flavor = "current_thread")]
+async fn bad_attachments_are_refused_on_the_panel_without_a_download() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (app, net) = setup(tmp.path())?;
+    let svc = Services::new(&net, &app.cfg, &app.parser, "fake", None);
+    let mut bot = paused_upload(&app, &net, &svc).await?;
+    app.mock.paused.release.notify_one();
+    bot.drain().await?;
+    for (iid, key, value, expected) in [
+        (
+            721,
+            "size",
+            json!(999_999_999),
+            "图片太大了，要在 8 MB 以内",
+        ),
+        (
+            722,
+            "url",
+            json!("http://cdn.discordapp.com/x.png"),
+            "图片地址无效",
+        ),
+        (723, "id", json!("18"), "找不到上传的图片"),
+    ] {
+        let mut bad = upload(iid, "later");
+        bad.data["data"]["resolved"]["attachments"]["17"][key] = value;
+        bot.event(bad, now()).await?;
+        let answers = app
+            .mock
+            .sent(&format!("/interactions/{iid}/later/callback"));
+        support::check(&answers[0]);
+        assert!(support::text(&answers[0]).contains(expected), "{key}");
+    }
+    let mut nobody = upload(724, "later");
+    nobody.data["member"]["permissions"] = "0".into();
+    bot.event(nobody, now()).await?;
+    let answers = app.mock.sent("/interactions/724/later/callback");
+    assert_eq!(answers[0]["data"]["content"], "需要管理服务器权限。");
+    bot.drain().await?;
+    assert_eq!(written(&app).len(), 1);
+    assert_eq!(library(&app).counts(1), (1, 0));
+    Ok(())
+}
+
+/// 公告只能发到允许的频道里：面板上的频道选单列着整个服务器的频道。
+#[tokio::test(flavor = "current_thread")]
+async fn the_announcement_channel_must_be_within_the_allowed_channels() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (app, net) = setup(tmp.path())?;
+    let svc = Services::new(&net, &app.cfg, &app.parser, "fake", None);
+    let mut bot = paused_upload(&app, &net, &svc).await?;
+    let pick = json!({"component_type":8,"custom_id":"p8admin:c:news-set","values":["101"]});
+    bot.event(admin(731, "later", 3, pick), now()).await?;
+    let answers = app.mock.sent("/interactions/731/later/callback");
+    let text = answers[0]["data"]["content"].as_str().unwrap();
+    assert!(text.contains("不在允许的测试范围内"), "{text}");
+    assert_eq!(app.db.announce_channel(1)?, None);
+    bot.shutdown().await?;
     Ok(())
 }
 
@@ -379,15 +476,9 @@ async fn shutdown_cancels_a_download_without_creating_a_file() -> Test {
     timeout(Duration::from_secs(2), bot.shutdown()).await??;
     assert!(!app.mock.paused.replied.get());
     assert!(library(&app).find(1, "色卡").is_none());
-    let calls = app.mock.calls.borrow();
-    let replies: Vec<_> = calls.iter().filter(|call| call[0] == "PATCH").collect();
+    let replies = written(&app);
     assert_eq!(replies.len(), 1);
-    assert!(
-        replies[0][2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("已取消")
-    );
+    assert!(replies[0].1.contains("已取消"));
     Ok(())
 }
 
@@ -402,14 +493,8 @@ async fn waiting_interactions_count_toward_the_guild_limit() -> Test {
     }
     let rejected = app.mock.sent("/interactions/713/later/callback");
     assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0]["type"], 4);
-    assert_eq!(rejected[0]["data"]["flags"], 64);
-    assert!(
-        rejected[0]["data"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("队列已满")
-    );
+    support::check(&rejected[0]);
+    assert!(support::text(&rejected[0]).contains("队列已满"));
     bot.shutdown().await?;
     assert!(app.mock.sent("/interactions/710/later/callback").is_empty());
     assert!(library(&app).find(1, "色卡").is_none());

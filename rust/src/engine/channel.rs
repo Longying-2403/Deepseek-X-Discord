@@ -236,7 +236,7 @@ pub(super) struct Channel {
     pub restarts: u8,
     // 重来的次数用完时，最后叫它的那条消息。
     pub spent: Option<u64>,
-    /// 最近一次的决定，给 /dsadmin 状态 看。
+    /// 最近一次的决定，给 /dsadmin 的详细状态看。
     pub decision: String,
 }
 

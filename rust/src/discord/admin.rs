@@ -1,17 +1,16 @@
-//! 服务器管理命令。只有当前服的管理员能执行，按钮与弹窗提交时重新检查权限和目标。
+//! 服务器管理面板。只有当前服的管理员能用，每次点按钮、交弹窗都重新检查权限和目标。
 use super::{
-    commands::{Context, Interaction, choices, manages, modal, reply},
-    delivery::reminder_response,
+    commands::{Context, Interaction, manages, reply},
     id, incoming, naming,
+    ui::{self, Tone},
 };
 use crate::{
-    config::{self, Kind, Level, PRESETS, RESET_WORDS, format_value},
+    config::{self, AppConfig, Kind, Level, PRESETS, RESET_WORDS, Spec, format_value},
     engine::{
         Engine, persona,
         reminders::{when_text, where_text, whom_text},
     },
-    files::{MemeLibrary, Parser},
-    net::HttpClient,
+    files::MemeLibrary,
     prompts::PERSONA_MAX_CHARS,
     settings::{Context as Room, Scope},
     store::{
@@ -20,22 +19,22 @@ use crate::{
         preferences::PersonaChange,
         reminders::{Reminder, ReminderScope},
     },
-    textutil::{discord_safe, one_line, split_for_discord},
+    textutil::{discord_safe, one_line},
     voice::Place,
 };
+use panel::{At, Click};
 use rusqlite::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 mod lists;
+mod panel;
 mod status;
 pub(super) mod upload;
 
 pub struct AdminInput<'a> {
     pub event: &'a Value,
     pub guild: &'a Value,
-    pub http: &'a HttpClient,
-    pub parser: &'a Parser,
 }
 
 #[derive(Default)]
@@ -43,6 +42,7 @@ pub struct Admin {
     pending: HashMap<String, Pending>,
 }
 
+/// 等着再点一次“确认”的清空操作。只认发起的人、原来的频道，过时作废。
 struct Pending {
     user: u64,
     channel: u64,
@@ -51,10 +51,11 @@ struct Pending {
     action: Action,
 }
 
+const CONFIRM_SECONDS: f64 = 60.;
+
 enum Action {
-    Persona(Scope, String),
-    Clear(MemoryScope),
-    Page(List, usize),
+    Memories(MemoryScope),
+    Chat,
 }
 
 #[derive(PartialEq)]
@@ -79,14 +80,9 @@ impl MemoryScope {
     }
 }
 
-#[derive(Clone, Copy)]
-enum List {
-    Area,
-    Memories,
-    Reminders,
-    Interests,
-    Memes,
-}
+const EXPIRED: &str = "这个按钮已经过期了，请重新输入 /dsadmin。";
+const MOVED: &str = "⚠️ 没有改动：这个频道换了类别，请先重新选好改动的范围。";
+const GONE: &str = "这一条已经不在了，或者刚刚变过，请重新选。";
 
 fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
@@ -106,24 +102,6 @@ fn room(i: &Interaction, input: &AdminInput<'_>) -> Room {
     }
 }
 
-fn scope(i: &Interaction, room: Room, key: &str) -> Option<Scope> {
-    let target = match key {
-        "dm" | "dm_memory" | "cross_server" => "guild",
-        "bubble" => "channel",
-        _ => {
-            i.options["范围"]
-                .as_str()
-                .unwrap_or(if key == "persona" { "guild" } else { "channel" })
-        }
-    };
-    match target {
-        "category" => room.category_id.map(Scope::Category),
-        "guild" => i.guild.map(Scope::Guild),
-        "channel" => Some(Scope::Channel(i.channel)),
-        _ => None,
-    }
-}
-
 fn label(scope: Scope) -> &'static str {
     match scope {
         Scope::Guild(_) => "全服务器",
@@ -140,121 +118,92 @@ fn show(e: &Engine<'_>, room: Room, key: &str) -> String {
     }
 }
 
-fn configure(i: &Interaction, e: &mut Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Value> {
-    let (key, raw) = match i.path.as_str() {
-        "区域 允许" => ("enabled", json!(true)),
-        "区域 禁止" => ("enabled", json!(false)),
-        "区域 跟随上级" => ("enabled", Value::Null),
-        "设置" => {
-            let key = i.options["参数"].as_str().unwrap_or("");
-            if matches!(key, "enabled" | "persona")
-                || config::spec(key).is_none_or(|s| s.level != Level::Admin)
-            {
-                return Ok(reply("这个参数不能通过此命令修改。"));
-            }
-            let value = i.options["值"].as_str().unwrap_or("").trim();
-            (
-                key,
-                if RESET_WORDS.contains(&value) {
-                    Value::Null
-                } else {
-                    json!(value)
-                },
-            )
-        }
-        "档位" => ("preset", Value::Null),
-        _ => return Ok(reply("未知设置。")),
-    };
-    let Some(target) = scope(i, room, key) else {
-        return Ok(reply("这个频道没有类别，请选本频道或全服务器。"));
-    };
-    let where_ = label(target);
-    if key == "preset" {
-        let Some(&(name, minutes, follow)) = PRESETS.iter().find(|p| i.options["档位"] == p.0)
-        else {
-            return Ok(reply("没有这个档位。"));
-        };
-        for (key, v) in [("check_minutes", json!(minutes)), ("follow", json!(follow))] {
-            if e.settings.set(target, key, &v).is_err() {
-                return Ok(reply("保存档位失败，请检查当前设置。"));
-            }
-        }
-        return Ok(reply(format!(
-            "{where_}已切到「{name}」档。每 {minutes} 分钟左右看一次{}。",
-            if follow { "，聊起来就跟着" } else { "" }
-        )));
-    }
-    let spec = config::spec(key).unwrap();
-    let saved = if raw.is_null() {
-        e.settings.unset(target, key).map(|_| None)
-    } else {
-        if let Err(err) = config::parse_value(spec, &raw) {
-            return Ok(reply(format!("没改成：{err}")));
-        }
-        e.settings.set(target, key, &raw).map(Some)
-    };
-    let Ok(saved) = saved else {
-        return Ok(reply("保存设置失败。"));
-    };
-    e.refresh_privacy(ctx.now)?;
-    let from = e.settings.source(key, room);
-    let mut lines = Vec::new();
-    if key == "enabled" {
-        let done = match &saved {
-            None => "跟随上级",
-            Some(Value::Bool(true)) => "允许",
-            Some(_) => "禁止",
-        };
-        lines.push(format!("{where_}：已设为「{done}」。"));
-        let here = if status::on(e, room, key) {
-            "会回应"
-        } else {
-            "不回应"
-        };
-        lines.push(format!("现在这个频道：{here}（来自{from}）"));
-        if raw == false && matches!(target, Scope::Guild(_)) {
-            lines.push("现在是白名单模式：在要用的频道里执行 `/dsadmin 区域 允许`（或选“本类别”放开整个区）。".into());
-        }
-    } else {
-        if let Some(v) = &saved {
-            lines.push(format!(
-                "{where_}：「{}」= {}",
-                spec.label,
-                format_value(spec, v)
-            ));
-            lines.push(format!("（{}）", spec.help));
-        } else {
-            lines.push(format!("{where_}：「{}」已恢复默认。", spec.label));
-        }
-        // 刚在本频道设的、只看全服务器这一级的、下面会细说的，不用再写这个频道现在是什么。
-        let plain = saved.is_some() && matches!(target, Scope::Channel(_))
-            || matches!(
-                key,
-                "dm" | "dm_memory" | "cross_server" | "bubble" | "share_memory"
-            );
-        if !plain {
-            let here = show(e, room, key);
-            lines.push(format!("现在这个频道：{here}（来自{from}）"));
-        }
-    }
-    let value = e.settings.overrides(target).get(key).cloned();
-    lines.extend(status::notes(e, ctx, room, key, value.as_ref(), target)?);
-    Ok(reply(lines.join("\n")))
+fn admin_spec(key: &str) -> Option<&'static Spec> {
+    config::spec(key).filter(|s| s.level == Level::Admin)
 }
 
+/// 改一项设置，返回写在面板上的话。raw 为空就是不单独设了。
+fn change(
+    at: &At<'_>,
+    e: &mut Engine<'_>,
+    ctx: &Context<'_>,
+    spec: &Spec,
+    raw: Value,
+) -> Result<String> {
+    let (key, target) = (spec.key, at.target(spec.key));
+    if !raw.is_null()
+        && let Err(why) = config::parse_value(spec, &raw)
+    {
+        return Ok(format!("⚠️ 没改：{why}"));
+    }
+    let saved = if raw.is_null() {
+        e.settings.unset(target, key)
+    } else {
+        e.settings.set(target, key, &raw).map(|_| ())
+    };
+    if saved.is_err() {
+        return Ok("⚠️ 没存成，还是原来的设置。请稍后再试。".into());
+    }
+    e.refresh_privacy(ctx.now)?;
+    let e = &*e;
+    let now = show(e, at.level(target), key);
+    let how = if raw.is_null() {
+        "不单独设了，现在是"
+    } else {
+        "改成了"
+    };
+    let mut lines = vec![format!(
+        "✅ {}：「{}」{how}「{}」",
+        label(target),
+        spec.label,
+        discord_safe(&now)
+    )];
+    // 改的是上一级，这个频道却有更具体的设置：不说的话会以为没生效。
+    let here = show(e, at.room, key);
+    let owner = match e.settings.origin(key, at.room) {
+        Some(Scope::Channel(id)) if id == at.cid => "它自己单独设过",
+        Some(Scope::Channel(_)) => "它所在的频道单独设过",
+        _ => "它所在的类别单独设过",
+    };
+    if here != now {
+        let here = discord_safe(&here);
+        lines.push(format!("不过 <#{}> 还是「{here}」，因为{owner}。", at.cid));
+    }
+    let value = e.settings.overrides(target).get(key).cloned();
+    let notes = status::notes(e, at.room, key, value.as_ref(), target);
+    lines.extend(notes.into_iter().map(str::to_owned));
+    Ok(lines.join("\n"))
+}
+
+/// 一键套用主动发言的节奏。
+fn change_pace(at: &At<'_>, e: &mut Engine<'_>, index: usize) -> Option<String> {
+    let &(name, minutes, follow) = PRESETS.get(index)?;
+    for (key, value) in [("check_minutes", json!(minutes)), ("follow", json!(follow))] {
+        if e.settings.set(at.scope, key, &value).is_err() {
+            return Some("⚠️ 没存成，请看一下现在的节奏再试。".into());
+        }
+    }
+    let mut text = format!("✅ {}：节奏改成了「{name}」", label(at.scope));
+    if !status::on(e, at.level(at.scope), "proactive") {
+        text.push_str("。主动发言还关着，打开以后才用得上");
+    }
+    Some(text)
+}
+
+/// base 是打开编辑框时上一级那份人设的指纹：原样交回来就还是沿用，不存成单独的一份。
 fn save_persona(
     i: &Interaction,
     e: &mut Engine<'_>,
     ctx: &Context<'_>,
     scope: Scope,
-    inherited: &str,
-) -> Result<Value> {
+    base: &str,
+) -> Result<String> {
     let Some(text) = i.options["text"]
         .as_str()
         .map(str::trim)
         .filter(|s| s.chars().count() <= PERSONA_MAX_CHARS)
     else {
-        return Ok(reply("没有收到有效的人设，未保存。"));
+        return Ok("⚠️ 没有收到有效的人设，没有保存。".into());
     };
     let old = e
         .settings
@@ -262,11 +211,11 @@ fn save_persona(
         .get("persona")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let new = (!text.is_empty() && text != inherited.trim()).then(|| text.to_string());
+    let new = (!text.is_empty() && panel::tag(text) != base).then(|| text.to_string());
     let done = match (&new, scope) {
         (Some(_), _) => "人设已更新",
-        (None, Scope::Guild(_)) => "已恢复默认人设",
-        (None, _) => "已改为沿用上一级的人设",
+        (None, Scope::Guild(_)) => "用的是默认人设",
+        (None, _) => "沿用上一级的人设",
     };
     if old != new {
         let saved = if let Some(value) = &new {
@@ -275,7 +224,7 @@ fn save_persona(
             e.settings.unset(scope, "persona")
         };
         if saved.is_err() {
-            return Ok(reply("保存人设失败。"));
+            return Ok("⚠️ 保存人设失败。".into());
         }
         ctx.db.add_persona_change(
             &PersonaChange {
@@ -289,10 +238,10 @@ fn save_persona(
             "",
         )?;
     }
-    Ok(reply(format!(
-        "{}：{done}，下一轮对话生效。\n改动比较大的话，可以用 `/dsadmin 清空记忆` 让它不受之前说话风格的影响。",
+    Ok(format!(
+        "✅ {}：{done}，下一轮对话生效。\n改动比较大的话，可以回首页点「清空记忆」，让它不受之前说话风格的影响。",
         label(scope)
-    )))
+    ))
 }
 
 /// 组里别的服务器记的写明是谁记的。
@@ -325,143 +274,92 @@ fn interest_label(kind: &str) -> &'static str {
     }
 }
 
-fn memes(ctx: &Context<'_>) -> MemeLibrary {
+fn library(cfg: &AppConfig) -> MemeLibrary {
     MemeLibrary::new(
-        &ctx.cfg.bot.meme_dir,
-        &ctx.cfg.bot.server_meme_dir,
-        ctx.cfg.engine.image_max_bytes,
+        &cfg.bot.meme_dir,
+        &cfg.bot.server_meme_dir,
+        cfg.engine.image_max_bytes,
     )
 }
 
-fn autocomplete(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>, gid: i64) -> Result<Value> {
-    let field = i.focus.as_deref().unwrap_or("");
-    let value = &i.options[field];
-    let query = value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string())
-        .trim()
-        .to_lowercase();
-    let mut items = Vec::new();
-    let mut add = |name: String, value: Value| {
-        if items.len() < 25 && name.to_lowercase().contains(&query) {
-            items.push(json!({"name":name,"value":value}));
-        }
+fn add_memory(at: &At<'_>, i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>) -> Result<String> {
+    let (Some(memory), cfg) = (e.memory, &ctx.cfg.engine) else {
+        return Ok("⚠️ 长期记忆没有启用。".into());
     };
-    match (i.path.as_str(), field) {
-        ("设置", "值") => {
-            let key = i.options["参数"].as_str().unwrap_or("");
-            if let Some(spec) = config::SPECS
-                .iter()
-                .find(|s| s.level == Level::Admin && (s.key == key || s.label == key))
-            {
-                let options: &[&str] = match spec.kind {
-                    Kind::Bool(_) => &["开", "关"],
-                    Kind::Text(_, _) if key == "bubble" || key == "冒泡" => {
-                        &["关", "低", "中", "高"]
-                    }
-                    Kind::Text(_, choices) => choices,
-                    _ => &[],
-                };
-                for &v in options {
-                    add(v.into(), json!(v));
-                }
-                add("默认（恢复成上一级的设置）".into(), json!("默认"));
-            }
-        }
-        ("长期记忆 查看" | "长期记忆 删除", "编号") => {
-            if let Some(m) = e.memory {
-                for row in m.entries(ctx.db.memory_scope(gid)?)? {
-                    add(memory_line(&row, e, gid), json!(row.no));
-                }
-            }
-        }
-        ("提醒 取消", "编号") => {
-            for r in &ctx.db.guild_reminders(gid)? {
-                let when = when_text(r.due_at, ctx.now, &ctx.cfg.bot.timezone);
-                let label = format!("({}) {when} 提醒{}：{}", r.id, whom_text(r, None), r.text);
-                add(label, json!(r.id));
-            }
-        }
-        ("兴趣 删除", "话题") => {
-            for (topic, kind, _, _) in ctx.db.interests(i.channel as i64)? {
-                add(
-                    format!("{topic}（{}）", interest_label(&kind)),
-                    json!(topic),
-                );
-            }
-        }
-        ("表情包 删除", "名字") => {
-            for m in memes(ctx)
-                .entries(gid as u64)
-                .into_values()
-                .filter(|m| !m.shared)
-            {
-                add(m.name.clone(), json!(m.name));
-            }
-        }
-        _ => {}
+    let gid = at.gid as i64;
+    let scope = ctx.db.memory_scope(gid)?;
+    let (count, max) = (memory.count(scope)?, cfg.memory_max_entries);
+    let entry = clean_memory(i.options["text"].as_str().unwrap_or(""));
+    if entry.is_empty() || entry.chars().count() > cfg.memory_entry_chars {
+        return Ok(format!(
+            "⚠️ 没记：要有内容，一条最多 {} 字。",
+            cfg.memory_entry_chars
+        ));
     }
-    Ok(choices(items))
+    if count >= max {
+        return Ok(format!(
+            "⚠️ 没记：已经满了（现在 {count} 条，最多 {max} 条），先删掉 {} 条才能再记。",
+            count - max + 1
+        ));
+    }
+    let no = memory.add(scope, &entry, "command", ctx.now, Some(gid))?;
+    Ok(format!("✅ 已记下第 {no} 条"))
 }
 
-fn listing(
-    list: List,
-    i: &Interaction,
+/// 点开以后内容变过、或者整组换过，就不删：编号对应的已经是另一条了。
+fn delete_memory(
+    at: &At<'_>,
     e: &Engine<'_>,
     ctx: &Context<'_>,
-    input: &AdminInput<'_>,
+    click: &Click<'_>,
 ) -> Result<String> {
-    let gid = i.guild.unwrap() as i64;
-    Ok(match (list, e.memory) {
-        (List::Area, _) => lists::areas(e, input.guild, room(i, input)),
-        (List::Memories, Some(memory)) => lists::memories(e, ctx, memory, gid)?,
-        (List::Memories, None) => "长期记忆没有启用。".into(),
-        (List::Reminders, _) => lists::reminders(ctx, gid)?,
-        (List::Interests, _) => format!(
-            "**这个频道的兴趣**\n{}",
-            status::interests(e, ctx, i.channel)?.join("\n")
-        ),
-        (List::Memes, _) => lists::memes(e, ctx, gid as u64),
+    let scope = ctx.db.memory_scope(at.gid as i64)?;
+    let no = click.arg(0).parse().unwrap_or(0);
+    let found = match e.memory {
+        Some(memory) => (memory.get(scope, no)?).filter(|m| panel::tag(&m.text) == click.arg(1)),
+        None => None,
+    };
+    Ok(match (e.memory, found) {
+        (Some(memory), Some(m)) if memory.delete(scope, no)? => {
+            format!("✅ 已删掉第 {no} 条：{}", one_line(&m.text, 60))
+        }
+        _ => GONE.into(),
     })
 }
 
-fn interest(i: &Interaction, e: &Engine<'_>, ctx: &Context<'_>, room: Room) -> Result<Value> {
-    let name = clean_memory(i.options["话题"].as_str().unwrap_or(""))
+fn add_interest(at: &At<'_>, i: &Interaction, ctx: &Context<'_>) -> Result<String> {
+    let name: String = clean_memory(i.options["text"].as_str().unwrap_or(""))
         .chars()
         .take(40)
-        .collect::<String>();
+        .collect();
     let name = name.trim();
     if name.is_empty() {
-        return Ok(reply("请填写话题。"));
+        return Ok("⚠️ 没加：要写上话题。".into());
     }
-    let cid = i.channel as i64;
-    let shown = discord_safe(name);
-    if i.path == "兴趣 添加" {
-        ctx.db.set_interest(cid, name, "manual", ctx.now)?;
-        let mut text = format!("已加上：「{shown}」。");
-        if show(e, room, "bubble") == "关" {
-            text.push_str("\n⚠️ 这个频道没开冒泡，现在用不上：`/dsadmin 设置 参数:冒泡 值:中` 打开（低 / 中 / 高）");
-        }
-        return Ok(reply(text));
+    ctx.db
+        .set_interest(at.cid as i64, name, "manual", ctx.now)?;
+    Ok(format!("✅ 已加上「{}」", discord_safe(name)))
+}
+
+fn delete_interest(at: &At<'_>, ctx: &Context<'_>, mark: &str) -> Result<String> {
+    let cid = at.cid as i64;
+    let all = ctx.db.interests(cid)?;
+    let Some((topic, kind, ..)) = all.into_iter().find(|(name, ..)| panel::tag(name) == mark)
+    else {
+        return Ok(GONE.into());
+    };
+    let shown = discord_safe(&topic);
+    // 它自己从聊天里看出来的：光删掉的话下次冒泡多半又会挑它，所以记成不让搜。
+    if kind == "auto" {
+        ctx.db.set_interest(cid, &topic, "blocked", ctx.now)?;
+        return Ok(format!("✅ 以后不搜「{shown}」了"));
     }
-    let entry = ctx.db.interests(cid)?.into_iter().find(|r| r.0 == name);
-    Ok(reply(match entry.as_ref().map(|r| r.1.as_str()) {
-        // 它自己从聊天里看出来的：光删掉的话下次冒泡多半又会挑它，所以记成不让搜。
-        Some("auto") => {
-            ctx.db.set_interest(cid, name, "blocked", ctx.now)?;
-            format!("已删掉「{shown}」，以后它也不会再搜这个（想让它搜就再“添加”一次）。")
-        }
-        Some(kind) => {
-            ctx.db.delete_interest(cid, name)?;
-            if kind == "blocked" {
-                format!("已经可以搜了：从“不让搜”里拿掉了「{shown}」。")
-            } else {
-                format!("已删掉「{shown}」。")
-            }
-        }
-        None => format!("这个频道没记着「{shown}」（`/dsadmin 兴趣 查看` 能看到全部）。"),
-    }))
+    ctx.db.delete_interest(cid, &topic)?;
+    Ok(if kind == "blocked" {
+        format!("✅ 又可以搜「{shown}」了")
+    } else {
+        format!("✅ 已删掉「{shown}」")
+    })
 }
 
 fn bits(v: &Value) -> Option<u64> {
@@ -605,41 +503,38 @@ fn can_send(input: &AdminInput<'_>, channel: &Value, here: bool) -> Option<bool>
     has_permissions(input.guild, channel, bot, &roles, REQUIRED)
 }
 
-fn announce(i: &Interaction, ctx: &Context<'_>, input: &AdminInput<'_>, gid: i64) -> Result<Value> {
-    if i.path == "公告频道 取消" {
-        let had = ctx.db.announce_channel(gid)?.is_some();
-        ctx.db.set_announce_channel(gid, None)?;
-        return Ok(reply(if had {
-            "好了：这个服务器不再收更新公告。"
-        } else {
-            "这个服务器本来就没设公告频道，不收更新公告。"
-        }));
-    }
-    let target = id(&i.options["频道"]).unwrap_or(i.channel);
-    let Some(ch) = rows(&input.guild["channels"]).find(|c| {
-        id(&c["id"]) == Some(target)
-            && matches!(c["type"].as_u64(), Some(0 | 5))
-            && (c["guild_id"].is_null() || id(&c["guild_id"]) == i.guild)
-    }) else {
-        return Ok(reply("请选择本服务器的文字或公告频道。"));
+/// 公告要发到的频道。外层还要看这个频道在不在允许的范围里。
+pub(super) fn announcing(i: &Interaction) -> Option<u64> {
+    let click = Click::parse(&i.custom_id)?;
+    (click.verb == "news-set").then(|| id(&i.options["value"]))?
+}
+
+fn announce_to(
+    at: &At<'_>,
+    ctx: &Context<'_>,
+    input: &AdminInput<'_>,
+    target: Option<u64>,
+) -> Result<String> {
+    let Some((cid, channel)) =
+        target.and_then(|cid| Some((cid, panel::text_channel(at.guild, cid)?)))
+    else {
+        return Ok("⚠️ 没改：要选本服务器的文字频道或公告频道。".into());
     };
-    match can_send(input, ch, target == i.channel) {
+    match can_send(input, channel, cid == at.cid) {
         Some(true) => {}
         Some(false) => {
-            return Ok(reply(format!(
-                "它在 <#{target}> 没有发言权限：先给它权限，或者换一个频道。"
-            )));
+            return Ok(format!(
+                "⚠️ 没改：它在 <#{cid}> 没有发言权限。先给它权限，或者换一个频道。"
+            ));
         }
         None => {
-            return Ok(reply(
-                "无法确认发言权限。请到目标频道直接运行 /dsadmin 公告频道 设为。",
+            return Ok(format!(
+                "⚠️ 没改：看不出它在 <#{cid}> 能不能发言。请到那个频道里打开 /dsadmin，点「就发到这个频道」。"
             ));
         }
     }
-    ctx.db.set_announce_channel(gid, Some(target as i64))?;
-    Ok(reply(format!(
-        "好了：bot 主人发更新公告时，会发到 <#{target}>（说的是 bot 有什么新功能、改了什么；不会 @ 任何人）。不想收了用 `/dsadmin 公告频道 取消`。"
-    )))
+    (ctx.db).set_announce_channel(at.gid as i64, Some(cid as i64))?;
+    Ok(format!("✅ 以后更新公告会发到 <#{cid}>"))
 }
 
 pub(super) fn authorized(i: &Interaction, event: &Value, guild: &Value) -> Option<u64> {
@@ -659,166 +554,307 @@ pub(super) fn authorized(i: &Interaction, event: &Value, guild: &Value) -> Optio
 }
 
 impl Admin {
-    fn reserve(&mut self, i: &Interaction, now: f64, action: Action) -> String {
-        let (kind, ttl) = match action {
-            Action::Persona(..) => ("persona", 900.),
-            Action::Clear(_) => ("clear", 60.),
-            Action::Page(..) => ("page", 300.),
-        };
-        let key = format!("p8admin:{kind}:{}", i.id);
+    /// 记下要再确认一次的操作，返回确认按钮的编号。
+    fn reserve(&mut self, i: &Interaction, at: &At<'_>, now: f64, action: Action) -> String {
+        let key = i.id.to_string();
         self.pending.insert(
             key.clone(),
             Pending {
                 user: i.user,
-                channel: i.channel,
-                guild: i.guild.unwrap(),
-                expires: now + ttl,
+                channel: at.cid,
+                guild: at.gid,
+                expires: now + CONFIRM_SECONDS,
                 action,
             },
         );
-        key
+        format!("sure:{key}")
     }
 
-    fn page(
+    fn confirmed(
         &mut self,
         i: &Interaction,
-        e: &Engine<'_>,
+        at: &At<'_>,
+        e: &mut Engine<'_>,
         ctx: &Context<'_>,
-        input: &AdminInput<'_>,
-        list: List,
-        index: usize,
-    ) -> Result<Value> {
-        // 重新查询，避免翻页时重复披露已撤回的内容。
-        let pages = split_for_discord(&listing(list, i, e, ctx, input)?, 1850);
-        let index = index.min(pages.len().saturating_sub(1));
-        let mut text = pages.get(index).cloned().unwrap_or_default();
-        if pages.len() > 1 {
-            text.push_str(&format!("\n第 {} / {} 页", index + 1, pages.len()));
+        key: &str,
+    ) -> Result<Vec<Value>> {
+        let mine = self
+            .pending
+            .get(key)
+            .is_some_and(|p| (p.user, p.channel, p.guild) == (i.user, at.cid, at.gid));
+        let Some(p) = mine.then(|| self.pending.remove(key)).flatten() else {
+            let notice = "没有清空：超过 60 秒没确认。要清空的话再点一次。";
+            return panel::home(at, e, ctx, notice);
+        };
+        match (p.action, e.memory) {
+            (Action::Memories(before), Some(memory)) => {
+                let notice = if before != MemoryScope::load(ctx.db, at.gid as i64)? {
+                    "⚠️ 没有清空：服务器组刚变过，请重新确认。".into()
+                } else {
+                    let count = memory.clear(before.scope)?;
+                    format!("✅ 已清空长期记忆（{count} 条）")
+                };
+                lists::memories(at, e, ctx, 0, &notice)
+            }
+            (Action::Memories(_), None) => lists::memories(at, e, ctx, 0, ""),
+            (Action::Chat, _) => {
+                let cid = at.cid as i64;
+                let linked = ctx.db.sync_of(cid)?.is_some();
+                let past = !ctx.db.origin_syncs(cid)?.is_empty();
+                e.reset_channel(at.cid)?;
+                let notice = if linked {
+                    "✅ 已清空本频道的记录和共用摘要。其他频道的消息保留，之后照样连通。"
+                } else if past {
+                    "✅ 已清空本频道的对话和摘要，以前连通时留下的本频道记录也已删除。"
+                } else {
+                    "✅ 已清空本频道的对话记录和摘要"
+                };
+                panel::home(at, e, ctx, notice)
+            }
         }
-        let mut response = reminder_response(&text, i.kind == 3);
-        if pages.len() > 1 {
-            let next = (index + 1) % pages.len();
-            let key = self.reserve(i, ctx.now, Action::Page(list, next));
-            response["data"]["components"] = json!([{"type":1,"components":[{"type":2,"style":2,"custom_id":key,"label":if next==0{"回到首页"}else{"下一页"}}]}]);
-        }
-        Ok(response)
     }
 
-    fn submit(
+    /// 点了按钮、选了选单。认不出来的返回 None。
+    fn press(
         &mut self,
         i: &Interaction,
+        click: &Click<'_>,
+        at: &At<'_>,
         e: &mut Engine<'_>,
         ctx: &Context<'_>,
         input: &AdminInput<'_>,
-    ) -> Result<Value> {
-        let Some(p) = self.pending.get(&i.custom_id) else {
-            return Ok(reply("操作已过期，请重新使用命令。"));
-        };
-        if p.user != i.user || Some(p.guild) != i.guild || p.channel != i.channel {
-            return Ok(reply("只有发起者能在原频道操作。"));
-        }
-        if !matches!(
-            (&p.action, i.kind),
-            (Action::Persona(..), 5) | (Action::Clear(_) | Action::Page(..), 3)
-        ) {
-            return Ok(reply("操作类型不匹配。"));
-        }
-        let Pending { action, guild, .. } = self.pending.remove(&i.custom_id).unwrap();
-        match action {
-            Action::Persona(target, base) => {
-                if let Scope::Category(cid) = target
-                    && room(i, input).category_id != Some(cid)
-                {
-                    return Ok(reply("频道所在类别已更改，请重新打开人设。"));
-                }
-                save_persona(i, e, ctx, target, &base)
-            }
-            Action::Clear(before) => {
-                if before != MemoryScope::load(ctx.db, guild as i64)? {
-                    return Ok(reminder_response(
-                        "服务器组刚变过，未清空长期记忆。请重新确认。",
-                        true,
-                    ));
-                }
-                let Some(mem) = e.memory else {
-                    return Ok(reply("长期记忆没有启用。"));
+    ) -> Result<Option<Value>> {
+        let view = |blocks| Some(ui::panel(true, Tone::Normal, blocks));
+        let picked = i.options["value"].as_str().unwrap_or("");
+        let (first, page) = (click.arg(0), click.number(0));
+        Ok(match click.verb {
+            "home" => view(panel::home(at, e, ctx, "")?),
+            "go" | "at" => {
+                let Some(scope) = panel::scope(picked, at.gid, at.room) else {
+                    return Ok(view(panel::home(at, e, ctx, MOVED)?));
                 };
-                let count = mem.clear(before.scope)?;
-                Ok(reminder_response(
-                    &format!("已清空长期记忆（{count} 条）。"),
-                    true,
-                ))
+                let at = &At { scope, ..*at };
+                if click.verb == "go" {
+                    view(panel::home(at, e, ctx, "")?)
+                } else {
+                    panel::item(at, e, ctx, first, "")?.and_then(view)
+                }
             }
-            Action::Page(list, index) => self.page(i, e, ctx, input, list, index),
-        }
-    }
+            "more" => panel::item(at, e, ctx, picked, "")?.and_then(view),
+            "item" => panel::item(at, e, ctx, first, "")?.and_then(view),
+            "set" | "put" => {
+                let raw = match click.arg(1) {
+                    "-" => Value::Null,
+                    "" => return Ok(None),
+                    value => json!(value),
+                };
+                let Some(spec) = admin_spec(first).filter(|s| s.key != "persona") else {
+                    return Ok(None);
+                };
+                let notice = change(at, e, ctx, spec, raw)?;
+                if click.verb == "set" {
+                    view(panel::home(at, e, ctx, &notice)?)
+                } else {
+                    panel::item(at, e, ctx, first, &notice)?.and_then(view)
+                }
+            }
+            "pace" => match change_pace(at, e, page) {
+                Some(notice) => panel::item(at, e, ctx, "proactive", &notice)?.and_then(view),
+                None => None,
+            },
+            "ask" => panel::ask(at, e, first),
+            "role" => match panel::scope(first, at.gid, at.room) {
+                Some(target) => Some(panel::role(at, e, target, PERSONA_MAX_CHARS)),
+                None => view(panel::home(at, e, ctx, MOVED)?),
+            },
 
-    fn memory(
-        &mut self,
-        i: &Interaction,
-        e: &Engine<'_>,
-        ctx: &Context<'_>,
-        gid: i64,
-    ) -> Result<Value> {
-        let Some(mem) = e.memory else {
-            return Ok(reply("长期记忆没有启用。"));
-        };
-        let scope = ctx.db.memory_scope(gid)?;
-        let count = mem.count(scope)?;
-        let cfg = &ctx.cfg.engine;
-        match i.path.as_str() {
-            "长期记忆 添加" => {
-                let entry = clean_memory(i.options["内容"].as_str().unwrap_or(""));
-                if entry.is_empty() || entry.chars().count() > cfg.memory_entry_chars {
-                    return Ok(reply(format!(
-                        "请填写内容，每条最多 {} 字。",
-                        cfg.memory_entry_chars
-                    )));
+            "mem" => view(lists::memories(at, e, ctx, page, "")?),
+            "mem-pick" => {
+                let no = picked.parse().unwrap_or(0);
+                match lists::memory(at, e, ctx, no, page)? {
+                    Some(blocks) => view(blocks),
+                    None => view(lists::memories(at, e, ctx, page, GONE)?),
                 }
-                if count >= cfg.memory_max_entries {
-                    let max = cfg.memory_max_entries;
-                    return Ok(reply(format!(
-                        "已经记满了（现在 {count} 条，最多 {max} 条）：先删掉 {} 条才能再记。",
-                        count - max + 1
-                    )));
-                }
-                let no = mem.add(scope, &entry, "command", ctx.now, Some(gid))?;
-                Ok(reply(format!("已记下第 {no} 条：{entry}")))
             }
-            "长期记忆 清空" => {
+            "mem-add" => Some(ui::form(
+                at.id("mem-new"),
+                "记一条长期记忆",
+                vec![ui::field(
+                    "要记的事",
+                    "一条只记一件事",
+                    ui::paragraph("text", "", ctx.cfg.engine.memory_entry_chars, true),
+                )],
+            )),
+            "mem-del" => {
+                let notice = delete_memory(at, e, ctx, click)?;
+                view(lists::memories(at, e, ctx, click.number(2), &notice)?)
+            }
+            "mem-clear" => {
+                let gid = at.gid as i64;
+                let before = MemoryScope::load(ctx.db, gid)?;
+                let count = match e.memory {
+                    Some(memory) => memory.count(before.scope)?,
+                    None => 0,
+                };
                 if count == 0 {
-                    return Ok(reply("目前没有长期记忆。"));
+                    return Ok(view(lists::memories(at, e, ctx, 0, "目前没有长期记忆。")?));
                 }
-                let where_ = if scope == gid {
+                let whose = if before.scope == gid {
                     "本服务器"
                 } else {
-                    "整个服务器组共享"
+                    "整个服务器组共用"
                 };
-                let key = self.reserve(i, ctx.now, Action::Clear(MemoryScope::load(ctx.db, gid)?));
-                let mut r = reply(format!(
-                    "确定要清空{where_}的全部 {count} 条长期记忆吗？无法撤销，请在 60 秒内确认。"
-                ));
-                r["data"]["components"] = json!([{"type":1,"components":[{"type":2,"style":4,"custom_id":key,"label":"确认清空"}]}]);
-                Ok(r)
+                let text = format!(
+                    "确定要清空{whose}的全部 {count} 条长期记忆吗？清空以后找不回来，请在 60 秒内确认。"
+                );
+                let sure = self.reserve(i, at, ctx.now, Action::Memories(before));
+                let blocks = panel::confirm(at, "清空长期记忆", &text, &sure, "mem:0");
+                Some(ui::panel(true, Tone::Danger, blocks))
             }
-            _ => {
-                let no = i.options["编号"].as_i64().unwrap_or(0);
-                let Some(m) = mem.get(scope, no)? else {
-                    return Ok(reply(format!(
-                        "没有第 {no} 条（`/dsadmin 长期记忆 查看` 能看到编号）。"
-                    )));
-                };
-                if i.path == "长期记忆 删除" && mem.delete(scope, no)? {
-                    let whose = origin(&m, e, gid)
-                        .map_or_else(String::new, |s| format!("（这条是{s}记的）"));
-                    return Ok(reply(format!("已删掉第 {no} 条：{}{whose}", m.text)));
+
+            "int" => view(lists::interests(at, e, ctx, page, "")?),
+            "int-pick" => match lists::interest(at, ctx, picked, page)? {
+                Some(blocks) => view(blocks),
+                None => view(lists::interests(at, e, ctx, page, GONE)?),
+            },
+            "int-add" => Some(ui::form(
+                at.id("int-new"),
+                "加一个话题",
+                vec![ui::field(
+                    "话题",
+                    "几个词就够，比如“原神 新版本”“显卡价格”，它搜的时候会自己限定最近几天",
+                    ui::input("text", "", 40, true),
+                )],
+            )),
+            "int-del" => {
+                let notice = delete_interest(at, ctx, first)?;
+                view(lists::interests(at, e, ctx, click.number(1), &notice)?)
+            }
+
+            "rem" => view(lists::reminders(at, ctx, page, "")?),
+            "rem-pick" => {
+                let no = picked.parse().unwrap_or(0);
+                match lists::reminder(at, ctx, no, page)? {
+                    Some(blocks) => view(blocks),
+                    None => view(lists::reminders(at, ctx, page, GONE)?),
                 }
-                Ok(reply(memory_line(&m, e, gid)))
             }
-        }
+            "rem-del" => {
+                let no = first.parse().unwrap_or(0);
+                let scope = ReminderScope::Guild(at.gid as i64);
+                let notice = match e.reminders.cancel(no, scope, ctx.now)? {
+                    Some(r) => format!("✅ 已取消：{}", reminder_line(&r, ctx)),
+                    None => "这条已经到点或者取消了。".into(),
+                };
+                view(lists::reminders(at, ctx, click.number(1), &notice)?)
+            }
+
+            "img" | "img-pick" => {
+                let quiet = !status::on(e, at.room, "images");
+                let list = |notice| {
+                    let prefix = at.prefix();
+                    view(lists::memes(&prefix, ctx.cfg, at.gid, quiet, page, notice))
+                };
+                if click.verb == "img" {
+                    list("")
+                } else {
+                    match lists::meme(at, ctx.cfg, picked, page) {
+                        Some(blocks) => view(blocks),
+                        None => list(GONE),
+                    }
+                }
+            }
+            "img-add" => Some(lists::add_meme(at, ctx.cfg)),
+
+            "news" => view(panel::news(at, ctx, "")?),
+            "news-set" | "news-here" => {
+                let target = if click.verb == "news-here" {
+                    Some(at.cid)
+                } else {
+                    announcing(i)
+                };
+                let notice = announce_to(at, ctx, input, target)?;
+                view(panel::news(at, ctx, &notice)?)
+            }
+            "news-off" => {
+                ctx.db.set_announce_channel(at.gid as i64, None)?;
+                view(panel::news(at, ctx, "✅ 这个服务器不再收更新公告")?)
+            }
+
+            "area" => {
+                let text = lists::areas(e, input.guild, at.room);
+                view(panel::reading(at, "area", "它会在哪里回应", &text, page))
+            }
+            "info" => {
+                let text = status::details(e, ctx, at.room)?;
+                let title = format!("<#{}> 的详细状态", at.cid);
+                view(panel::reading(at, "info", &title, &text, page))
+            }
+            "wipe" => {
+                let text = format!(
+                    "确定要清空 <#{}> 的对话记录和摘要吗？它会忘掉这里聊过什么，从头开始。\nDiscord 上的消息不会删，长期记忆、人设和大家的人设卡也都还在。清空以后找不回来，请在 60 秒内确认。",
+                    at.cid
+                );
+                let sure = self.reserve(i, at, ctx.now, Action::Chat);
+                let blocks = panel::confirm(at, "清空记忆", &text, &sure, "home");
+                Some(ui::panel(true, Tone::Danger, blocks))
+            }
+            "sure" => view(self.confirmed(i, at, e, ctx, first)?),
+            _ => None,
+        })
     }
 
-    pub async fn handle(
+    /// 交了弹窗。
+    fn submit(
+        &mut self,
+        i: &Interaction,
+        click: &Click<'_>,
+        at: &At<'_>,
+        e: &mut Engine<'_>,
+        ctx: &Context<'_>,
+    ) -> Result<Option<Vec<Value>>> {
+        Ok(match click.verb {
+            "fill" => {
+                let Some(spec) = admin_spec(click.arg(0)).filter(|s| s.key != "persona") else {
+                    return Ok(None);
+                };
+                let text = i.options["text"].as_str().unwrap_or("").trim();
+                let above = persona::above(at.room, at.target(spec.key));
+                let raw = if RESET_WORDS.contains(&text) {
+                    Value::Null
+                } else if text.is_empty() && matches!(spec.kind, Kind::Text(..)) {
+                    // 清空就是不要：上一级也没有的话，不用单独记一份空的。
+                    match e.settings.get(spec.key, above) {
+                        Some(v) if v != "" => json!(""),
+                        _ => Value::Null,
+                    }
+                } else {
+                    json!(text)
+                };
+                let notice = change(at, e, ctx, spec, raw)?;
+                panel::item(at, e, ctx, spec.key, &notice)?
+            }
+            "persona" => {
+                let Some(target) = panel::scope(click.arg(0), at.gid, at.room) else {
+                    return Ok(Some(panel::home(at, e, ctx, MOVED)?));
+                };
+                let notice = save_persona(i, e, ctx, target, click.arg(1))?;
+                panel::item(at, e, ctx, "persona", &notice)?
+            }
+            "mem-new" => {
+                let notice = add_memory(at, i, e, ctx)?;
+                // 新记的排在最后面。
+                Some(lists::memories(at, e, ctx, usize::MAX, &notice)?)
+            }
+            "int-new" => {
+                let notice = add_interest(at, i, ctx)?;
+                Some(lists::interests(at, e, ctx, 0, &notice)?)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn handle(
         &mut self,
         i: &Interaction,
         e: &mut Engine<'_>,
@@ -827,102 +863,39 @@ impl Admin {
     ) -> Result<Value> {
         self.pending.retain(|_, p| p.expires > ctx.now);
         let Some(gid) = authorized(i, input.event, input.guild) else {
-            return Ok(if i.kind == 4 {
-                choices(vec![])
+            return Ok(reply("需要本服务器的管理服务器权限。"));
+        };
+        let room = room(i, &input);
+        let at = At {
+            guild: input.guild,
+            gid,
+            cid: i.channel,
+            room,
+            scope: Scope::Channel(i.channel),
+        };
+        if i.kind == 2 {
+            let home = panel::home(&at, e, ctx, "")?;
+            return Ok(ui::panel(false, Tone::Normal, home));
+        }
+        let Some(click) = Click::parse(&i.custom_id) else {
+            return Ok(reply(EXPIRED));
+        };
+        let Some(scope) = panel::scope(click.code, gid, room) else {
+            return Ok(if panel::category(click.code).is_some() {
+                ui::panel(true, Tone::Normal, panel::home(&at, e, ctx, MOVED)?)
             } else {
-                reply("需要本服务器的管理服务器权限。")
+                reply(EXPIRED)
             });
         };
-        let guild = gid as i64;
-        if matches!(i.kind, 3 | 5) {
-            return self.submit(i, e, ctx, &input);
-        }
-        if i.command != "dsadmin" {
-            return Ok(reply("未知管理命令。"));
-        }
-        if i.kind == 4 {
-            return autocomplete(i, e, ctx, guild);
-        }
-        if i.kind != 2 {
-            return Ok(reply("无效交互。"));
-        }
-        let place = room(i, &input);
-        let list = match i.path.as_str() {
-            "区域 查看" => List::Area,
-            "长期记忆 查看" if i.options["编号"].is_null() => List::Memories,
-            "兴趣 查看" => List::Interests,
-            "提醒 查看" => List::Reminders,
-            "表情包 查看" => List::Memes,
-            "状态" => return status::panel(i, e, ctx, place),
-            "设置" | "档位" | "区域 允许" | "区域 禁止" | "区域 跟随上级" => {
-                return configure(i, e, ctx, place);
-            }
-            "人设" => {
-                let Some(scope) = scope(i, place, "persona") else {
-                    return Ok(reply("这里没有类别，请选别的范围。"));
-                };
-                let base = persona::inherited(&e.settings, place, scope);
-                let current = e.settings.overrides(scope);
-                let text = current
-                    .get("persona")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&base);
-                let key = self.reserve(i, ctx.now, Action::Persona(scope, base.clone()));
-                let mut form = modal(&key, "修改人设", "人设", text, PERSONA_MAX_CHARS);
-                form["data"]["components"][0]["description"] =
-                    "写它是谁、什么性格、和群友是什么关系。清空就是默认人设，本类别、本频道的清空就是沿用上一级。".into();
-                return Ok(form);
-            }
-            "长期记忆 查看" | "长期记忆 添加" | "长期记忆 删除" | "长期记忆 清空" =>
-            {
-                return self.memory(i, e, ctx, guild);
-            }
-            "兴趣 添加" | "兴趣 删除" => return interest(i, e, ctx, place),
-            "提醒 取消" => {
-                let no = i.options["编号"].as_i64().unwrap_or(0);
-                return Ok(
-                    match e
-                        .reminders
-                        .cancel(no, ReminderScope::Guild(guild), ctx.now)?
-                    {
-                        Some(r) => reply(format!("已取消：{}", reminder_line(&r, ctx))),
-                        None => reply(
-                            "没有这一条（从“编号”一栏列出来的里面选；已经到点、已经取消的不在里面）。",
-                        ),
-                    },
-                );
-            }
-            "公告频道 设为" | "公告频道 取消" => {
-                return announce(i, ctx, &input, guild);
-            }
-            "表情包 上传" | "表情包 删除" => {
-                let edit = match upload::Edit::parse(i, input.event, ctx.cfg.engine.image_max_bytes)
-                {
-                    Ok(edit) => edit,
-                    Err(response) => return Ok(response),
-                };
-                let prepared = match edit.prepare(input.http, input.parser).await {
-                    Ok(prepared) => prepared,
-                    Err(response) => return Ok(response),
-                };
-                let quiet = !status::on(e, place, "images");
-                return Ok(prepared.save(gid, ctx.cfg, quiet, || true).await);
-            }
-            "清空记忆" => {
-                let linked = ctx.db.sync_of(i.channel as i64)?.is_some();
-                let past = !ctx.db.origin_syncs(i.channel as i64)?.is_empty();
-                e.reset_channel(i.channel)?;
-                return Ok(reply(if linked {
-                    "已清空本频道的记录和共用摘要。其他频道的消息保留，之后照样连通。"
-                } else if past {
-                    "已清空本频道的对话和摘要，以前连通时留下的本频道记录也已删除。"
-                } else {
-                    "已清空本频道的对话记录和摘要。"
-                }));
-            }
-            _ => return Ok(reply("未知管理命令。")),
+        let at = At { scope, ..at };
+        let answer = match i.kind {
+            3 => self.press(i, &click, &at, e, ctx, &input)?,
+            5 => self
+                .submit(i, &click, &at, e, ctx)?
+                .map(|blocks| ui::panel(true, Tone::Normal, blocks)),
+            _ => None,
         };
-        self.page(i, e, ctx, &input, list, 0)
+        Ok(answer.unwrap_or_else(|| reply(EXPIRED)))
     }
 }
 
