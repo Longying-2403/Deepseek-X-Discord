@@ -122,6 +122,17 @@ fn admin_spec(key: &str) -> Option<&'static Spec> {
     config::spec(key).filter(|s| s.level == Level::Admin)
 }
 
+/// 改的是上一级，这个频道却有更具体的设置：不说的话会以为没生效。
+fn still(at: &At<'_>, e: &Engine<'_>, key: &str, now: &str, here: &str) -> Option<String> {
+    let owner = match e.settings.origin(key, at.room) {
+        Some(Scope::Channel(id)) if id == at.cid => "它自己单独设过",
+        Some(Scope::Channel(_)) => "它所在的频道单独设过",
+        _ => "它所在的类别单独设过",
+    };
+    let here = discord_safe(here);
+    (here != now).then(|| format!("不过 <#{}> 还是「{here}」，因为{owner}。", at.cid))
+}
+
 /// 改一项设置，返回写在面板上的话。raw 为空就是不单独设了。
 fn change(
     at: &At<'_>,
@@ -146,29 +157,18 @@ fn change(
     }
     e.refresh_privacy(ctx.now)?;
     let e = &*e;
-    let now = show(e, at.level(target), key);
+    let now = discord_safe(&show(e, at.level(target), key));
     let how = if raw.is_null() {
         "不单独设了，现在是"
     } else {
         "改成了"
     };
     let mut lines = vec![format!(
-        "✅ {}：「{}」{how}「{}」",
+        "✅ {}：「{}」{how}「{now}」",
         label(target),
-        spec.label,
-        discord_safe(&now)
+        spec.label
     )];
-    // 改的是上一级，这个频道却有更具体的设置：不说的话会以为没生效。
-    let here = show(e, at.room, key);
-    let owner = match e.settings.origin(key, at.room) {
-        Some(Scope::Channel(id)) if id == at.cid => "它自己单独设过",
-        Some(Scope::Channel(_)) => "它所在的频道单独设过",
-        _ => "它所在的类别单独设过",
-    };
-    if here != now {
-        let here = discord_safe(&here);
-        lines.push(format!("不过 <#{}> 还是「{here}」，因为{owner}。", at.cid));
-    }
+    lines.extend(still(at, e, key, &now, &show(e, at.room, key)));
     let value = e.settings.overrides(target).get(key).cloned();
     let notes = status::notes(e, at.room, key, value.as_ref(), target);
     lines.extend(notes.into_iter().map(str::to_owned));
@@ -186,6 +186,15 @@ fn change_pace(at: &At<'_>, e: &mut Engine<'_>, index: usize) -> Option<String> 
     let mut text = format!("✅ {}：节奏改成了「{name}」", label(at.scope));
     if !status::on(e, at.level(at.scope), "proactive") {
         text.push_str("。主动发言还关着，打开以后才用得上");
+    }
+    let every = e.settings.get("check_minutes", at.room);
+    let key = if every == Some(&json!(minutes)) {
+        "follow"
+    } else {
+        "check_minutes"
+    };
+    if let Some(more) = still(at, e, key, name, status::preset(e, at.room)) {
+        text = format!("{text}\n{more}");
     }
     Some(text)
 }

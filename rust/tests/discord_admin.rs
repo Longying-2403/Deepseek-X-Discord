@@ -245,13 +245,13 @@ fn outsiders_and_forged_buttons_change_nothing() -> Test {
         let text = out["data"]["content"].as_str().unwrap_or_default();
         assert!(text.contains("过期"), "{id} → {out}");
     }
-    let mut stray = s.event(
-        5,
-        json!({"custom_id":"p8admin:c:fill:links","components":[]}),
-    );
-    stray["data"]["components"] =
-        json!([{"type":18,"component":{"type":4,"custom_id":"text","value":"all"}}]);
-    assert!(s.run(stray)["data"]["content"].is_string());
+    for key in ["links", "persona"] {
+        let id = format!("p8admin:c:fill:{key}");
+        let text = json!({"type":4,"custom_id":"text","value":"all"});
+        let stray = json!({"custom_id":id,"components":[{"type":18,"component":text}]});
+        let stray = s.event(5, stray);
+        assert!(s.run(stray)["data"]["content"].is_string(), "{key}");
+    }
     for scope in [Scope::Channel(10), Scope::Guild(1), Scope::Global] {
         assert!(s.e.settings.overrides(scope).is_empty());
     }
@@ -445,8 +445,10 @@ fn settings_use_real_thread_ancestry_and_fixed_scopes() -> Test {
     assert!(s.e.settings.overrides(Scope::Guild(1)).is_empty());
 
     s.open().click("主动发言/调整").click("话痨");
-    let channel =
-        |s: &Session<'_>, key: &str| s.e.settings.overrides(Scope::Channel(10))[key].clone();
+    let channel = |s: &Session<'_>, key: &str| {
+        let own = s.e.settings.overrides(Scope::Channel(10));
+        own.get(key).cloned().unwrap_or_default()
+    };
     assert_eq!(
         (channel(&s, "check_minutes"), channel(&s, "follow")),
         (json!(3), json!(true))
@@ -461,6 +463,31 @@ fn settings_use_real_thread_ancestry_and_fixed_scopes() -> Test {
     s.click("填个数字").submit(" 12 ");
     assert_eq!(channel(&s, "check_minutes"), 12);
     s.sees("现在：**12**（在这里设的，能填 1～720）");
+    s.click("填个数字").submit("默认");
+    assert!(channel(&s, "check_minutes").is_null());
+    s.sees("✅ 本频道：「几分钟看一眼」不单独设了，现在是「5」");
+
+    // 节奏改的是选中的那一级。这个频道自己设过的话，要说它没跟着变。
+    s.open()
+        .choose("改动的范围：全服务器")
+        .click("主动发言/调整");
+    s.click("安静");
+    let whole = s.e.settings.overrides(Scope::Guild(1));
+    assert_eq!(
+        (&whole["check_minutes"], &whole["follow"]),
+        (&json!(10), &json!(false))
+    );
+    assert!(channel(&s, "check_minutes").is_null());
+    s.sees("✅ 全服务器：节奏改成了「安静」");
+    s.sees("不过 <#10> 还是「自定义」，因为它自己单独设过。");
+    s.choose("改动的范围：本频道").click("话痨");
+    assert!(!s.text().contains("不过"));
+    s.open().choose("聊起来就跟着").click("跟着上一级（关）");
+    s.open()
+        .choose("改动的范围：全服务器")
+        .click("主动发言/调整");
+    s.click("普通");
+    s.sees("不过 <#10> 还是「话痨」，因为它自己单独设过。");
     Ok(())
 }
 
@@ -477,6 +504,15 @@ fn changes_say_which_level_and_warn_when_nothing_will_happen() -> Test {
         s.notice(),
         "✅ 本频道：「主动发言」改成了「开」\n⚠️ 但这个频道没开「允许回应」，它不会说话。"
     );
+    // 蓝色的是现在设着的那个。
+    let style = |s: &Session<'_>, name| support::button(&s.shown, name)["style"].clone();
+    assert_eq!((style(&s, "开"), style(&s, "关")), (json!(1), json!(2)));
+    s.open().choose("改动的范围：本类别").click("主动发言/调整");
+    s.sees("现在：**关**（默认）");
+    s.click("开");
+    s.sees("现在：**开**（在这里设的）");
+    s.click("‹ 返回");
+    s.sees("**主动发言**：开，普通");
     s.open()
         .choose("改动的范围：全服务器")
         .click("允许回应/关掉");
@@ -685,6 +721,11 @@ fn clearing_needs_a_fresh_confirmation_from_the_same_person() -> Test {
         .click("确认清空");
     s.sees("✅ 已清空本频道的对话记录和摘要");
     assert_eq!(app.memory.count(-1)?, 1);
+    // 开着面板的时候别处已经清空了，不用再问。
+    s.click("长期记忆 1");
+    app.memory.clear(-1)?;
+    s.click("全部清空");
+    s.sees("目前没有长期记忆。");
     Ok(())
 }
 
@@ -704,6 +745,7 @@ fn memories_are_paged_added_and_deleted_only_when_unchanged() -> Test {
     assert_eq!(support::button(&s.shown, "上一页")["disabled"], true);
     s.click("下一页");
     s.sees("(15)");
+    assert_eq!(support::button(&s.shown, "下一页")["disabled"], true);
     assert!(!s.text().contains("外服词条") && !s.text().contains("(1) "));
     // 点开、删掉以后回到原来那一页。
     s.choose("(15)");
@@ -712,12 +754,16 @@ fn memories_are_paged_added_and_deleted_only_when_unchanged() -> Test {
     s.click("删掉这条");
     s.sees("✅ 已删掉第 15 条");
     s.sees("第 2 / 2 页");
-    // 编号还是那个编号，内容已经不是刚才看到的：不删。
-    let no = app.memory.add(1, "后来记的", "command", NOW, Some(1))?;
     s.shown = stale;
     s.click("删掉这条");
     s.sees("这一条已经不在了，或者刚刚变过");
-    assert!(app.memory.get(1, no)?.is_some());
+    // 编号还是那个编号，内容已经不是刚才看到的：不删。
+    s.choose("(14)");
+    app.memory.edit(1, 14, "后来改的", "command", NOW)?;
+    s.click("删掉这条");
+    s.sees("这一条已经不在了，或者刚刚变过");
+    assert_eq!(app.memory.get(1, 14)?.unwrap().text, "后来改的");
+    let no = app.memory.add(1, "后来记的", "command", NOW, Some(1))?;
 
     s.open()
         .click("长期记忆 15")
@@ -737,6 +783,20 @@ fn memories_are_paged_added_and_deleted_only_when_unchanged() -> Test {
         .click("关");
     s.click("‹ 返回").click("长期记忆 17");
     s.sees("⚠️ 这个服务器关掉了长期记忆");
+    Ok(())
+}
+
+#[test]
+fn a_long_entry_is_cut_in_the_list_and_whole_when_opened() -> Test {
+    let app = App::new()?;
+    let long = "长".repeat(400);
+    app.memory.add(1, &long, "command", NOW, Some(1))?;
+    let mut s = app.session()?;
+    s.open().click("长期记忆 1");
+    s.sees("长…");
+    assert!(!s.text().contains(&long));
+    s.choose("(1)");
+    s.sees(&long);
     Ok(())
 }
 
@@ -794,6 +854,17 @@ fn interests_belong_to_this_channel_and_guessed_ones_stay_blocked() -> Test {
     s.choose("显卡 价格");
     s.sees("这一条已经不在了");
     assert_eq!(app.db.interests(15)?.len(), 1);
+    // 有好几个的时候，点开、删掉的是选中的那个。
+    for name in ["甲", "乙", "丙"] {
+        app.db.set_interest(10, name, "manual", NOW)?;
+    }
+    s.open().click("兴趣 3").choose("乙");
+    s.sees("### 兴趣 · 乙");
+    s.click("删掉");
+    s.sees("✅ 已删掉「乙」");
+    let mut left: Vec<_> = (app.db.interests(10)?.into_iter()).map(|t| t.0).collect();
+    left.sort();
+    assert_eq!(left, ["丙", "甲"]);
     Ok(())
 }
 
@@ -825,8 +896,10 @@ fn guild_reminders_never_show_or_cancel_dm_private_or_foreign_entries() -> Test 
         s.run(event);
         assert_eq!(app.db.reminder(no)?.unwrap().status, "set");
     }
-    s.choose(&format!("({early})"));
-    s.sees("早一点");
+    s.choose(&format!("({late})"));
+    s.sees("提醒乙：晚一点");
+    s.click("‹ 返回列表").choose(&format!("({early})"));
+    s.sees("提醒乙：早一点");
     s.click("取消提醒");
     s.sees(&format!("✅ 已取消：({early}) "));
     assert_eq!(app.db.reminder(early)?.unwrap().status, "cancelled");
@@ -849,9 +922,20 @@ fn announcements_go_to_local_text_channels_with_send_rights() -> Test {
             json!({"component_type":8,"custom_id":"p8admin:c:news-set","values":[cid]}),
         )
     };
-    for cid in ["12", "13", "14", "987"] {
+    // 类别、帖子、别的服务器的、没有的，都不能选；能选的还要有发言权限。
+    let foreign = json!({"id":"17","type":0,"guild_id":"2","permission_overwrites":[]});
+    s.guild["channels"].as_array_mut().unwrap().push(foreign);
+    let other = "⚠️ 没改：要选本服务器的文字频道或公告频道";
+    for (cid, why) in [
+        ("12", other),
+        ("13", other),
+        ("17", other),
+        ("987", other),
+        ("14", "⚠️ 没改：它在 <#14> 没有发言权限"),
+    ] {
         let event = set(&s, cid);
-        assert!(support::text(&s.run(event)).contains("⚠️ 没改"), "{cid}");
+        let text = support::text(&s.run(event));
+        assert!(text.contains(why), "{cid}：{text}");
         assert_eq!(app.db.announce_channel(1)?, None);
     }
     let mut denied = set(&s, "10");
@@ -869,6 +953,11 @@ fn announcements_go_to_local_text_channels_with_send_rights() -> Test {
     assert_eq!(select["default_values"][0]["id"], "15");
     s.click("就发到这个频道");
     assert_eq!(app.db.announce_channel(1)?, Some(10));
+    assert!(
+        !support::buttons(&s.shown)
+            .iter()
+            .any(|b| b.1 == "就发到这个频道")
+    );
     s.click("不收了");
     assert_eq!(app.db.announce_channel(1)?, None);
     // 设着的频道删掉以后，写进默认值会让 Discord 拒收整个面板。
@@ -908,6 +997,25 @@ fn memes_are_listed_per_server_and_in_pages() -> Test {
     library.remove(1, "图38").unwrap();
     s.choose("图38");
     s.sees("这一条已经不在了");
+    // 页数变少了，就看最后一页。
+    let gone = s.event(3, support::press("p8admin:c:img:9"));
+    s.shown = s.run(gone);
+    s.sees("图39");
+    // 和通用的同名：选单里那张删掉以后，不能点开通用的那张。
+    library.add(1, "通用_图", gif).unwrap();
+    s.open().click("表情包 30").click("下一页");
+    library.remove(1, "通用_图").unwrap();
+    s.choose("通用_图");
+    s.sees("这一条已经不在了");
+    // 通用的很多时，也要翻得到。
+    for n in 10..120 {
+        let path = std::path::Path::new(&app.cfg.bot.meme_dir).join(format!("共{n}.gif"));
+        std::fs::write(path, gif).unwrap();
+    }
+    s.open().click("表情包 29").click("下一页").click("下一页");
+    s.sees("第 3 / 3 页");
+    s.sees("**这个服务器的**：29 张，都在前面几页");
+    s.sees("通用\\_图");
     s.click("上传一张");
     let fields = s.form["data"]["components"].as_array().unwrap();
     assert_eq!(fields[0]["component"]["type"], 19);
@@ -1056,5 +1164,13 @@ fn status_covers_every_switch_and_explains_what_is_wrong() -> Test {
     ] {
         s.sees(part);
     }
+    // 连通了以后变成私密的：它不看这里的消息，首页就要说。
+    let (here, there) = ((10, 1, "茶室"), (20, 2, "闲聊"));
+    app.db.link_channels(here, there, NOW).unwrap();
+    s.open();
+    s.sees("⚠️ 这个频道现在不是公开频道：连通暂停");
+    let last = s.event(3, support::press("p8admin:c:info:99"));
+    s.shown = s.run(last);
+    s.sees("今天本频道");
     Ok(())
 }
