@@ -8,7 +8,7 @@
 
 **新增**
 
-- **看得懂服务器表情了**：以前只知道名字，像 `:emoji_12:` 就猜不出意思。现在第一次见到时看一眼图，记下一句说明（比如“流泪的青蛙，委屈”），以后一直认得，自己挑表情也更准。每个表情只花一次看图的钱。关掉「看图」就不看新的。
+- **看得懂服务器表情了**：以前只知道名字，像 `:emoji_12:` 就猜不出意思。现在第一次见到时看一眼图，记下一句说明（比如“流泪的青蛙，委屈”），以后一直认得。服务器里还没人用过的也会顺便认完，自己挑表情更准。每个表情只花一次看图的钱。关掉「看图」就不看新的。
 - **看得到大家点的反应**：有人在消息下面点了 👍、❤️，它下一次说话时会知道是谁点的、点在哪条上。只当参考，不会因为有人点反应就开口。
 
 **改动**
@@ -28,13 +28,14 @@
 **修复**
 
 - **话多时不再少掉结尾**：一轮还是最多发 5 条。以前第 6 条起直接丢掉，念长菜单会少最后几样，现在接在第 5 条里。一个人的回复很长时，也会给后面的人和图片留位置。一段超过 2000 字要切开的，尽量断在换行或句子结尾，不再从句子中间断。
+- **同名的表情会发错**：服务器里有两个同名的表情时，写在消息里发出去的是排在后面的，加反应用的却是排在前面的。现在都用排在前面的，和它看到的说明是同一个。
 - **英文版的版本写错了**：更新记录和 README 说英文版停在 v2.0.0，其实最后一版是 v2.6.0，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
 
 ### English
 
 **Added**
 
-- **It understands server emoji**: it used to know only their names, which says nothing for something like `:emoji_12:`. The first time it meets one, it looks at the picture and notes a short description, such as "frog in tears, feeling wronged". It knows the emoji from then on and picks better ones itself. Each emoji is looked at, and paid for, only once. With 看图 (pictures) off, it looks at no new ones.
+- **It understands server emoji**: it used to know only their names, which says nothing for something like `:emoji_12:`. The first time it meets one, it looks at the picture and notes a short description, such as "frog in tears, feeling wronged". It knows the emoji from then on. It also works through the server's emoji nobody has used yet, so it picks better ones itself. Each emoji is looked at, and paid for, only once. With 看图 (pictures) off, it looks at no new ones.
 - **It notices reactions**: when someone puts 👍 or ❤️ on a message, it knows who and on which message the next time it speaks. A reaction never makes it speak up.
 
 **Changed**
@@ -54,6 +55,7 @@
 **Fixed**
 
 - **Long replies keep their ending**: a round still sends at most five messages. Everything from the sixth on used to be dropped, so a long menu lost its last items. It now goes into the fifth message, and a long answer to one person leaves room for the next person and for pictures. Text over 2,000 characters is now split at a line or sentence end where possible, not in the middle of a sentence.
+- **Wrong emoji when two share a name**: in a message the later of the two was sent, while a reaction used the earlier one. Both now use the earlier one, which is also the one its description belongs to.
 - **Wrong version for the English edition**: the changelog and README said it stopped at v2.0.0. Its last version is v2.6.0, on the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0).
 
 ## [4.0.0] - 2026-12-26

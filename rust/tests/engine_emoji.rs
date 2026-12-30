@@ -178,9 +178,15 @@ fn info() -> ChannelInfo {
         channel_name: "大厅".into(),
         bot_name: "小D".into(),
         guild_name: "甲服".into(),
-        emojis: vec!["cry".into(), "dance".into()],
-        emoji_ids: vec![11, 12],
         ..Default::default()
+    }
+}
+/// 服务器里有这些表情。
+fn listing(emojis: &[(u64, &str)]) -> ChannelInfo {
+    ChannelInfo {
+        emojis: emojis.iter().map(|(_, name)| (*name).into()).collect(),
+        emoji_ids: emojis.iter().map(|(id, _)| *id).collect(),
+        ..info()
     }
 }
 fn looking(step: Step<'_>) -> Box<Task<'_>> {
@@ -240,6 +246,26 @@ fn answer<'a>(
 }
 fn reply(text: &str) -> Value {
     json!([{"type":"reply","messages":[text]}])
+}
+/// 频道里来一条、回一句，要先看图的就先看。返回这次的系统提示。
+async fn chat<'a>(
+    e: &mut Engine<'a>,
+    svc: &Services<'_, Mock>,
+    info: &ChannelInfo,
+    m: IncomingMessage,
+    at: f64,
+) -> rusqlite::Result<String> {
+    e.handle_message(m, at)?;
+    let r = match e.start(100, info, at)? {
+        Step::Tools(task) => {
+            let ready = task.run(svc, || at).await?;
+            asking(e.finish_tools(ready, at)?)
+        }
+        step => asking(step),
+    };
+    let system = part(&r, false);
+    answer(e, r, reply("嗯"), at + 1.)?;
+    Ok(system)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -525,33 +551,131 @@ async fn the_list_in_the_system_prompt_only_changes_together_with_the_rest() -> 
     let app = App::new()?;
     let svc = app.services();
     let mut e = app.engine(&svc)?;
-    e.handle_message(msg(1, ":cry:", &[CRY]), T)?;
-    let r = look(&mut e, &svc, T).await?;
-    let first = part(&r, false);
+    // 关了看图，名单上的 :dance: 就一直不认得，不会因为看完了而换。
+    let here = listing(&[CRY, DANCE]);
+    e.settings.set(Scope::Guild(1), "vision", &json!(false))?;
+    let first = chat(&mut e, &svc, &here, msg(1, "在吗", &[]), T).await?;
     assert!(first.contains(":cry: :dance:"));
-    answer(&mut e, r, reply("嗯"), T + 1.)?;
-    let mut at = T;
-    let mut ask = |e: &mut Engine<'_>, info: &ChannelInfo| -> rusqlite::Result<String> {
-        at += 60.;
-        e.handle_message(msg(at as u64, "在吗", &[]), at)?;
-        let r = asking(e.start(100, info, at)?);
-        let system = part(&r, false);
-        answer(e, r, reply("在"), at + 1.)?;
-        Ok(system)
-    };
-    assert_eq!(ask(&mut e, &info())?, first);
+    app.db.save_emoji_note(CRY.0, "流泪的青蛙", T)?;
+    let again = chat(&mut e, &svc, &here, msg(2, "在吗", &[]), T + 60.).await?;
+    assert_eq!(again, first);
     let renamed = ChannelInfo {
         channel_name: "新大厅".into(),
-        ..info()
+        ..listing(&[CRY, DANCE])
     };
-    app.db.save_emoji_note(DANCE.0, "", T)?;
-    let second = ask(&mut e, &renamed)?;
-    assert!(second.contains(":cry:〔画的是cry〕 :dance:") && !second.contains(":dance:〔"));
-    app.db.save_emoji_note(DANCE.0, "跳舞的猫", T)?;
-    assert_eq!(ask(&mut e, &renamed)?, second);
+    let second = chat(&mut e, &svc, &renamed, msg(3, "在吗", &[]), T + 120.).await?;
+    assert!(second.contains(":cry:〔流泪的青蛙〕 :dance:") && !second.contains(":dance:〔"));
     // 重新开起来的，一开始就用最新的。
+    app.db.save_emoji_note(CRY.0, "哭了", T)?;
+    let again = chat(&mut e, &svc, &renamed, msg(4, "在吗", &[]), T + 180.).await?;
+    assert_eq!(again, second);
     let mut e = app.engine(&svc)?;
-    assert!(ask(&mut e, &renamed)?.contains(":cry:〔画的是cry〕 :dance:〔跳舞的猫〕"));
+    let third = chat(&mut e, &svc, &renamed, msg(5, "在吗", &[]), T + 240.).await?;
+    assert!(third.contains(":cry:〔哭了〕 :dance:"));
+    Ok(())
+}
+
+/// 名单上没人用过的也顺便认，和大家用到的凑满十个。全都看过了，名单才换一次。
+#[tokio::test(flavor = "current_thread")]
+async fn the_rest_of_the_list_is_learned_along_the_way() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let names: Vec<_> = (600..613).map(|id| format!("e{id}")).collect();
+    let list: Vec<_> = (600..).zip(names.iter().map(String::as_str)).collect();
+    let here = listing(&list);
+    let first = chat(&mut e, &svc, &here, msg(1, ":new:", &[NEW]), T).await?;
+    let ids: Vec<_> = [NEW.0].into_iter().chain(600..609).collect();
+    assert_eq!(*app.http.fetched.borrow(), ids);
+    let second = chat(&mut e, &svc, &here, msg(2, "在吗", &[]), T + 60.).await?;
+    assert_eq!(second, first);
+    assert_eq!(app.http.pictures(), [10, 4]);
+    let third = chat(&mut e, &svc, &here, msg(3, "在吗", &[]), T + 120.).await?;
+    for name in &names {
+        assert!(
+            third.contains(&format!(":{name}:〔画的是{name}〕")),
+            "{name}"
+        );
+    }
+    let fourth = chat(&mut e, &svc, &here, msg(4, "在吗", &[]), T + 180.).await?;
+    assert_eq!(fourth, third);
+    assert_eq!(app.http.pictures(), [10, 4]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listed_picture_that_fails_is_tried_again_without_changing_the_list() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let here = listing(&[CRY, GONE]);
+    chat(&mut e, &svc, &here, msg(1, "在吗", &[]), T).await?;
+    // 看过了，只是没看成：名单照样换，不为等它一直不换。
+    let second = chat(&mut e, &svc, &here, msg(2, "在吗", &[]), T + 60.).await?;
+    assert!(second.contains(":cry:〔画的是cry〕 :gone:") && !second.contains(":gone:〔"));
+    assert_eq!(*app.http.fetched.borrow(), [CRY.0, GONE.0]);
+    let third = chat(&mut e, &svc, &here, msg(3, "在吗", &[]), T + 700.).await?;
+    assert_eq!(*app.http.fetched.borrow(), [CRY.0, GONE.0, GONE.0]);
+    // 单独看也没看成，没人用就不再看了，不为它一直耽误回话。
+    let fourth = chat(&mut e, &svc, &here, msg(4, "在吗", &[]), T + 5000.).await?;
+    assert_eq!(app.http.fetched.borrow().len(), 3);
+    assert_eq!((&third, &fourth), (&second, &second));
+    chat(&mut e, &svc, &here, msg(5, ":gone:", &[GONE]), T + 5060.).await?;
+    assert_eq!(app.http.fetched.borrow().len(), 4);
+    app.db.save_emoji_note(GONE.0, "一扇门", T + 5061.)?;
+    let known = chat(&mut e, &svc, &here, msg(6, "在吗", &[]), T + 5120.).await?;
+    assert_eq!(known, second);
+    // 服务器新加了一个：先看，看完再换一次。
+    let more = listing(&[CRY, GONE, NEW]);
+    let first = chat(&mut e, &svc, &more, msg(7, "在吗", &[]), T + 5180.).await?;
+    assert!(first.contains(":gone:〔一扇门〕 :new:") && !first.contains(":new:〔"));
+    let second = chat(&mut e, &svc, &more, msg(8, "在吗", &[]), T + 5240.).await?;
+    assert!(second.contains(":gone:〔一扇门〕 :new:〔画的是new〕"));
+    Ok(())
+}
+
+/// 名单上列不下的、关了看图的、平时额度用完了的都不顺便看。私信里看图算对方的额度，也不看。
+#[tokio::test(flavor = "current_thread")]
+async fn unused_emoji_never_cost_a_private_chat_or_the_reserve() -> Test {
+    let mut app = App::new()?;
+    app.cfg.engine.emoji_list_limit = 1;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let here = listing(&[CRY, DANCE]);
+    let private = IncomingMessage {
+        channel_id: 900,
+        private: true,
+        mentions_bot: false,
+        ..msg(1, "在吗", &[])
+    };
+    let partner = ChannelInfo {
+        dm_user: Some(11),
+        ..listing(&[CRY, DANCE])
+    };
+    // 私信要等几秒，看对方还有没有话说。
+    e.handle_message(private, T)?;
+    let r = asking(e.start(900, &partner, T + 10.)?);
+    answer(&mut e, r, reply("嗯"), T + 11.)?;
+    e.settings.set(Scope::Guild(1), "vision", &json!(false))?;
+    chat(&mut e, &svc, &here, msg(2, "在吗", &[]), T + 60.).await?;
+    e.settings.set(Scope::Guild(1), "vision", &json!(true))?;
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(1))?;
+    app.db.record_usage(&UsageRecord {
+        ts: T,
+        day: DAY,
+        guild_id: 1,
+        kind: "mention",
+        outcome: "reply",
+        cost: 1.,
+        ..Default::default()
+    })?;
+    chat(&mut e, &svc, &here, msg(3, "在吗", &[]), T + 120.).await?;
+    assert!(app.http.fetched.borrow().is_empty());
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(5))?;
+    chat(&mut e, &svc, &here, msg(4, "在吗", &[]), T + 180.).await?;
+    assert_eq!(*app.http.fetched.borrow(), [CRY.0]);
     Ok(())
 }
 

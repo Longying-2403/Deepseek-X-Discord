@@ -358,13 +358,6 @@ fn prompt(
         .take(ec.sticker_list_limit)
         .map(|s| neutralize(&one_line(s, 30)))
         .collect();
-    let mut emoji_notes = HashMap::new();
-    let listed = info.emojis.iter().zip(&info.emoji_ids);
-    for (name, &id) in listed.take(ec.emoji_list_limit) {
-        if let Some(known) = store.emoji_note(id)?.filter(|known| !known.note.is_empty()) {
-            emoji_notes.insert(name.clone(), known.note);
-        }
-    }
     Ok(SystemPrompt {
         name: neutralize(&one_line(&info.bot_name, 40)),
         channel: neutralize(&one_line(&info.channel_name, 60)),
@@ -383,7 +376,6 @@ fn prompt(
             .take(ec.emoji_list_limit)
             .cloned()
             .collect(),
-        emoji_notes,
         more_emojis: info.emojis.len().saturating_sub(ec.emoji_list_limit),
         stickers,
         more_stickers: info.stickers.len().saturating_sub(ec.sticker_list_limit),
@@ -589,6 +581,11 @@ impl<'a> Engine<'a> {
         let following = mode == Mode::Proactive && st.schedule.following;
         let mut tools =
             super::tools::RoundTools::prepare(self, st, &view, &mut system, &conv, mode, at);
+        let mut listed = super::tools::Listed::load(self.store, info, ec.emoji_list_limit)?;
+        // 私信里看图算对方的额度，不花在没人用的表情上。
+        if room.dm.is_none() && !over {
+            tools.listed = std::mem::take(&mut listed.unknown);
+        }
         if room.dm.is_some() && info.dm_user != room.dm {
             system.desktop = None;
             tools.disable_desktop();
@@ -653,7 +650,7 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        let system = st.palette.write(system);
+        let system = st.palette.write(system, listed);
         let references = self.store.turn_sources(sync.key)?;
         let history = std::mem::take(&mut conv.turns)
             .into_iter()

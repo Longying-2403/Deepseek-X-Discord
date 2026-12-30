@@ -1,9 +1,10 @@
 //! 服务器自己的表情：第一次见到时看一眼图，记下一句说明，以后只附说明，不再为它花看图的钱。
+//! 系统提示的名单里还没人用过的，趁有空名额也顺便认，它自己挑表情时才不用猜。
 use super::{Http, Round, media::Reader};
 use crate::{
     engine::Failure,
     llm::{DeepSeekClient, RequestOptions, Thinking, build_payload},
-    models::{ChatMessage, CustomEmoji, Role},
+    models::{ChannelInfo, ChatMessage, CustomEmoji, Role},
     prompts::{EMOJI_LOOK, SystemPrompt, build_system_prompt},
     render::{RoundOptions, neutralize, render_emojis},
     store::Store,
@@ -41,16 +42,17 @@ pub(super) fn unseen(
     if !round.tools.vision {
         return Ok(Vec::new());
     }
-    // 叫它的那几条先看，其余的从最近的开始。
+    // 叫它的那几条先看，其余的从最近的开始。名单里没人用过的排在最后。
     let messages = || round.numbered.iter().rev().map(|(_, m)| m);
-    let used = messages()
+    let wanted = messages()
         .filter(|m| m.trigger)
         .chain(messages().filter(|m| !m.trigger))
         .flat_map(|m| &m.emojis)
-        .chain(render.reactions.iter().map(|r| &r.emoji));
+        .chain(render.reactions.iter().map(|r| &r.emoji))
+        .chain(&round.tools.listed);
     let mut seen = HashSet::new();
     let (mut fresh, mut groups) = (Vec::new(), Vec::new());
-    for e in used.filter(|e| e.id != 0 && e.note.is_empty()) {
+    for e in wanted.filter(|e| e.id != 0 && e.note.is_empty()) {
         if !seen.insert(e.id) {
             continue;
         }
@@ -154,22 +156,55 @@ fn notes(answer: &str) -> impl Iterator<Item = String> {
     })
 }
 
-/// 系统提示里那份表情名单附着的说明。新记下一句就改名单，后面整段聊天记录的缓存都要作废，
-/// 比看图贵得多。所以先照上次的写，等系统提示别的地方也变了，再一起换成新的。
+/// 系统提示里的那份表情名单，现在认得多少。
+pub(in crate::engine) struct Listed {
+    notes: HashMap<String, String>,
+    /// 还没有说明的。看过两次都没看成的不算，等有人用到再说。
+    pub unknown: Vec<CustomEmoji>,
+    /// 每个都看过了，没看成的也算。
+    done: bool,
+}
+
+impl Listed {
+    pub fn load(store: &Store, info: &ChannelInfo, limit: usize) -> Result<Self> {
+        let (mut notes, mut unknown, mut done) = (HashMap::new(), Vec::new(), true);
+        for (name, &id) in info.emojis.iter().zip(&info.emoji_ids).take(limit) {
+            let known = store.emoji_note(id)?;
+            done &= known.is_some();
+            let (name, note) = (name.clone(), String::new());
+            match known {
+                Some(known) if !known.note.is_empty() => {
+                    notes.insert(name, known.note);
+                }
+                Some(known) if known.hopeless() => {}
+                _ => unknown.push(CustomEmoji { id, name, note }),
+            }
+        }
+        Ok(Self {
+            notes,
+            unknown,
+            done,
+        })
+    }
+}
+
+/// 名单上附着的说明。新记下一句就改名单，后面整段聊天记录的缓存都要作废，比看图贵得多。
+/// 所以先照上次的写，等系统提示别的地方也变了，或者整份名单都看完了，再一起换成新的。
 #[derive(Default)]
 pub(in crate::engine) struct Palette {
     rest: u64,
+    done: bool,
     notes: HashMap<String, String>,
 }
 
 impl Palette {
-    pub fn write(&mut self, mut system: SystemPrompt) -> String {
-        let notes = std::mem::take(&mut system.emoji_notes);
+    pub fn write(&mut self, mut system: SystemPrompt, listed: Listed) -> String {
+        let Listed { notes, done, .. } = listed;
         let mut rest = DefaultHasher::new();
         build_system_prompt(&system).hash(&mut rest);
         let rest = rest.finish();
-        if self.rest != rest {
-            *self = Self { rest, notes };
+        if self.rest != rest || (done && !self.done) {
+            *self = Self { rest, done, notes };
         }
         system.emoji_notes.clone_from(&self.notes);
         build_system_prompt(&system)

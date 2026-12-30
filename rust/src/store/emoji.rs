@@ -19,6 +19,10 @@ impl EmojiNote {
     pub fn due(&self, now: f64) -> bool {
         self.note.is_empty() && now >= self.at + RETRY_SECONDS * 6_f64.powi(self.tries - 1)
     }
+    /// 和别的一起看、单独看都没看成。
+    pub fn hopeless(&self) -> bool {
+        self.note.is_empty() && self.tries > 1
+    }
 }
 
 impl Store {

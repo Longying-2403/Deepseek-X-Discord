@@ -80,7 +80,7 @@ pub fn strip_emoji_notes(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// 按服务器给出的顺序建立索引，优先精确命中，忽略大小写时取最先出现的名字。
+/// 按服务器给出的顺序建立索引，优先精确命中。同名的、只差大小写的都取最先出现的那个。
 pub fn render_custom_emoji(text: &str, lookup: &[(impl AsRef<str>, impl AsRef<str>)]) -> String {
     if lookup.is_empty() || !text.contains(':') {
         return text.to_owned();
@@ -89,7 +89,7 @@ pub fn render_custom_emoji(text: &str, lookup: &[(impl AsRef<str>, impl AsRef<st
     let mut folded = HashMap::new();
     for (name, value) in lookup {
         let (name, value) = (name.as_ref(), value.as_ref());
-        exact.insert(name, value);
+        exact.entry(name).or_insert(value);
         let key: String = name.chars().default_case_fold().collect();
         folded.entry(key).or_insert(value);
     }

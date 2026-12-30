@@ -5,6 +5,7 @@ use dsbot::{
     },
     models::{FileAttachment, IncomingMessage},
     net::HttpClient,
+    textutil::render_custom_emoji,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -275,6 +276,9 @@ fn custom_emojis_keep_their_ids_also_in_forwards_and_with_duplicate_names() {
         (vec!["bird".into(), "yes".into()], vec![25, 23])
     );
     assert_eq!(reaction("yes", &g, 999), "yes:23");
+    let usable = assets(&g, 999, false).emojis;
+    let said = render_custom_emoji(":yes:", &usable);
+    assert!(said.ends_with(":yes:23>"), "{said}");
 }
 
 #[test]

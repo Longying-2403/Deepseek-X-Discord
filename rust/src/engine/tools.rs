@@ -26,7 +26,7 @@ use crate::{
     textutil::one_line,
     web::Web,
 };
-pub(super) use emoji::Palette;
+pub(super) use emoji::{Listed, Palette};
 pub(super) use media::Recent;
 use meter::Meter;
 use rusqlite::{Error, Result};
@@ -168,6 +168,8 @@ pub(super) struct RoundTools {
     files: bool,
     pastes: bool,
     vision: bool,
+    /// 表情名单里还不认得的，看图的名额有空就顺便看。
+    pub listed: Vec<CustomEmoji>,
     images: bool,
     /// 最近连着发不出图：先不找，找到了也发不了。
     blocked: bool,

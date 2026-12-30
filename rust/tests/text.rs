@@ -26,6 +26,12 @@ fn emoji_order_and_verbatim_code() {
         render_custom_emoji("`:doge:`:DOGE: :doge: <a:doge:23456>", &lookup),
         "`:doge:`<:DogE:12345> <a:doge:23456> <a:doge:23456>"
     );
+    // 两个同名的，和名单、加反应一样用排在前面的。
+    let twins = [("cat", "<:cat:1>"), ("cat", "<:cat:2>"), ("Cat", "")];
+    assert_eq!(
+        render_custom_emoji(":cat: :CAT:", &twins),
+        "<:cat:1> <:cat:1>"
+    );
 }
 
 #[test]
