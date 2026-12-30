@@ -362,20 +362,17 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             }
             "TYPING_START" => {
                 if let (Some(c), Some(u)) = (cid, id(&data["user_id"]))
-                    && self.permitted(c)
                     && Some(u) != me
                     && data["member"]["user"]["bot"] != true
-                    && self
-                        .state
-                        .location(c)
-                        .is_some_and(|(g, person)| match person {
-                            Some(p) => p == u && gid.is_none(),
-                            None => gid == Some(g),
-                        })
+                    && self.placed(c, gid, Some(u))
                 {
                     self.engine.handle_typing(c, at);
                 }
             }
+            "MESSAGE_REACTION_ADD"
+            | "MESSAGE_REACTION_REMOVE"
+            | "MESSAGE_REACTION_REMOVE_EMOJI"
+            | "MESSAGE_REACTION_REMOVE_ALL" => self.reacted(&kind, &data, at)?,
             "INTERACTION_CREATE" => self.interaction(data, at).await?,
             _ => {
                 if kind == "DISCONNECTED" && self.state.online {
@@ -483,6 +480,57 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
         }
         Ok(())
     }
+
+    /// 这件事确实发生在记着的那个频道里。私信里只认对方本人做的。
+    fn placed(&self, cid: u64, gid: Option<u64>, user: Option<u64>) -> bool {
+        self.permitted(cid)
+            && self
+                .state
+                .location(cid)
+                .is_some_and(|(home, partner)| match partner {
+                    Some(p) => gid.is_none() && user.is_none_or(|u| u == p),
+                    None => gid == Some(home),
+                })
+    }
+
+    /// 有人在消息下面点了表情，或者收回了。
+    fn reacted(&mut self, kind: &str, data: &Value, at: f64) -> Result<()> {
+        let (Some(cid), Some(mid)) = (id(&data["channel_id"]), id(&data["message_id"])) else {
+            return Ok(());
+        };
+        let user = id(&data["user_id"]);
+        if !self.placed(cid, id(&data["guild_id"]), user) {
+            return Ok(());
+        }
+        let emoji = incoming::reacted_with(&data["emoji"]);
+        if kind == "MESSAGE_REACTION_REMOVE_ALL" {
+            self.engine.handle_unreaction(cid, mid, None, None);
+            return Ok(());
+        }
+        let Some(emoji) = emoji else { return Ok(()) };
+        if kind != "MESSAGE_REACTION_ADD" {
+            self.engine.handle_unreaction(cid, mid, user, Some(&emoji));
+            return Ok(());
+        }
+        let me = Some(self.policy.application);
+        let member = &data["member"];
+        let Some(uid) = user.filter(|_| user != me && member["user"]["bot"] != true) else {
+            return Ok(());
+        };
+        let own = match id(&data["message_author_id"]) {
+            Some(author) => Some(author) == me,
+            None => self.state.own.ids.contains(&mid),
+        };
+        let name = match self.state.users.get(&uid) {
+            Some(user) => incoming::display(user, member),
+            None if member["user"].is_null() => "对方",
+            None => incoming::display(&member["user"], member),
+        }
+        .to_owned();
+        self.engine
+            .handle_reaction((cid, mid, own), (uid, &name), emoji, at)
+    }
+
     async fn message(&mut self, mut data: Value, edit: bool, at: f64, retry: Retry) -> Result<()> {
         let me = id(&self.state.bot["id"]);
         let gid = id(&data["guild_id"]);

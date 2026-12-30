@@ -12,6 +12,7 @@ mod channel;
 mod delivery;
 pub mod persona;
 mod privacy;
+mod reactions;
 mod round;
 mod sharing;
 pub mod status;
@@ -846,6 +847,7 @@ impl<'a> Engine<'a> {
                 st.edit_notes.remove(mid);
             }
         }
+        st.reactions.settle(&round.reactions);
         self.reminders.ack_notes(cid, round.reminder_notes);
         if !round.notes.is_empty() {
             self.store.drop_channel_notes(&round.notes)?;

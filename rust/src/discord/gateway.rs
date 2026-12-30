@@ -12,7 +12,8 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 use url::Url;
 
 const DEFAULT: &str = "wss://gateway.discord.gg/";
-const INTENTS: u32 = 1 | 1 << 3 | 1 << 7 | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 14 | 1 << 15;
+const INTENTS: u32 =
+    1 | 1 << 3 | 1 << 7 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15;
 const IO: Duration = Duration::from_secs(15);
 
 pub struct Event {
@@ -482,7 +483,10 @@ mod tests {
                 serde_json::from_str(&mock.next().await.unwrap().unwrap().into_text().unwrap())
                     .unwrap();
             assert_eq!(v["op"], 2);
-            assert_eq!(v["d"]["intents"].as_u64().unwrap() & (1 << 1), 0);
+            let intents = v["d"]["intents"].as_u64().unwrap();
+            assert_eq!(intents & (1 << 1), 0);
+            // 服务器里和私信里的反应都要收得到。
+            assert_eq!(intents >> 10 & 0b1001, 0b1001);
             for s in [
                 r#"{"op":0,"t":"READY","s":1,"d":{"session_id":"fake","resume_gateway_url":"wss://gateway-us.discord.gg/"}}"#,
                 r#"{"op":0,"t":"MESSAGE_CREATE","s":2,"d":{}}"#,

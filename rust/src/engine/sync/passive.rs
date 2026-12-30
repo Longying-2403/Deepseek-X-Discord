@@ -84,6 +84,8 @@ impl Engine<'_> {
             });
             numbered.push((sid, m.clone()));
         }
+        self.store
+            .note_emojis(numbered.iter_mut().flat_map(|(_, m)| &mut m.emojis))?;
         let mut options = RoundOptions {
             sid_by_msg,
             kind: if shared.is_some() {

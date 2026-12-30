@@ -10,7 +10,7 @@ pub use types::{Action, DesktopOp, MusicOp, ReminderOp, Removal, Scope, Target};
 
 use crate::{
     memory::parse_memory_op,
-    textutil::{DISCORD_LIMIT, FENCE, split_for_discord, split_tight},
+    textutil::{DISCORD_LIMIT, FENCE, split_for_discord, split_tight, strip_emoji_notes},
 };
 use fields::*;
 use regex::Regex;
@@ -200,7 +200,10 @@ fn fit(texts: &[String], room: usize) -> Vec<String> {
 
 /// 没按格式写的一大段话，和结构化回复共用同一套分段规则。
 pub fn reply_messages(text: &str) -> Vec<String> {
-    fit(&[text.to_owned()], MAX_MESSAGES_PER_ROUND)
+    fit(
+        &[strip_emoji_notes(text).into_owned()],
+        MAX_MESSAGES_PER_ROUND,
+    )
 }
 
 /// 这个动作最少要占几条消息。加表情、记事这些不占。
@@ -243,8 +246,10 @@ impl Round {
         }
         // 先照原样收下，有几条的位置要等整轮读完才知道。
         let values = list(raw);
-        let texts = values.iter().filter_map(Value::as_str).map(trim);
-        let messages: Vec<String> = texts.filter(|s| !s.is_empty()).map(Into::into).collect();
+        let texts = values.iter().filter_map(Value::as_str);
+        // 表情后面的说明是给它看的，照抄出来的去掉。
+        let texts = texts.map(|s| trim(&strip_emoji_notes(s)).to_owned());
+        let messages: Vec<String> = texts.filter(|s| !s.is_empty()).collect();
         self.changed |= !values
             .iter()
             .map(Value::as_str)
@@ -275,9 +280,11 @@ impl Round {
             "reply" | "message" | "say" | "send" | "text" => self.reply(item, target),
             _ if replies_only => {}
             "react" | "reaction" | "emoji" => {
-                let Some(emoji) = item["emoji"].as_str().map(trim) else {
+                let Some(raw) = item["emoji"].as_str().map(trim) else {
                     return;
                 };
+                let emoji = strip_emoji_notes(raw);
+                self.changed |= emoji != raw;
                 if (1..=64).contains(&emoji.chars().count())
                     && !self
                         .actions

@@ -116,6 +116,16 @@ impl Builder {
     }
 }
 
+/// 要认的服务器表情：编号和名字，后面跟着图。
+pub fn render_emojis<'a>(emojis: impl Iterator<Item = (&'a str, &'a str)>) -> Value {
+    let mut out = Builder::new(None);
+    for (i, (name, uri)) in emojis.enumerate() {
+        out.lines.push(format!("{}. :{name}:", i + 1));
+        out.images(std::iter::once((uri, "low")), None);
+    }
+    Value::Array(out.parts)
+}
+
 pub struct Gallery {
     pub query: String,
     /// 说明、缩略图的 data URI。

@@ -202,7 +202,8 @@ impl<'a> Budget<'a> {
         let limit_dm = call.private
             && !owner_dm
             && (matches!(call.kind, "mention" | "proactive" | "bubble")
-                || (!call.owner && matches!(call.kind, "search" | "autosearch" | "link")));
+                || (!call.owner
+                    && matches!(call.kind, "search" | "autosearch" | "link" | "emoji")));
         let (mut guild, mut total) = self.spend(call.guild_id, &day)?;
         let mut channel = 0.;
         for pending in self.0.pending.borrow().iter() {

@@ -90,6 +90,7 @@ fn only_send_actions_use_up_the_five_slots() {
     assert_eq!(stored.as_deref(), Some(dump_actions(&actions).as_str()));
     assert!(parse_actions(&stored.unwrap()).0 == actions);
     assert_eq!(reply_messages(&"很长".repeat(6000)).len(), 5);
+    assert_eq!(reply_messages("好 :cat:〔跳舞的猫〕"), ["好 :cat:"]);
 }
 
 /// 每个回复动作：回哪一条，分成哪几条发。

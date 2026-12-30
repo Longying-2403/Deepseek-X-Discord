@@ -1,6 +1,7 @@
 use dsbot::{
     discord::incoming::{
-        Context, aliases, assets, channel_info, convert, convert_in_guild, place, reaction,
+        Context, aliases, assets, channel_info, convert, convert_in_guild, place, reacted_with,
+        reaction,
     },
     models::{FileAttachment, IncomingMessage},
     net::HttpClient,
@@ -225,6 +226,7 @@ fn guild_assets_are_filtered_sorted_and_dm_has_no_server_stickers() {
         ("公园", "庭院", "小D")
     );
     assert_eq!(info.emojis, ["bird", "yes"]);
+    assert_eq!(info.emoji_ids, [25, 23]);
     assert_eq!(info.stickers, ["晴天"]);
     let dm = channel_info(
         &g,
@@ -241,4 +243,47 @@ fn guild_assets_are_filtered_sorted_and_dm_has_no_server_stickers() {
     assert_eq!(reaction(":bird:", &g, 999), "bird:25");
     assert_eq!(reaction("<a:renamed:23>", &g, 999), "yes:23");
     assert_eq!(reaction("🐦", &g, 999), "🐦");
+}
+
+#[test]
+fn custom_emojis_keep_their_ids_also_in_forwards_and_with_duplicate_names() {
+    let http = HttpClient::new().unwrap();
+    let ctx = Context {
+        http: &http,
+        bot_id: 999,
+        own_ids: &HashSet::new(),
+        parent: None,
+        category: None,
+        aliases: &[],
+        dm_guild: None,
+    };
+    let body = json!({"id":"501","channel_id":"100","guild_id":"1","type":0,"author":{"id":"12"},
+        "content":"看 <:cry:12345>","message_reference":{"type":1,"channel_id":"9","message_id":"8"},
+        "message_snapshots":[{"message":{"content":"<a:dance:67890><:cry:11111>"}}]});
+    let m = convert(&body, &ctx).unwrap();
+    assert!(m.text.contains(":cry:") && m.text.contains(":dance:"));
+    let seen: Vec<_> = m.emojis.iter().map(|e| (e.name.as_str(), e.id)).collect();
+    assert_eq!(seen, [("cry", 12345), ("dance", 67890)]);
+
+    // 两个都叫 yes：发出去时用的是排在前面的那个，说明也要写它的。
+    let mut g = guild();
+    let twin = json!({"id":"3","name":"yes","roles":[]});
+    g["emojis"].as_array_mut().unwrap().push(twin);
+    let info = channel_info(&g, &g["channels"][0], &json!({"id":"999"}), None);
+    assert_eq!(
+        (info.emojis, info.emoji_ids),
+        (vec!["bird".into(), "yes".into()], vec![25, 23])
+    );
+    assert_eq!(reaction("yes", &g, 999), "yes:23");
+}
+
+#[test]
+fn a_reaction_is_a_server_emoji_or_the_character_itself() {
+    let server = reacted_with(&json!({"id":"12345","name":"cry","animated":false})).unwrap();
+    assert_eq!((server.id, server.name.as_str()), (12345, "cry"));
+    let plain = reacted_with(&json!({"id":null,"name":"👍🏽"})).unwrap();
+    assert_eq!((plain.id, plain.name.as_str()), (0, "👍🏽"));
+    // 表情已经从服务器删掉了，只剩 ID。
+    assert!(reacted_with(&json!({"id":"12345","name":null})).is_none());
+    assert!(reacted_with(&Value::Null).is_none());
 }

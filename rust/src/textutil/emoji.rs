@@ -1,12 +1,19 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use crate::models::CustomEmoji;
 use caseless::Caseless;
 use regex::Regex;
 
+/// 一条消息里最多给几个表情附说明。整屏都是表情时，写多了也没用。
+const MAX_NOTED: usize = 12;
+
 // Python 的 \w 对应字母、数字和下划线，不包含组合标记、连接符等。
 static CUSTOM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<a?:([\pL\pN_]{1,64}):\d{5,25}>").unwrap());
+    LazyLock::new(|| Regex::new(r"<a?:([\pL\pN_]{1,64}):(\d{5,25})>").unwrap());
+static NOTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(:[\pL\pN_]{1,64}:) ?〔[^〔〕\n]*〕").unwrap());
 static SHORTCODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r":([A-Za-z0-9_]{2,32}):").unwrap());
 static CODE_SPAN: LazyLock<Regex> =
@@ -14,6 +21,63 @@ static CODE_SPAN: LazyLock<Regex> =
 
 pub fn clean_custom_emoji(text: &str) -> String {
     CUSTOM.replace_all(text, ":$1:").into_owned()
+}
+
+/// 原文里的服务器表情，按出现的先后。同名的只留第一个：正文里只剩名字，分不出是哪一个。
+pub fn custom_emojis(text: &str) -> Vec<CustomEmoji> {
+    let mut found: Vec<CustomEmoji> = Vec::new();
+    for caps in CUSTOM.captures_iter(text) {
+        if found.len() == MAX_NOTED {
+            break;
+        }
+        if let Ok(id) = caps[2].parse()
+            && !found.iter().any(|e| e.name == caps[1])
+        {
+            found.push(CustomEmoji {
+                id,
+                name: caps[1].into(),
+                ..Default::default()
+            });
+        }
+    }
+    found
+}
+
+/// 在表情第一次出现的地方附上说明：:pepe_cry:〔流泪的青蛙〕。
+/// 要在外来文字里的〔〕都换掉以后再附，这样群友自己打的说明就冒充不了。
+pub fn note_emojis(text: String, emojis: &[CustomEmoji]) -> String {
+    let mut notes: Vec<_> = emojis
+        .iter()
+        .filter(|e| !e.note.is_empty())
+        .filter_map(|e| {
+            let tag = format!(":{}:", e.name);
+            Some((text.find(&tag)? + tag.len(), &e.note))
+        })
+        .collect();
+    if notes.is_empty() {
+        return text;
+    }
+    notes.sort_unstable();
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut last = 0;
+    for (at, note) in notes {
+        out.push_str(&text[last..at]);
+        out.push('〔');
+        out.push_str(note);
+        out.push('〕');
+        last = at;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// 去掉附在表情后面的说明，只留 :名字:。
+pub fn strip_emoji_notes(text: &str) -> Cow<'_, str> {
+    if text.contains('〔') {
+        NOTE.replace_all(text, "$1")
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// 按服务器给出的顺序建立索引，优先精确命中，忽略大小写时取最先出现的名字。

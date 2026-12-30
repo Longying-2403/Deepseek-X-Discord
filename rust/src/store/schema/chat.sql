@@ -225,6 +225,12 @@ CREATE TABLE IF NOT EXISTS chat_unvetted (
     turns TEXT NOT NULL DEFAULT '[]', -- 没问过模型就记进去的那几轮（turns 的 id）：带着它们的请求过了才划掉，被拒了换成一句
     edits TEXT NOT NULL DEFAULT '[]'  -- 连通组的记录里直接改成了新内容、还没问过模型的那几条消息（message id）
 );                                    -- （记在库里：重启以后照样认得，不然被拒了换不掉，组里的频道从此每一轮都被拒）
+CREATE TABLE IF NOT EXISTS emoji_notes (
+    emoji_id INTEGER PRIMARY KEY,   -- 服务器表情的 ID（换了图就是另一个 ID）
+    note TEXT NOT NULL,             -- 它看过图以后写的一句说明；空的 = 没看成
+    tries INTEGER NOT NULL,         -- 看过几次图
+    at REAL NOT NULL                -- 最近一次是什么时候：没看成的隔一阵再看，越隔越久
+);
 CREATE TABLE IF NOT EXISTS chat_sync_scrub (
     sync_id INTEGER PRIMARY KEY,        -- 服务器退出服务器组时这个连通组正在跑一轮：那一轮写完以后要再查一遍（scrub_cross）
     lookups INTEGER NOT NULL DEFAULT 0, -- 那一轮按原来的组要翻记录、查人设卡的动作也拿掉

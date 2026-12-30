@@ -2,6 +2,7 @@
 use super::{
     Engine,
     channel::{Lease, sql_id},
+    privacy::Quote,
     proactive::{Mode, Policy},
     reminders::Card,
     round::Round,
@@ -10,7 +11,8 @@ use crate::{
     actions::{Action, MAX_MESSAGES_PER_ROUND, Target},
     config::EngineConfig,
     prompts::DM_LIMIT_TEXT,
-    textutil::typing_delay,
+    render::neutralize,
+    textutil::{one_line, typing_delay},
 };
 use rusqlite::{Error, Result};
 use std::collections::{HashSet, VecDeque};
@@ -168,6 +170,30 @@ impl Outbox {
         self.queue
             .get(usize::from(self.pending.is_some()))
             .map(|item| item.delay)
+    }
+
+    /// 刚发出去的是哪一条，写给它自己看，只取开头几个字。提到私信里的事、别的频道里的话的不取：
+    /// 那边撤回以后，这里不能还留着。
+    pub(super) fn excerpt(&self) -> Option<String> {
+        Some(match &self.queue.front()?.message {
+            Outgoing::Text { text, .. } | Outgoing::Card { text, .. } => {
+                let lease = &self.lease;
+                let mut private = lease.people.iter().map(|(_, texts)| texts);
+                if private.any(|texts| super::memory::quotes_dm(text, texts))
+                    || Quote::mentioned(&lease.quotes, text, &lease.asked)
+                        .next()
+                        .is_some()
+                {
+                    return None;
+                }
+                format!("你说的「{}」", neutralize(&one_line(text, 20)))
+            }
+            Outgoing::Sticker { name, .. } => {
+                format!("你发的贴图「{}」", neutralize(&one_line(name, 30)))
+            }
+            Outgoing::File { .. } => "你发的图".into(),
+            Outgoing::React { .. } => return None,
+        })
     }
 
     /// 下一项是要打字、要发图的消息，不是表情或提醒卡。

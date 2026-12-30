@@ -1,12 +1,12 @@
 //! 渲染本轮消息、时间和在场成员的人设卡。历史记录沿用写入时的格式。
 
 use super::tool::Builder;
-use crate::models::{DocBlock, ImageKind, IncomingMessage};
+use crate::models::{CustomEmoji, DocBlock, ImageKind, IncomingMessage};
 use crate::prompts::{
-    CARDS_HEAD, HINT_FOLLOW, HINT_MENTION, HINT_PASSIVE, HINT_PROACTIVE, STALE_NOTE, WHO_HEAD,
-    format_prompt,
+    CARDS_HEAD, HINT_FOLLOW, HINT_MENTION, HINT_PASSIVE, HINT_PROACTIVE, REACTIONS, STALE_NOTE,
+    WHO_HEAD, format_prompt,
 };
-use crate::textutil::{is_space, one_line, truncate};
+use crate::textutil::{is_space, note_emojis, one_line, truncate};
 use chrono::{DateTime, Datelike, Utc};
 use chrono_tz::Tz;
 use regex::{Captures, Regex};
@@ -102,8 +102,8 @@ pub fn render_line(
     }
 
     // 缩进所有续行，避免群友用换行伪造另一条以 #编号 开头的消息。
-    let body =
-        neutralize(&truncate(m.text.trim_matches(is_space), max_chars)).replace('\n', "\n  ");
+    let body = neutralize(&truncate(m.text.trim_matches(is_space), max_chars));
+    let body = note_emojis(body, &m.emojis).replace('\n', "\n  ");
     let attach = attachments(m);
     line.push('：');
     if attach.is_empty() {
@@ -221,6 +221,32 @@ pub(super) fn hint(kind: &str, targets: &[i32], following: bool) -> String {
     }
 }
 
+/// 有人在一条消息下面点的一种表情。
+#[derive(Clone)]
+pub struct Reacted {
+    /// 谁点的，已经写成「小明、小红」。
+    pub who: String,
+    /// 点在哪条上：` #12 `，或者它自己说过的哪句。
+    pub on: String,
+    pub emoji: CustomEmoji,
+}
+
+fn render_reactions(all: &[Reacted]) -> Option<String> {
+    let list = all.iter().map(|r| {
+        let emoji = if r.emoji.id == 0 {
+            r.emoji.name.clone()
+        } else {
+            note_emojis(
+                format!(":{}:", r.emoji.name),
+                std::slice::from_ref(&r.emoji),
+            )
+        };
+        format!("{}给{}点了 {emoji}", r.who, r.on)
+    });
+    let list = list.collect::<Vec<_>>().join("；");
+    (!list.is_empty()).then(|| format_prompt(REACTIONS, &[("list", &list)]))
+}
+
 pub struct RoundOptions {
     pub sid_by_msg: HashMap<u64, i32>,
     pub kind: String,
@@ -233,6 +259,7 @@ pub struct RoundOptions {
     pub max_chars: usize,
     pub context: Vec<String>,
     pub cards: Vec<String>,
+    pub reactions: Vec<Reacted>,
     pub where_: Option<String>,
     pub fresh_since: Option<f64>,
     pub following: bool,
@@ -253,6 +280,7 @@ impl Default for RoundOptions {
             max_chars: 1800,
             context: vec![],
             cards: vec![],
+            reactions: vec![],
             where_: None,
             fresh_since: None,
             following: false,
@@ -269,6 +297,7 @@ pub fn render_round(
     let mut out = Builder::new(Some(stamp(messages, opts)?));
     out.lines.extend_from_slice(&opts.context);
     out.lines.extend_from_slice(&opts.cards);
+    out.lines.extend(render_reactions(&opts.reactions));
     if opts.omitted > 0 {
         out.lines
             .push(format!("（前面还有 {} 条消息没显示）", opts.omitted));

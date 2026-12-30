@@ -182,6 +182,16 @@ impl Picture {
     }
 }
 
+/// 服务器自己的表情。正文里只写 :名字:，长什么样另外看图，看过以后记下一句说明。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomEmoji {
+    /// 换了图就是另一个 ID。普通表情没有 ID，是 0。
+    pub id: u64,
+    pub name: String,
+    /// 空的是还没看过图，或者没看成。
+    pub note: String,
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct IncomingMessage {
     /// 作者直接写下的原文，保留原始提及，不包括转发、附件或自动展开的预览。
@@ -206,6 +216,8 @@ pub struct IncomingMessage {
     pub images: Vec<ImageAttachment>,
     pub files: Vec<FileAttachment>,
     pub stickers: Vec<String>,
+    /// 正文里用到的服务器表情，同名的只有第一个。
+    pub emojis: Vec<CustomEmoji>,
     pub links: Vec<LinkRef>,
     /// 适配器已经从原文提取过网址，不能再从嵌入的预览描述中二次提取。
     pub links_parsed: bool,
@@ -250,6 +262,9 @@ pub struct ChannelInfo {
     pub channel_name: String,
     pub bot_name: String,
     pub emojis: Vec<String>,
+    /// 和 emojis 一一对应，查说明用。
+    #[serde(skip)]
+    pub emoji_ids: Vec<u64>,
     pub stickers: Vec<String>,
     pub dm_with: Option<String>,
     pub dm_user: Option<u64>,

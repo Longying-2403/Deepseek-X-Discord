@@ -15,7 +15,7 @@
 
 - 有人 @ 它、回复它，或者叫它的别名，它马上回。一次回 1～5 条，长短看场合。你说声晚安，它可能只回个表情。
 - 某个频道打开“主动发言”以后，它隔几分钟看一眼，多数时候不说话，真有话想说才接。跟它聊起来了，让它放歌、设提醒、看文件都不用再 @。
-- 会用服务器的表情和贴图，会发表情包，能陪着演剧情。
+- 看得懂、也会用服务器的表情和贴图，会发表情包，能陪着演剧情。有人给它的话点个 👍，它也知道。
 - 你改了字、撤回了消息，它的记录也跟着改。
 
 **记事**
@@ -157,7 +157,7 @@ docker compose logs --tail 50 -f dsbot
 
 ## English
 
-A Discord bot that hangs out in your server like another member and talks through DeepSeek. Mention it and it answers. Turn on conversation starters in a channel and it checks in every few minutes, speaking up only when it has something to say. It remembers people and long-running topics, chats in DMs, reads images, files, web pages and posts on X, searches the web, sets reminders and plays music from Bilibili in voice channels. Daily spending limits apply per user, per server and overall.
+A Discord bot that hangs out in your server like another member and talks through DeepSeek. Mention it and it answers. Turn on conversation starters in a channel and it checks in every few minutes, speaking up only when it has something to say. It remembers people and long-running topics, chats in DMs, reads images, server emoji, files, web pages and posts on X, searches the web, sets reminders and plays music from Bilibili in voice channels. Daily spending limits apply per user, per server and overall.
 
 Since 4.0.0 the bot is written in Rust. Commands, replies and documentation on this branch are in Chinese. It answers in the language it is spoken to.
 

@@ -51,7 +51,7 @@ fn work() -> io::Result<()> {
         "pdf" => write!(out, "{}", pdf::read(raw, number("max_chars") as usize))?,
         // 图片处理不了时什么都不写
         "image" => {
-            if let Some(uri) = images::preview(&raw, side) {
+            if let Some(uri) = images::preview(&raw, side, number("backdrop") as u8) {
                 out.write_all(uri.as_bytes())?;
             }
         }

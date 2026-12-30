@@ -1,6 +1,7 @@
 use super::{clean_persona, format_prompt, templates::*};
 use crate::textutil::is_space;
 use serde::Deserialize;
+use std::collections::HashMap;
 
 /// 构造一次请求所需的上下文。列表为 None 表示功能关闭，空列表表示已开启但还没有记录。
 #[derive(Clone, Deserialize)]
@@ -15,6 +16,8 @@ pub struct SystemPrompt {
     pub auto_search: bool,
     pub share: bool,
     pub emojis: Vec<String>,
+    /// 看过图的那些长什么样，按名字查。
+    pub emoji_notes: HashMap<String, String>,
     pub stickers: Vec<String>,
     pub more_emojis: usize,
     pub more_stickers: usize,
@@ -63,6 +66,7 @@ impl Default for SystemPrompt {
             auto_search: false,
             share: false,
             emojis: vec![],
+            emoji_notes: HashMap::new(),
             stickers: vec![],
             more_emojis: 0,
             more_stickers: 0,
@@ -241,7 +245,10 @@ impl SystemPrompt {
         let emojis = self
             .emojis
             .iter()
-            .map(|name| format!(":{name}:"))
+            .map(|name| match self.emoji_notes.get(name) {
+                Some(note) => format!(":{name}:〔{note}〕"),
+                None => format!(":{name}:"),
+            })
             .collect::<Vec<_>>()
             .join(" ");
         format_prompt(

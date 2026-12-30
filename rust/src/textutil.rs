@@ -3,7 +3,9 @@
 mod emoji;
 mod quotes;
 
-pub use emoji::{clean_custom_emoji, render_custom_emoji};
+pub use emoji::{
+    clean_custom_emoji, custom_emojis, note_emojis, render_custom_emoji, strip_emoji_notes,
+};
 pub use quotes::{
     QUOTE_GRAM, QUOTE_MIN, QUOTE_RUN, QUOTE_TOTAL, Said, quote_tokens, quoted_cards, quotes_card,
     touches_card,

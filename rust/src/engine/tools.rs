@@ -1,5 +1,6 @@
 //! 工具调用和聊天请求一样分两步执行。等待网络或解析时，事件循环仍可处理编辑和隐私变更。
 mod controls;
+mod emoji;
 mod media;
 mod meter;
 mod run;
@@ -16,7 +17,7 @@ use crate::{
     config::{AppConfig, EngineConfig},
     files::{MemeLibrary, Parser},
     llm::DeepSeekClient,
-    models::{ChatMessage, Picture, Role},
+    models::{ChatMessage, CustomEmoji, Picture, Role},
     net::Http,
     prompts::SystemPrompt,
     render::{RoundOptions, ToolOptions, neutralize, render_round, render_tool_result},
@@ -25,6 +26,7 @@ use crate::{
     textutil::one_line,
     web::Web,
 };
+pub(super) use emoji::Palette;
 pub(super) use media::Recent;
 use meter::Meter;
 use rusqlite::{Error, Result};
@@ -363,6 +365,8 @@ enum Stage {
     Initial {
         render: Box<RoundOptions>,
         plan: media::Plan,
+        /// 还没看过图的服务器表情。
+        looks: Vec<Vec<CustomEmoji>>,
         scout: Option<SearchPlan>,
         dm_with: Option<String>,
     },
@@ -527,13 +531,15 @@ impl<'a> Engine<'a> {
         if self.tools.is_some() {
             round.tools.first = input.len().saturating_sub(1);
             let plan = media::Plan::initial(&round);
-            if scout.is_some() || plan.needed(&round) {
+            let looks = emoji::unseen(self.store, &round, &render, at)?;
+            if scout.is_some() || plan.needed(&round) || !looks.is_empty() {
                 return self.tool_task(
                     round,
                     input,
                     Stage::Initial {
                         render: Box::new(render),
                         plan,
+                        looks,
                         scout,
                         dm_with,
                     },
@@ -725,6 +731,10 @@ impl<'a> Engine<'a> {
                     &section,
                 )?);
             }
+            // 刚看过图的表情，这一次就带上说明。
+            let messages = round.numbered.iter_mut().flat_map(|(_, m)| &mut m.emojis);
+            let reactions = render.reactions.iter_mut().map(|r| &mut r.emoji);
+            self.store.note_emojis(messages.chain(reactions))?;
             input.last_mut().ok_or(Error::InvalidQuery)?.content =
                 render_round(&round.numbered, &render).map_err(|_| Error::InvalidQuery)?;
         }

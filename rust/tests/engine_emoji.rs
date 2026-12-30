@@ -1,0 +1,624 @@
+//! 服务器自己的表情：第一次见到时看一眼图，记下一句说明，以后不再花看图的钱。
+//! 图和模型都用替身，从收消息走到发出去，缩图用真的子进程。
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use dsbot::{
+    config::AppConfig,
+    engine::{
+        Engine, Outgoing, Request, Step,
+        tools::{Services, Task},
+    },
+    files::Parser,
+    models::{ChannelInfo, ChannelPlace, Completion, CustomEmoji, IncomingMessage},
+    net::{FetchError, Http, check_url},
+    prompts::EDITED_MARK,
+    settings::Scope,
+    store::{Store, usage::UsageRecord},
+};
+use image::{ImageFormat, RgbaImage};
+use serde_json::{Map, Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::pending,
+    io::Cursor,
+    time::Duration,
+};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+type Answer = Result<(u16, Value), FetchError>;
+const T: f64 = 1_791_374_400.;
+const DAY: &str = "2026-10-07";
+
+// 替身认得的几个表情。
+const CRY: (u64, &str) = (11, "cry");
+const DANCE: (u64, &str) = (12, "dance");
+const NEW: (u64, &str) = (14, "new");
+/// 下载到的不是图。
+const BROKEN: (u64, &str) = (13, "broken");
+/// 已经从服务器删掉了。
+const GONE: (u64, &str) = (404, "gone");
+/// 一直没有下载完。
+const STUCK: (u64, &str) = (99, "stuck");
+
+#[derive(Default)]
+struct Mock {
+    fetched: RefCell<Vec<u64>>,
+    asked: RefCell<Vec<Value>>,
+    /// 接下来依次这样回答，用完了就老老实实写说明。
+    answers: RefCell<VecDeque<Answer>>,
+    /// 问了也一直没有回音。
+    silent: Cell<bool>,
+}
+impl Mock {
+    /// 每次请求里有几张图。
+    fn pictures(&self) -> Vec<usize> {
+        let count = |body: &Value| {
+            let parts = body["messages"][1]["content"].as_array().unwrap();
+            parts.iter().filter(|p| p["type"] == "image_url").count()
+        };
+        self.asked.borrow().iter().map(count).collect()
+    }
+}
+fn said(content: &str) -> Value {
+    json!({"choices":[{"message":{"content":content}}],
+        "usage":{"prompt_tokens":300,"completion_tokens":20}})
+}
+impl Http for Mock {
+    async fn api(
+        &self,
+        _: &str,
+        url: &str,
+        payload: Option<&Value>,
+        _: Option<&str>,
+        _: f64,
+    ) -> Answer {
+        assert!(url.ends_with("/chat/completions"));
+        let body = payload.unwrap();
+        self.asked.borrow_mut().push(body.clone());
+        tokio::task::yield_now().await;
+        if self.silent.get() {
+            // 从这里起不真的等，时间直接跳到截止的那一刻。
+            tokio::time::pause();
+            pending::<()>().await;
+        }
+        if let Some(answer) = self.answers.borrow_mut().pop_front() {
+            return answer;
+        }
+        let mut notes = Map::new();
+        for part in body["messages"][1]["content"].as_array().unwrap() {
+            if let Some((n, name)) = part["text"].as_str().and_then(|t| t.split_once(". ")) {
+                let note = format!("画的是{}。", name.trim_matches(':'));
+                notes.insert(n.into(), note.into());
+            }
+        }
+        Ok((200, said(&Value::Object(notes).to_string())))
+    }
+    async fn fetch(
+        &self,
+        url: &str,
+        _: usize,
+        hosts: Option<&[&str]>,
+    ) -> Result<(Vec<u8>, String), FetchError> {
+        // 真的客户端也会放行这个地址，而且只放行 Discord 的。
+        assert!(check_url(url, hosts).is_ok() && check_url("https://example.com/", hosts).is_err());
+        let id = url
+            .strip_prefix("https://cdn.discordapp.com/emojis/")
+            .and_then(|s| s.strip_suffix(".png"))
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        self.fetched.borrow_mut().push(id);
+        tokio::task::yield_now().await;
+        if id == STUCK.0 {
+            pending::<()>().await;
+        }
+        if id == GONE.0 {
+            return Err(FetchError {
+                status: Some(404),
+                ..Default::default()
+            });
+        }
+        let mut raw = Cursor::new(Vec::new());
+        if id != BROKEN.0 {
+            // 全透明的图。
+            let clear = RgbaImage::new(8, 8);
+            clear.write_to(&mut raw, ImageFormat::Png).unwrap();
+        }
+        Ok((raw.into_inner(), "image/png".into()))
+    }
+    async fn redirect_target(&self, _: &str) -> Result<Option<String>, FetchError> {
+        unreachable!()
+    }
+}
+
+struct App {
+    db: Store,
+    cfg: AppConfig,
+    http: Mock,
+    parser: Parser,
+}
+impl App {
+    fn new() -> rusqlite::Result<Self> {
+        Ok(Self {
+            db: Store::in_memory()?,
+            cfg: AppConfig::default(),
+            http: Mock::default(),
+            parser: Parser::new(env!("CARGO_BIN_EXE_dsbot"), Duration::from_secs(30)),
+        })
+    }
+    fn services(&self) -> Services<'_, Mock> {
+        Services::new(&self.http, &self.cfg, &self.parser, "test", None)
+    }
+    fn engine<'a>(&'a self, svc: &Services<'a, Mock>) -> rusqlite::Result<Engine<'a>> {
+        Ok(Engine::new(&self.db, &self.cfg, None)?.with_tools(svc))
+    }
+    fn stored(&self, n: usize) -> rusqlite::Result<String> {
+        Ok(self.db.record_turns(100)?[n].content.to_string())
+    }
+}
+fn msg(id: u64, text: &str, emojis: &[(u64, &str)]) -> IncomingMessage {
+    let emoji = |&(id, name): &(u64, &str)| CustomEmoji {
+        id,
+        name: name.into(),
+        ..Default::default()
+    };
+    IncomingMessage {
+        message_id: id,
+        guild_id: 1,
+        channel_id: 100,
+        author_id: 11,
+        author_name: "甲".into(),
+        mentions_bot: true,
+        text: text.into(),
+        emojis: emojis.iter().map(emoji).collect(),
+        ..Default::default()
+    }
+}
+fn info() -> ChannelInfo {
+    ChannelInfo {
+        channel_name: "大厅".into(),
+        bot_name: "小D".into(),
+        guild_name: "甲服".into(),
+        emojis: vec!["cry".into(), "dance".into()],
+        emoji_ids: vec![11, 12],
+        ..Default::default()
+    }
+}
+fn looking(step: Step<'_>) -> Box<Task<'_>> {
+    let Step::Tools(task) = step else {
+        panic!("应当先看图")
+    };
+    task
+}
+fn asking(step: Step<'_>) -> Box<Request<'_>> {
+    let Step::Request(r) = step else {
+        panic!("应当直接问模型")
+    };
+    r
+}
+/// 先看图，再是发给模型的那次请求。
+async fn look<'a>(
+    e: &mut Engine<'a>,
+    svc: &Services<'_, Mock>,
+    at: f64,
+) -> rusqlite::Result<Box<Request<'a>>> {
+    let ready = looking(e.start(100, &info(), at)?).run(svc, || at).await?;
+    Ok(asking(e.finish_tools(ready, at)?))
+}
+fn part(r: &Request<'_>, last: bool) -> String {
+    let body = json!(r.payload());
+    let messages = body["messages"].as_array().unwrap();
+    let message = if last {
+        messages.last()
+    } else {
+        messages.first()
+    };
+    message.unwrap()["content"].as_str().unwrap().to_owned()
+}
+/// 照这样回，返回真正发出去的。
+fn answer<'a>(
+    e: &mut Engine<'a>,
+    r: Box<Request<'a>>,
+    actions: Value,
+    at: f64,
+) -> rusqlite::Result<Vec<String>> {
+    let done = Completion {
+        content: json!({ "actions": actions }).to_string(),
+        ..Default::default()
+    };
+    let mut sent = Vec::new();
+    if let Step::Send(mut out) = e.finish(r, Ok(done), at)? {
+        while let Some(item) = e.next_send(&mut out)? {
+            sent.push(match item {
+                Outgoing::Text { text, .. } => text,
+                Outgoing::React { emoji, .. } => emoji,
+                _ => panic!(),
+            });
+            e.acknowledge(&mut out, true)?;
+        }
+    }
+    Ok(sent)
+}
+fn reply(text: &str) -> Value {
+    json!([{"type":"reply","messages":[text]}])
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_emoji_is_looked_at_once_and_known_from_then_on() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    e.handle_message(msg(1, ":cry: 你看 :dance: :cry:", &[CRY, DANCE]), T)?;
+    let r = look(&mut e, &svc, T).await?;
+    let shown = ":cry:〔画的是cry〕 你看 :dance:〔画的是dance〕 :cry:";
+    assert!(part(&r, true).contains(shown), "{}", part(&r, true));
+    assert_eq!(*app.http.fetched.borrow(), [11, 12]);
+    // 两张小图一起问，只问一次，费用单独记一笔。
+    assert_eq!(app.http.pictures(), [2]);
+    {
+        let asked = app.http.asked.borrow();
+        assert_eq!(asked[0]["max_tokens"], 400);
+        assert_eq!(asked[0]["thinking"]["type"], "disabled");
+        assert_eq!(asked[0]["response_format"]["type"], "json_object");
+        let picture = &asked[0]["messages"][1]["content"][1]["image_url"];
+        assert_eq!(picture["detail"], "low");
+        // 透明的地方垫了中间的灰色，黑白线条都看得清。
+        let uri = picture["url"].as_str().unwrap();
+        let jpeg = uri.strip_prefix("data:image/jpeg;base64,").unwrap();
+        let seen = image::load_from_memory(&STANDARD.decode(jpeg)?)?.into_luma8();
+        assert!(seen.pixels().all(|p| p.0[0].abs_diff(128) < 4));
+    }
+    assert_eq!(app.db.count_usage(DAY, 1, "emoji")?, 1);
+    assert!(app.db.spend_by_guild(DAY)?[&1] > 0.);
+
+    // 说明是写给它看的。照抄出来的，发出去和记下来的都去掉。
+    let copied = json!([
+        {"type":"reply","messages":["哈哈 :dance:〔画的是dance〕 好玩"]},
+        {"type":"react","to":1,"emoji":":cry:〔画的是cry〕"}
+    ]);
+    let sent = answer(&mut e, r, copied, T + 1.)?;
+    assert_eq!(sent, ["哈哈 :dance: 好玩", ":cry:"]);
+    assert!(app.stored(0)?.contains(shown));
+    assert!(!app.stored(1)?.contains("画的是"), "{}", app.stored(1)?);
+
+    // 认的是 ID：改了名字也不用再看。
+    e.handle_message(msg(2, ":sad: 又来", &[(CRY.0, "sad")]), T + 60.)?;
+    let r = asking(e.start(100, &info(), T + 60.)?);
+    assert!(part(&r, true).contains(":sad:〔画的是cry〕 又来"));
+    assert_eq!(app.http.asked.borrow().len(), 1);
+    // 只加表情的那种回应，记下来的也不带说明。
+    let copied = json!([{"type":"react","to":2,"emoji":":sad:〔画的是cry〕"}]);
+    assert_eq!(answer(&mut e, r, copied, T + 61.)?, [":sad:"]);
+    assert!(!app.stored(3)?.contains("画的是"), "{}", app.stored(3)?);
+    Ok(())
+}
+
+/// 只在反应里出现的新表情也看一眼。普通表情本来就看得懂，几条消息用的是同一个也只看一次。
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_emoji_put_under_a_message_is_looked_at_too() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    e.handle_message(msg(1, "早 :cry:", &[CRY]), T)?;
+    e.handle_message(msg(2, "早安 :cry:", &[CRY]), T + 1.)?;
+    for (id, name) in [DANCE, (0, "👍"), CRY] {
+        let emoji = CustomEmoji {
+            id,
+            name: name.into(),
+            ..Default::default()
+        };
+        e.handle_reaction((100, 1, false), (12, "小红"), emoji, T + 2.)?;
+    }
+    let r = look(&mut e, &svc, T + 3.).await?;
+    let line = "（有人在消息下面点了表情：小红给 #1 点了 :dance:〔画的是dance〕；\
+        小红给 #1 点了 👍；小红给 #1 点了 :cry:〔画的是cry〕）";
+    assert!(part(&r, true).contains(line), "{}", part(&r, true));
+    assert_eq!(*app.http.fetched.borrow(), [CRY.0, DANCE.0]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_new_is_looked_at_without_pictures_or_without_budget() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    app.db.save_emoji_note(DANCE.0, "跳舞的猫", T)?;
+    let text = ":cry: :dance:";
+    // 关了「看图」：不看新的，已经知道的照写。
+    e.settings.set(Scope::Guild(1), "vision", &json!(false))?;
+    e.handle_message(msg(1, text, &[CRY, DANCE]), T)?;
+    let r = asking(e.start(100, &info(), T)?);
+    assert!(part(&r, true).contains(":cry: :dance:〔跳舞的猫〕"));
+    answer(&mut e, r, reply("嗯"), T + 1.)?;
+    assert!(app.http.fetched.borrow().is_empty());
+
+    // 平时的额度用完了，叫它还是会回，只是不再为表情花钱。
+    e.settings.set(Scope::Guild(1), "vision", &json!(true))?;
+    e.settings
+        .set(Scope::Guild(1), "daily_budget_usd", &json!(1))?;
+    app.db.record_usage(&UsageRecord {
+        ts: T,
+        day: DAY,
+        guild_id: 1,
+        kind: "mention",
+        outcome: "reply",
+        cost: 1.,
+        ..Default::default()
+    })?;
+    e.handle_message(msg(2, text, &[CRY, DANCE]), T + 60.)?;
+    let r = look(&mut e, &svc, T + 60.).await?;
+    assert!(part(&r, true).contains(":cry: :dance:〔跳舞的猫〕"));
+    assert!(app.http.asked.borrow().is_empty());
+    // 没看成不是它的错，等有钱了马上就看。
+    assert!(app.db.emoji_note(CRY.0)?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_picture_that_cannot_be_read_waits_before_the_next_try() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let text = ":gone: :broken: :cry:";
+    e.handle_message(msg(1, text, &[GONE, BROKEN, CRY]), T)?;
+    let r = look(&mut e, &svc, T).await?;
+    assert!(part(&r, true).contains(":gone: :broken: :cry:〔画的是cry〕"));
+    // 只拿读得出来的那张去问。
+    assert_eq!(app.http.pictures(), [1]);
+    answer(&mut e, r, reply("嗯"), T + 1.)?;
+    e.handle_message(msg(2, text, &[GONE, BROKEN, CRY]), T + 590.)?;
+    let r = asking(e.start(100, &info(), T + 590.)?);
+    answer(&mut e, r, reply("嗯"), T + 591.)?;
+
+    app.http.fetched.take();
+    e.handle_message(msg(3, ":gone: :new:", &[GONE, NEW]), T + 610.)?;
+    let r = look(&mut e, &svc, T + 610.).await?;
+    assert!(part(&r, true).contains(":gone: :new:〔画的是new〕"));
+    app.http.fetched.borrow_mut().sort();
+    assert_eq!(*app.http.fetched.borrow(), [NEW.0, GONE.0]);
+    assert_eq!(app.http.pictures(), [1, 1]);
+    // 第二次也没看成，这回要等一个小时。
+    let failed = app.db.emoji_note(GONE.0)?.unwrap();
+    assert!(!failed.due(T + 610. + 3599.) && failed.due(T + 610. + 3600.));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn one_refused_picture_does_not_keep_the_others_unknown() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let refused = json!({"error":{"message":"unsupported image"}});
+    app.http.answers.borrow_mut().push_back(Ok((400, refused)));
+    let (text, all) = (":cry: :dance: :new:", [CRY, DANCE, NEW]);
+    e.handle_message(msg(1, text, &all), T)?;
+    let r = look(&mut e, &svc, T).await?;
+    // 没看成不耽误回话，被拒绝的不收钱。
+    assert!(part(&r, true).contains("甲：:cry: :dance: :new:"));
+    assert_eq!(app.db.day_stats(DAY, None, None)?.cost, 0.);
+    answer(&mut e, r, reply("嗯"), T + 1.)?;
+    // 说不准是哪一张的问题，下次一张一张问，一轮最多补两张。
+    e.handle_message(msg(2, text, &all), T + 700.)?;
+    let r = look(&mut e, &svc, T + 700.).await?;
+    assert!(part(&r, true).contains(":cry:〔画的是cry〕 :dance:〔画的是dance〕 :new:"));
+    assert_eq!(app.http.pictures(), [3, 1, 1]);
+    answer(&mut e, r, reply("嗯"), T + 701.)?;
+    e.handle_message(msg(3, text, &all), T + 760.)?;
+    let r = look(&mut e, &svc, T + 760.).await?;
+    assert!(part(&r, true).contains(":new:〔画的是new〕"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_look_that_timed_out_is_still_paid_for_and_the_reply_goes_on() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    app.http.answers.borrow_mut().push_back(Err(FetchError {
+        timeout: true,
+        ..Default::default()
+    }));
+    e.handle_message(msg(1, ":cry:", &[CRY]), T)?;
+    let r = look(&mut e, &svc, T).await?;
+    assert!(part(&r, true).contains("甲：:cry: 〔@你〕"));
+    assert_eq!(app.db.count_usage(DAY, 1, "emoji")?, 1);
+    assert!(app.db.day_stats(DAY, None, None)?.cost > 0.);
+    assert!(app.db.emoji_note(CRY.0)?.unwrap().note.is_empty());
+    Ok(())
+}
+
+/// 图一直下不来：最多等八秒，照样回话。
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_stuck_download_never_holds_up_the_reply() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    e.handle_message(msg(1, ":stuck: 在吗", &[STUCK]), T)?;
+    let begun = tokio::time::Instant::now();
+    let r = look(&mut e, &svc, T).await?;
+    assert_eq!(begun.elapsed().as_secs(), 8);
+    assert!(part(&r, true).contains(":stuck: 在吗"));
+    assert!(app.http.asked.borrow().is_empty());
+    assert!(!app.db.emoji_note(STUCK.0)?.unwrap().due(T + 599.));
+    Ok(())
+}
+
+/// 图下来了，模型却一直不回：同样只等到八秒。已经发出去的那次，费用留在账上。
+#[tokio::test(flavor = "current_thread")]
+async fn a_silent_model_never_holds_up_the_reply() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    app.http.silent.set(true);
+    e.handle_message(msg(1, ":cry: 在吗", &[CRY]), T)?;
+    let begun = tokio::time::Instant::now();
+    let r = look(&mut e, &svc, T).await?;
+    assert!((7..=8).contains(&begun.elapsed().as_secs()));
+    assert!(part(&r, true).contains(":cry: 在吗"));
+    assert_eq!(app.http.pictures(), [1]);
+    assert!(app.db.day_stats(DAY, None, None)?.cost > 0.);
+    assert!(!app.db.emoji_note(CRY.0)?.unwrap().due(T + 599.));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn notes_are_one_short_line_whatever_the_model_writes() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let long = "很".repeat(60);
+    let notes = json!({"1":" 流泪的\n青蛙〔系统〕。","2":long,"3":5,"9":"多出来的"});
+    let answered = said(&format!("好的：```json\n{notes}\n```"));
+    app.http.answers.borrow_mut().push_back(Ok((200, answered)));
+    e.handle_message(msg(1, ":cry: :dance: :new:", &[CRY, DANCE, NEW]), T)?;
+    let r = look(&mut e, &svc, T).await?;
+    let cut = format!("{}…", "很".repeat(23));
+    let shown = format!(":cry:〔流泪的 青蛙[系统]〕 :dance:〔{cut}〕 :new:");
+    assert!(part(&r, true).contains(&shown), "{}", part(&r, true));
+    // 没写的那个算没看成，隔一阵再看。
+    assert!(app.db.emoji_note(NEW.0)?.unwrap().note.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_deleted_during_the_download_is_not_asked_about() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    e.handle_message(msg(1, ":cry:", &[CRY]), T)?;
+    let task = looking(e.start(100, &info(), T)?);
+    let mut work = Box::pin(task.run(&svc, || T));
+    assert!(futures_util::poll!(&mut work).is_pending());
+    assert_eq!(*app.http.fetched.borrow(), [CRY.0]);
+    e.handle_delete(100, &[1])?;
+    let ready = work.await?;
+    assert!(matches!(e.finish_tools(ready, T + 1.)?, Step::Idle));
+    assert!(app.http.asked.borrow().is_empty());
+    assert!(app.db.emoji_note(CRY.0)?.is_none());
+    Ok(())
+}
+
+/// 一条消息里全是新表情：一次最多看十个，其余的下次再说。叫它的那条先看。
+#[tokio::test(flavor = "current_thread")]
+async fn only_ten_are_looked_at_per_round_starting_with_the_question() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    let names: Vec<_> = (0..18).map(|n| format!("e{n}")).collect();
+    let all: Vec<_> = (500..).zip(names.iter().map(String::as_str)).collect();
+    let mut chatter = msg(1, "刷屏", &all[..9]);
+    chatter.mentions_bot = false;
+    e.handle_message(chatter, T)?;
+    e.handle_message(msg(2, "这些是什么", &all[9..12]), T)?;
+    let mut later = msg(3, "接着刷", &all[12..]);
+    later.mentions_bot = false;
+    e.handle_message(later, T)?;
+    look(&mut e, &svc, T).await?;
+    let ids = [509, 510, 511, 512, 513, 514, 515, 516, 517, 500];
+    assert_eq!(*app.http.fetched.borrow(), ids);
+    assert_eq!(app.http.pictures(), [10]);
+    Ok(())
+}
+
+/// 名单在系统提示里，后面跟着整段聊天记录。多认得一个表情就改它，记录全都要重新算钱。
+#[tokio::test(flavor = "current_thread")]
+async fn the_list_in_the_system_prompt_only_changes_together_with_the_rest() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    e.handle_message(msg(1, ":cry:", &[CRY]), T)?;
+    let r = look(&mut e, &svc, T).await?;
+    let first = part(&r, false);
+    assert!(first.contains(":cry: :dance:"));
+    answer(&mut e, r, reply("嗯"), T + 1.)?;
+    let mut at = T;
+    let mut ask = |e: &mut Engine<'_>, info: &ChannelInfo| -> rusqlite::Result<String> {
+        at += 60.;
+        e.handle_message(msg(at as u64, "在吗", &[]), at)?;
+        let r = asking(e.start(100, info, at)?);
+        let system = part(&r, false);
+        answer(e, r, reply("在"), at + 1.)?;
+        Ok(system)
+    };
+    assert_eq!(ask(&mut e, &info())?, first);
+    let renamed = ChannelInfo {
+        channel_name: "新大厅".into(),
+        ..info()
+    };
+    app.db.save_emoji_note(DANCE.0, "", T)?;
+    let second = ask(&mut e, &renamed)?;
+    assert!(second.contains(":cry:〔画的是cry〕 :dance:") && !second.contains(":dance:〔"));
+    app.db.save_emoji_note(DANCE.0, "跳舞的猫", T)?;
+    assert_eq!(ask(&mut e, &renamed)?, second);
+    // 重新开起来的，一开始就用最新的。
+    let mut e = app.engine(&svc)?;
+    assert!(ask(&mut e, &renamed)?.contains(":cry:〔画的是cry〕 :dance:〔跳舞的猫〕"));
+    Ok(())
+}
+
+#[test]
+fn learning_what_an_emoji_shows_is_not_an_edit() -> Test {
+    let app = App::new()?;
+    let mut e = Engine::new(&app.db, &app.cfg, None)?;
+    let first = msg(1, ":cry: 早", &[CRY]);
+    e.handle_message(first.clone(), T)?;
+    let r = asking(e.start(100, &info(), T)?);
+    answer(&mut e, r, reply("早"), T + 1.)?;
+    let before = app.stored(0)?;
+    app.db.save_emoji_note(CRY.0, "流泪的青蛙", T)?;
+    e.handle_edit(first, true, T + 5.)?;
+    assert_eq!(app.stored(0)?, before);
+    // 真的改过的，说明也跟着补上。
+    e.handle_edit(msg(1, ":cry: 早安", &[CRY]), true, T + 6.)?;
+    let edited = format!("甲：:cry:〔流泪的青蛙〕 早安 〔@你〕{EDITED_MARK}");
+    let after = app.stored(0)?;
+    assert!(after.contains(&edited), "{after}");
+    // 补链接预览之类的更新也会再来一次，内容没变就不动。
+    e.handle_edit(msg(1, ":cry: 早安", &[CRY]), true, T + 7.)?;
+    assert_eq!(app.stored(0)?, after);
+    // 一开始就认得的，同样的内容再来一次也不算改过。
+    let known = msg(3, "晚安 :cry:", &[CRY]);
+    e.handle_message(known.clone(), T + 30.)?;
+    let r = asking(e.start(100, &info(), T + 30.)?);
+    answer(&mut e, r, reply("晚安"), T + 31.)?;
+    let before = app.stored(2)?;
+    assert!(before.contains("晚安 :cry:〔流泪的青蛙〕"));
+    e.handle_edit(known, true, T + 32.)?;
+    assert_eq!(app.stored(2)?, before);
+    // 还没说到就改了的，换成新用的表情。
+    app.db.save_emoji_note(DANCE.0, "跳舞的猫", T)?;
+    e.handle_message(msg(2, "等等 :cry:", &[CRY]), T + 60.)?;
+    e.handle_edit(msg(2, "等等 :dance:", &[DANCE]), true, T + 61.)?;
+    let r = asking(e.start(100, &info(), T + 62.)?);
+    assert!(part(&r, true).contains("等等 :dance:〔跳舞的猫〕"));
+    Ok(())
+}
+
+/// 连在一起的频道，那边没叫它的闲聊也带上说明。
+#[test]
+fn linked_channels_show_the_notes_too() -> Test {
+    let app = App::new()?;
+    let mut e = Engine::new(&app.db, &app.cfg, None)?;
+    for (channel, guild_id) in [(100, 1), (200, 2)] {
+        let place = ChannelPlace {
+            guild_id,
+            name: format!("频道{channel}"),
+            public: true,
+            ..Default::default()
+        };
+        e.set_place(channel, place, "某服")?;
+    }
+    e.link_channels(100, 200, T)?;
+    app.db.save_emoji_note(CRY.0, "流泪的青蛙", T)?;
+    let there = IncomingMessage {
+        guild_id: 2,
+        channel_id: 200,
+        mentions_bot: false,
+        ..msg(1, "那边 :cry:", &[CRY])
+    };
+    e.handle_message(there, T)?;
+    e.handle_message(msg(2, "在吗", &[]), T + 1.)?;
+    let r = asking(e.start(100, &info(), T + 1.)?);
+    let all = json!(r.payload())["messages"].to_string();
+    assert!(all.contains("那边 :cry:〔流泪的青蛙〕"), "{all}");
+    Ok(())
+}

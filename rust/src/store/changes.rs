@@ -7,7 +7,7 @@ use crate::{
         content_text, deleted_line, drop_dm_memory, is_deleted_line, message_block, message_line,
         neutralize, render_line, rewrite_message, rewrite_selected,
     },
-    textutil::one_line,
+    textutil::{one_line, strip_emoji_notes},
     web::{MAX_LINKS_PER_MESSAGE, find_urls},
 };
 use rusqlite::{Error, Result, params};
@@ -55,7 +55,9 @@ fn revise(
         return Ok(None);
     }
     let old = original.as_ref().map_or("", |(_, s)| s.as_str());
-    let changed = old.strip_suffix(EDITED_MARK).unwrap_or(old) != rendered;
+    // 写进记录以后才看过图的表情，多出一句说明不算改过。
+    let changed = strip_emoji_notes(old.strip_suffix(EDITED_MARK).unwrap_or(old))
+        != strip_emoji_notes(rendered);
     let recent = immediate
         || original
             .as_ref()

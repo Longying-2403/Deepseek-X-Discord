@@ -49,6 +49,8 @@ mod music;
 mod named_mentions;
 #[path = "discord_runtime/owner_notes.rs"]
 mod owner_notes;
+#[path = "discord_runtime/reactions.rs"]
+mod reactions;
 #[path = "discord_runtime/reconnect.rs"]
 mod reconnect;
 #[path = "discord_runtime/reminder_home.rs"]
@@ -325,13 +327,18 @@ impl Http for Mock {
             json!({"choices":[{"message":{"content":answer.to_string()}}]}),
         ))
     }
+    /// 只有服务器表情的图会在这里下载，都当成已经删掉了。
     async fn fetch(
         &self,
-        _: &str,
+        url: &str,
         _: usize,
         _: Option<&[&str]>,
     ) -> Result<(Vec<u8>, String), FetchError> {
-        unreachable!()
+        assert!(url.starts_with("https://cdn.discordapp.com/emojis/"));
+        Err(FetchError {
+            status: Some(404),
+            ..Default::default()
+        })
     }
     async fn redirect_target(&self, _: &str) -> Result<Option<String>, FetchError> {
         unreachable!()

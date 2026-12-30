@@ -25,15 +25,18 @@ pub(super) struct Picture {
     pub data: Vec<u8>,
 }
 
-/// 给模型看的缩小版。
-pub(super) fn preview(raw: &[u8], side: u32) -> Option<String> {
-    let (image, _) = flatten(open(raw, MAX_PIXELS)?);
+/// 透明的地方平时铺白底。
+pub(in crate::files) const WHITE: u8 = 255;
+
+/// 给模型看的缩小版。透明的地方铺成 backdrop 这样深浅的灰。
+pub(super) fn preview(raw: &[u8], side: u32, backdrop: u8) -> Option<String> {
+    let (image, _) = flatten(open(raw, MAX_PIXELS)?, backdrop);
     Some(data_uri(&jpeg(&image, side, 80)?))
 }
 
 /// 缩小版，和真的要发的那一份。动图不要，模型只看得到第一帧。
 pub(super) fn picture(raw: &[u8], max_bytes: usize, side: u32) -> Option<Picture> {
-    let (image, changed) = flatten(open(raw, DEEP_MAX_PIXELS)?);
+    let (image, changed) = flatten(open(raw, DEEP_MAX_PIXELS)?, WHITE);
     if animated(raw) {
         return None;
     }
@@ -74,21 +77,21 @@ fn open(raw: &[u8], max_pixels: u64) -> Option<DynamicImage> {
 
 /// 转成 RGB，返回图和“看起来是不是和原图不一样了”。透明的地方铺白底：深色主题里，透明底上的白字之类
 /// 就会是模型没看到的样子。带透明通道、其实全不透明的（截图常这样存）原样转。
-fn flatten(image: DynamicImage) -> (RgbImage, bool) {
+fn flatten(image: DynamicImage, backdrop: u8) -> (RgbImage, bool) {
     if !image.color().has_alpha() {
         return (image.into_rgb8(), false);
     }
     let image = image.into_rgba8();
-    let over_white = |c: u8, a: u8| {
-        let (c, a) = (u32::from(c), u32::from(a));
-        ((c * a + 255 * (255 - a) + 127) / 255) as u8
+    let over = |c: u8, a: u8| {
+        let (c, a, back) = (u32::from(c), u32::from(a), u32::from(backdrop));
+        ((c * a + back * (255 - a) + 127) / 255) as u8
     };
     let mut clear = false;
     let mut rgb = RgbImage::new(image.width(), image.height());
     for (to, from) in rgb.pixels_mut().zip(image.pixels()) {
         let [r, g, b, a] = from.0;
         clear |= a < 255;
-        to.0 = [r, g, b].map(|c| over_white(c, a));
+        to.0 = [r, g, b].map(|c| over(c, a));
     }
     (rgb, clear)
 }

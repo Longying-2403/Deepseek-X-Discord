@@ -1,6 +1,6 @@
 use dsbot::{
     config::AppConfig,
-    models::Usage,
+    models::{CustomEmoji, Usage},
     render::render_dm_memory,
     settings::{Context, Scope, Settings},
     store::{
@@ -373,5 +373,50 @@ fn failure_before_dm_withdrawal_keeps_exit_and_original_card_mode_for_retry() ->
     assert_eq!(db.record_turns(100)?[0].content, "#1 甲：保留");
     assert!(db.leaving()?.is_empty());
     assert!(cards.shared()?);
+    Ok(())
+}
+
+#[test]
+fn an_emoji_is_described_once_and_failures_wait_longer_each_time() -> Test {
+    let dir = tempdir()?;
+    let path = dir.path().join("主库.sqlite3");
+    let db = Store::open(&path)?;
+    assert!(db.emoji_note(7)?.is_none());
+    let mut now = 1000.;
+    for wait in [600., 3600., 21600., 129600.] {
+        db.save_emoji_note(7, "", now)?;
+        let failed = db.emoji_note(7)?.unwrap();
+        assert!(failed.note.is_empty());
+        assert!(
+            !failed.due(now + wait - 1.) && failed.due(now + wait),
+            "{wait}"
+        );
+        now += wait;
+    }
+    db.save_emoji_note(7, "流泪的青蛙", now)?;
+    // 别的频道同时在看，那边没看成：已经有的说明不能丢。
+    db.save_emoji_note(7, "", now + 1.)?;
+    drop(db);
+
+    // ID 用满 64 位也存得下、查得到，重开以后还在。
+    let db = Store::open(&path)?;
+    db.save_emoji_note(u64::MAX, "最后一个", now)?;
+    let known = db.emoji_note(7)?.unwrap();
+    assert_eq!(known.note, "流泪的青蛙");
+    assert!(!known.due(now + 1e9));
+    let emoji = |id, note: &str| CustomEmoji {
+        id,
+        name: "x".into(),
+        note: note.into(),
+    };
+    let mut all = [
+        emoji(7, ""),
+        emoji(8, ""),
+        emoji(u64::MAX, ""),
+        emoji(0, "普通"),
+    ];
+    db.note_emojis(&mut all)?;
+    let notes: Vec<_> = all.iter().map(|e| e.note.as_str()).collect();
+    assert_eq!(notes, ["流泪的青蛙", "", "最后一个", "普通"]);
     Ok(())
 }

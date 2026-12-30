@@ -194,7 +194,11 @@ fn databases_from_the_python_edition_are_recovered_and_upgraded() -> Test {
     for (path, name) in [(&chat, "chat"), (&card, "cards"), (&mem, "memory")] {
         let want = Connection::open_in_memory()?;
         want.execute_batch(&script("after", name)?)?;
-        let (want, got) = (tables(&want)?, tables(&Connection::open(path)?)?);
+        let (want, mut got) = (tables(&want)?, tables(&Connection::open(path)?)?);
+        // Python 版没有的表：升级后要有，还是空的。
+        if name == "chat" {
+            assert_eq!(got.remove("emoji_notes"), Some(vec![]));
+        }
         assert!(want.keys().eq(got.keys()), "{name} 的表不一样");
         for (table, rows) in &want {
             assert_eq!(rows, &got[table], "{name}.{table}");

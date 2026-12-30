@@ -3,7 +3,7 @@
 use crate::{
     config::AppConfig,
     engine::budget::{Budget, Call, Limits, Reservation},
-    models::Usage,
+    models::{ChatMessage, Usage},
     store::{Store, usage::UsageRecord},
 };
 use rusqlite::{Result, params};
@@ -87,6 +87,27 @@ impl<'a> Meter<'a> {
             clock: Some(clock),
             ..self.clone()
         }
+    }
+
+    pub(super) fn model(&self) -> &'a str {
+        &self.cfg.deepseek.model
+    }
+
+    /// 回话之前附带问一句模型。和别的工具一样只用普通预算，不够就不问。
+    pub(super) fn ask(
+        &self,
+        kind: &'static str,
+        input: &[ChatMessage],
+        max_tokens: Option<usize>,
+        now: f64,
+    ) -> Result<Option<Reservation<'a>>> {
+        let call = Call {
+            kind,
+            hard: Some(false),
+            ..self.call
+        };
+        self.budget
+            .reserve(call, self.limits, input, max_tokens, now)
     }
 
     /// limit 为 0 时不限次数。日限按服务器共享，找图冷却按频道、从开始时间算。

@@ -3,7 +3,7 @@ mod guild;
 mod media;
 
 pub use guild::{
-    assets, channel_info, emoji_lookup, place, reaction, resolve_reaction, sticker_id,
+    assets, channel_info, emoji_lookup, place, reacted_with, reaction, resolve_reaction, sticker_id,
 };
 pub(in crate::discord) use media::original_name;
 
@@ -11,7 +11,7 @@ use super::id;
 use crate::{
     models::IncomingMessage,
     net::HttpClient,
-    textutil::{clean_custom_emoji, is_space},
+    textutil::{clean_custom_emoji, custom_emojis, is_space},
 };
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -192,14 +192,15 @@ pub fn convert_in_guild(data: &Value, ctx: &Context<'_>, guild: &Value) -> Optio
     let reference = &data["message_reference"];
     let forwarded = number(&reference["type"]) == Some(1);
     let mut inner = String::new();
+    let mut emojis = custom_emojis(&raw);
     if forwarded {
         let snapshot = &data["message_snapshots"][0];
-        inner = clean_custom_emoji(
-            snapshot["message"]["content"]
-                .as_str()
-                .or_else(|| snapshot["content"].as_str())
-                .unwrap_or_default(),
-        );
+        let shared = snapshot["message"]["content"]
+            .as_str()
+            .or_else(|| snapshot["content"].as_str())
+            .unwrap_or_default();
+        emojis = custom_emojis(&format!("{raw}\n{shared}"));
+        inner = clean_custom_emoji(shared);
         if !text.is_empty() {
             text.push('\n');
         }
@@ -229,6 +230,7 @@ pub fn convert_in_guild(data: &Value, ctx: &Context<'_>, guild: &Value) -> Optio
         author_id,
         author_name: display(user, &data["member"]).to_owned(),
         text,
+        emojis,
         is_bot,
         private,
         reply_to_id,

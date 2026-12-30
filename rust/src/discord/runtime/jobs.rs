@@ -511,10 +511,11 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
                 if let Err(err) = &res {
                     crate::warning!("频道 {}：发消息失败，{err}", out.channel());
                 }
-                self.engine.acknowledge(&mut out, res.is_ok())?;
                 if let Ok(Some(mid)) = res {
                     self.state.own.insert(mid);
+                    self.engine.said(&out, mid);
                 }
+                self.engine.acknowledge(&mut out, res.is_ok())?;
                 if *self.stopping.borrow() {
                     self.engine.cancel_outbox(&mut out)?;
                 } else if out.delay().is_some() {

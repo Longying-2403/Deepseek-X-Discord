@@ -10,7 +10,8 @@ use crate::{
     prompts::{
         CARDS_HEAD, DM_MEMORY_GONE, DM_MEMORY_GONE_TAIL, DM_MEMORY_HEAD, DM_MEMORY_TAIL, EDIT_NOTE,
         GALLERY_FOOT, GALLERY_HEAD, MUSIC_IDLE, MUSIC_IDLE_AT, MUSIC_NOW_AT, MUSIC_RESULT,
-        RECALL_AMBIGUOUS, RECALL_MISS, RECALL_NO_SHARE, WHO_HEAD, WHO_NONE, WHO_OFF, format_prompt,
+        REACTIONS, RECALL_AMBIGUOUS, RECALL_MISS, RECALL_NO_SHARE, WHO_HEAD, WHO_NONE, WHO_OFF,
+        format_prompt,
     },
     textutil::one_line,
 };
@@ -252,6 +253,7 @@ pub fn own_text(content: &Value) -> String {
             || line == WHO_OFF
             || matches_template(line, WHO_NONE)
             || line.starts_with(prefix(MUSIC_RESULT))
+            || line.starts_with(prefix(REACTIONS))
             || music_line(line)
             || line == LIST_EMPTY
             || line == GALLERY_FOOT

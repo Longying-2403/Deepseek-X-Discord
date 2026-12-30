@@ -217,11 +217,13 @@ pub(super) struct Channel {
     pub error_until: f64,
     pub notice_day: Option<String>,
     pub edit_notes: BTreeMap<u64, EditNote>,
+    pub reactions: super::reactions::Reactions,
     pub shown: super::memory::Shown,
     pub listed: Option<Vec<String>>,
     pub digests: BTreeMap<u64, u64>,
     pub deleted: VecDeque<u64>,
     pub media: super::tools::Recent,
+    pub palette: super::tools::Palette,
     pub last_upload_failed: bool,
     pub media_blocked_until: f64,
     // 请求和待发送的动作独占同一个频道，意外取消时弱引用自动失效。
@@ -250,11 +252,13 @@ impl Channel {
             error_until: 0.,
             notice_day: None,
             edit_notes: BTreeMap::new(),
+            reactions: Default::default(),
             shown: Default::default(),
             listed: None,
             digests: BTreeMap::new(),
             deleted: VecDeque::new(),
             media: Default::default(),
+            palette: Default::default(),
             last_upload_failed: false,
             media_blocked_until: 0.,
             busy: Weak::new(),
@@ -349,6 +353,7 @@ impl Channel {
         self.record = Rc::new(());
         self.invalidate();
         self.edit_notes.clear();
+        self.reactions = Default::default();
         self.forget_context();
     }
 
@@ -356,6 +361,7 @@ impl Channel {
         self.cut_off();
         self.queue = Queue::default();
         self.edit_notes.clear();
+        self.reactions = Default::default();
         self.typing = None;
         self.forget_context();
     }
@@ -774,6 +780,7 @@ impl Engine<'_> {
             st.room.guild = guild;
             st.forget_context();
             st.edit_notes.clear();
+            st.reactions = Default::default();
             st.schedule = Schedule::default();
             st.typing = None;
             st.queue
@@ -810,7 +817,9 @@ impl Engine<'_> {
         for (&channel, st) in &mut self.channels {
             st.queue
                 .prune(at - ec.pending_max_age_seconds, ec.max_pending_messages);
+            st.reactions.prune(at - ec.pending_max_age_seconds);
             if !st.queue.messages.is_empty()
+                || !st.reactions.is_empty()
                 || !st.edit_notes.is_empty()
                 || !st.shown.is_empty()
                 || st.busy.strong_count() > 0
@@ -864,6 +873,7 @@ impl Engine<'_> {
             return Ok(());
         }
         update.from_owner = !update.is_bot && self.owner == Some(update.author_id);
+        self.store.note_emojis(&mut update.emojis)?;
         if edited && !update.is_bot {
             self.check_confidentiality(&update);
         }
@@ -889,6 +899,7 @@ impl Engine<'_> {
                 m.files = update.files;
                 m.links = update.links;
                 m.stickers = update.stickers;
+                m.emojis = update.emojis;
                 m.awaiting_embeds = update.awaiting_embeds;
                 if !edited && !changed {
                     return Ok(());
@@ -1009,6 +1020,7 @@ impl Engine<'_> {
                 }
             }
             st.queue.messages.retain(|m| !ids.contains(&m.message_id));
+            st.reactions.forget(ids);
             st.media.remove(ids);
             for &id in ids {
                 st.edit_notes.remove(&id);

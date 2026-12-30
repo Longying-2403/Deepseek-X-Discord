@@ -2,7 +2,9 @@
 use super::{display, find, id, items, name, number};
 use crate::{
     discord::delivery::Assets,
-    models::{ChannelInfo, ChannelPlace},
+    models::{ChannelInfo, ChannelPlace, CustomEmoji},
+    render::neutralize,
+    textutil::one_line,
 };
 use regex::Regex;
 use serde_json::Value;
@@ -169,6 +171,15 @@ pub fn resolve_reaction(raw: &str, emojis: &[(String, String)]) -> String {
     by_name.or(folded).unwrap_or_else(|| text.to_owned())
 }
 
+/// 反应事件里的表情。普通表情的名字就是它自己，服务器表情另有 ID。
+pub fn reacted_with(emoji: &Value) -> Option<CustomEmoji> {
+    Some(CustomEmoji {
+        id: id(&emoji["id"]).unwrap_or(0),
+        name: neutralize(&one_line(name(&emoji["name"])?, 32)),
+        ..Default::default()
+    })
+}
+
 pub fn reaction(raw: &str, guild: &Value, bot_id: u64) -> String {
     resolve_reaction(raw, &assets(guild, bot_id, true).emojis)
 }
@@ -191,14 +202,23 @@ pub fn channel_info(
         )
     };
     let available = assets(guild, bot_id, private);
-    let mut emojis: Vec<_> = available.emojis.into_iter().map(|(name, _)| name).collect();
+    let mut emojis: Vec<(String, u64)> = available
+        .emojis
+        .into_iter()
+        .filter_map(|(name, tag)| {
+            let key = tag.strip_suffix('>')?.rsplit(':').next()?.parse().ok()?;
+            Some((name, key))
+        })
+        .collect();
     let mut stickers: Vec<_> = available
         .stickers
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    emojis.sort_unstable();
-    emojis.dedup();
+    // 同名的留服务器里排在前面的那个，和发出去时认的一样。
+    emojis.sort_by(|a, b| a.0.cmp(&b.0));
+    emojis.dedup_by(|b, a| a.0 == b.0);
+    let (emojis, emoji_ids) = emojis.into_iter().unzip();
     stickers.sort_unstable();
     stickers.dedup();
     let dm_with = dm_user.map(|user| {
@@ -212,6 +232,7 @@ pub fn channel_info(
         channel_name,
         bot_name: bot_name.to_owned(),
         emojis,
+        emoji_ids,
         stickers,
         dm_with,
         dm_user: dm_user.and_then(|u| id(&u["id"])),

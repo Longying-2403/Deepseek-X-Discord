@@ -109,10 +109,13 @@ impl Parser {
     }
 
     pub fn to_data_uri(&self, raw: &[u8], max_side: usize) -> Option<String> {
+        self.preview(raw, max_side, images::WHITE)
+    }
+    fn preview(&self, raw: &[u8], max_side: usize, backdrop: u8) -> Option<String> {
         if raw.is_empty() || raw.len() > MAX_RAW_BYTES || max_side == 0 {
             return None;
         }
-        let args = json!({"op":"image","side":max_side});
+        let args = json!({"op":"image","side":max_side,"backdrop":backdrop});
         let uri = self.run(args, raw).ok()?;
         String::from_utf8(uri).ok().filter(|uri| is_preview(uri))
     }
@@ -211,6 +214,13 @@ impl Parser {
     pub async fn data_uri_bytes(&self, raw: Vec<u8>, max_side: usize) -> Option<String> {
         self.run_async(&self.images, move |worker| {
             worker.to_data_uri(&raw, max_side)
+        })
+        .await?
+    }
+    /// 服务器表情多半是透明底的，有的只有白线条，有的只有黑线条，铺中间的灰色都看得清。
+    pub async fn emoji_bytes(&self, raw: Vec<u8>, max_side: usize) -> Option<String> {
+        self.run_async(&self.images, move |worker| {
+            worker.preview(&raw, max_side, 128)
         })
         .await?
     }

@@ -233,13 +233,15 @@ fn private_allowance_and_owner_exemption_are_scoped_to_the_correct_calls() -> Te
         })?
         .is_none()
     );
-    assert!(
-        reserve(Call {
-            kind: "review",
-            ..dm
-        })?
-        .is_some()
-    );
+    // 陌生人连发没见过的表情，也算他自己的私信额度。
+    for (kind, owner, fits) in [
+        ("emoji", false, false),
+        ("emoji", true, true),
+        ("review", false, true),
+    ] {
+        let call = Call { kind, owner, ..dm };
+        assert_eq!(reserve(call)?.is_some(), fits, "{kind} {owner}");
+    }
     let limits = Limits {
         guild: 1.,
         dm: 5.,

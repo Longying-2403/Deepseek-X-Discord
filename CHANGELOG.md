@@ -6,6 +6,11 @@
 
 ### 中文
 
+**新增**
+
+- **看得懂服务器表情了**：以前只知道名字，像 `:emoji_12:` 就猜不出意思。现在第一次见到时看一眼图，记下一句说明（比如“流泪的青蛙，委屈”），以后一直认得，自己挑表情也更准。每个表情只花一次看图的钱。关掉「看图」就不看新的。
+- **看得到大家点的反应**：有人在消息下面点了 👍、❤️，它下一次说话时会知道是谁点的、点在哪条上。只当参考，不会因为有人点反应就开口。
+
 **改动**
 
 - **指令从 51 条减到 4 条**：以前输入 `/` 会列出一长串，还要记住参数名。现在每种身份只有一条，打开就看得到现在的设置，点按钮、选选单就能改。原来的功能都在：
@@ -26,6 +31,11 @@
 - **英文版的版本写错了**：更新记录和 README 说英文版停在 v2.0.0，其实最后一版是 v2.6.0，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
 
 ### English
+
+**Added**
+
+- **It understands server emoji**: it used to know only their names, which says nothing for something like `:emoji_12:`. The first time it meets one, it looks at the picture and notes a short description, such as "frog in tears, feeling wronged". It knows the emoji from then on and picks better ones itself. Each emoji is looked at, and paid for, only once. With 看图 (pictures) off, it looks at no new ones.
+- **It notices reactions**: when someone puts 👍 or ❤️ on a message, it knows who and on which message the next time it speaks. A reaction never makes it speak up.
 
 **Changed**
 

@@ -81,7 +81,7 @@ pub const SPECS: &[Spec] = &[
     spec!("context_budget_tokens", "上下文预算", Owner, Int(30000, 8000, 200000),
         "上下文超过这么多 token 就把旧记录压成摘要"),
     spec!("vision", "看图", Owner, Bool(true),
-        "是否把群里的图片发给模型"),
+        "是否把群里的图片、没见过的服务器表情发给模型看"),
     spec!("files", "读文件", Owner, Bool(true),
         "是否读取群友上传的文件（文本、代码、PDF、Word、Excel、PPT）"),
     spec!("web_search", "联网搜索", Owner, Bool(true),

@@ -14,14 +14,17 @@ use crate::{
     config::AppConfig,
     llm::{RequestOptions, Thinking, build_messages},
     models::{ChannelInfo, ChatMessage, Completion, IncomingMessage, Role},
-    prompts::{DM_PROMPT_MAX_CHARS, SystemPrompt, build_system_prompt},
+    prompts::{DM_PROMPT_MAX_CHARS, SystemPrompt},
     render::{RoundOptions, neutralize, neutralize_record, render_round},
     store::{Store, chat::Conversation},
     textutil::one_line,
 };
 use rusqlite::{Error, Result};
 use serde_json::Value;
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 const OUTPUT_CAP: usize = 8000;
 
@@ -41,6 +44,7 @@ pub(super) struct Round {
     pub notes: Vec<i64>,
     pub reminder_notes: usize,
     pub edits: Vec<(u64, String)>,
+    pub reactions: super::reactions::Told,
     pub started: f64,
     pub owner: bool,
     pub retried: bool,
@@ -354,6 +358,13 @@ fn prompt(
         .take(ec.sticker_list_limit)
         .map(|s| neutralize(&one_line(s, 30)))
         .collect();
+    let mut emoji_notes = HashMap::new();
+    let listed = info.emojis.iter().zip(&info.emoji_ids);
+    for (name, &id) in listed.take(ec.emoji_list_limit) {
+        if let Some(known) = store.emoji_note(id)?.filter(|known| !known.note.is_empty()) {
+            emoji_notes.insert(name.clone(), known.note);
+        }
+    }
     Ok(SystemPrompt {
         name: neutralize(&one_line(&info.bot_name, 40)),
         channel: neutralize(&one_line(&info.channel_name, 60)),
@@ -372,6 +383,7 @@ fn prompt(
             .take(ec.emoji_list_limit)
             .cloned()
             .collect(),
+        emoji_notes,
         more_emojis: info.emojis.len().saturating_sub(ec.emoji_list_limit),
         stickers,
         more_stickers: info.stickers.len().saturating_sub(ec.sticker_list_limit),
@@ -449,6 +461,7 @@ impl<'a> Engine<'a> {
         }
         st.queue
             .prune(at - ec.pending_max_age_seconds, ec.max_pending_messages);
+        st.reactions.prune(at - ec.pending_max_age_seconds);
         let policy = Policy::new(self.store, self.cfg, &view, cid, private)?;
         let mode = if st.queue.messages.iter().any(|m| m.trigger) {
             if let Some(until) = st.queue.wait_until(private, st.typing).filter(|&t| t > at) {
@@ -522,10 +535,17 @@ impl<'a> Engine<'a> {
             messages.insert(conv.next_short_id, sql_id(m.message_id)?);
             conv.next_short_id += 1;
         }
+        self.store
+            .note_emojis(numbered.iter_mut().flat_map(|(_, m)| &mut m.emojis))?;
         let sid_by_msg = messages
             .iter()
             .filter_map(|(&sid, &mid)| Some((mid.try_into().ok()?, sid.try_into().ok()?)))
-            .collect();
+            .collect::<HashMap<u64, i32>>();
+        let mut reacted = st.reactions.shown(&sid_by_msg, |sid| {
+            numbered.iter().any(|(n, _)| *n == sid) || super::reactions::visible(&conv, sid)
+        });
+        self.store
+            .note_emojis(reacted.iter_mut().map(|r| &mut r.emoji))?;
         let notes = self.store.channel_notes(cid)?;
         let mut context = self
             .reminders
@@ -614,6 +634,7 @@ impl<'a> Engine<'a> {
             sid_by_msg,
             context,
             cards: memory.cards.clone(),
+            reactions: reacted,
             where_: sync.here.clone(),
             omitted: st.queue.omitted + batch.len() - numbered.len(),
             following,
@@ -624,6 +645,7 @@ impl<'a> Engine<'a> {
             ..Default::default()
         };
         let content = render_round(&numbered, &render).map_err(|_| Error::InvalidQuery)?;
+        let reactions = st.reactions.told();
         let st = self.channels.get_mut(&channel).unwrap();
         let discover = if news && st.schedule.needs_topics(&policy)? {
             st.schedule
@@ -631,7 +653,7 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        let system = build_system_prompt(&system);
+        let system = st.palette.write(system);
         let references = self.store.turn_sources(sync.key)?;
         let history = std::mem::take(&mut conv.turns)
             .into_iter()
@@ -716,6 +738,7 @@ impl<'a> Engine<'a> {
             retried: false,
             notes: notes.into_iter().map(|(id, _)| id).collect(),
             reminder_notes,
+            reactions,
             edits: st
                 .edit_notes
                 .iter()

@@ -190,6 +190,7 @@ impl<'a> Task<'a> {
         clock: impl Fn() -> f64,
     ) -> Result<Prepared<'a>> {
         let guard = self.guard();
+        let guild = guard.guild();
         let store = self.meter.store;
         if !guard.current(store) {
             return Ok(Prepared {
@@ -219,9 +220,10 @@ impl<'a> Task<'a> {
                 render,
                 scout,
                 plan,
+                looks,
                 ..
             } => {
-                // 看图和读文件、打开链接互不相干，同时办。
+                // 看图、认表情和读文件、打开链接互不相干，同时办。
                 let vision = tools.vision;
                 let pictures = async {
                     if vision {
@@ -230,8 +232,14 @@ impl<'a> Task<'a> {
                         Vec::new()
                     }
                 };
-                let (blocks, pictures) =
-                    futures_util::join!(reader.read(tools, std::mem::take(plan), 0), pictures);
+                let groups = std::mem::take(looks).into_iter();
+                let looks = join_all(groups.map(|g| reader.look(&services.chat, guild, g)));
+                let (blocks, pictures, looks) = futures_util::join!(
+                    reader.read(tools, std::mem::take(plan), 0),
+                    pictures,
+                    looks
+                );
+                looks.into_iter().collect::<Result<()>>()?;
                 let blocks = blocks?;
                 let r = &mut self.round;
                 if !blocks.is_empty() {

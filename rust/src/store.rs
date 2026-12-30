@@ -14,6 +14,7 @@ pub mod cards;
 mod changes;
 pub mod chat;
 pub(crate) mod documents;
+pub mod emoji;
 pub mod groups;
 mod membership;
 pub mod memories;
