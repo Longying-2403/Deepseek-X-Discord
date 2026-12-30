@@ -2,7 +2,7 @@
 
 每个版本的主要变化，中文在前、English below。
 
-## 未发布 / Unreleased
+## [4.0.1] - 2026-12-30
 
 ### 中文
 
@@ -32,6 +32,13 @@
 - **叫了它，却什么都没看到**：有人发了别的服务器的表情，它有时想照着点一个。这种它用不了，Discord 不收，叫它的人就什么都看不到。现在它知道只能用这个服务器的，真挑错了就改点 👍。话没发出去时会点个 ⚠️，日志也写清楚是什么没发成。
 - **英文版的版本写错了**：更新记录和 README 说英文版停在 v2.0.0，其实最后一版是 v2.6.0，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
 
+**升级须知**
+
+- 从 4.0.0 升级，换上新代码、重新构建就好（见[更新到新版本](DEPLOYMENT.md#更新到新版本)）。`.env`、`config.toml` 和 `data/` 不用改，数据库启动时自动多一张表。想退回 4.0.0，数据也直接能用。
+- 旧的指令一启动就没有了。用的人多的话，先跟大家说一声：打开 `/dsowner` 点「发公告」，草稿已经写好。
+- 头几次回复会慢一两秒，那是它在认服务器里的表情。认一个大约 0.0001 美元，算进那个服务器当天的预算。
+- `dsbot-desktop.exe` 没有变，已经装了的不用换。
+
 ### English
 
 **Added**
@@ -59,6 +66,13 @@
 - **Wrong emoji when two share a name**: in a message the later of the two was sent, while a reaction used the earlier one. Both now use the earlier one, which is also the one its description belongs to.
 - **Calling it and seeing nothing**: when someone posted an emoji from another server, it sometimes tried to react with the same one. It cannot use those, so Discord refused and whoever called it saw nothing. It now knows to use only this server's emoji, and reacts with 👍 if it still picks a wrong one. When its words cannot be sent it reacts with ⚠️, and the log says what failed.
 - **Wrong version for the English edition**: the changelog and README said it stopped at v2.0.0. Its last version is v2.6.0, on the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0).
+
+**Upgrading**
+
+- From 4.0.0, replace the code and rebuild (see [更新到新版本](DEPLOYMENT.md#更新到新版本)). `.env`, `config.toml` and `data/` stay as they are, and the database gains one table by itself. You can go back to 4.0.0 with the same data.
+- The old commands disappear as soon as the new version starts. If many people use the bot, tell them first: open `/dsowner` and choose 「发公告」, where a draft is waiting.
+- The first few replies take a second or two longer while it gets to know the server's emoji. Each one costs about $0.0001 and counts toward that server's daily budget.
+- `dsbot-desktop.exe` has not changed, so there is no need to replace it.
 
 ## [4.0.0] - 2026-12-26
 

@@ -115,7 +115,8 @@ fn release_drafts_name_this_version_and_respect_scope() {
             .chain(dm.lines())
             .all(|line| all.contains(line))
     );
-    assert!(server.contains("放歌") && !dm.contains("放歌"));
+    // 只和服务器有关的，私信里不说。
+    assert!(server.lines().any(|line| !dm.contains(line)));
     assert_eq!(
         compose(" 标题\n换行 ", " 正文 ", false),
         "📢 **标题 换行**\n正文"
