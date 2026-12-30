@@ -28,6 +28,8 @@ pub struct RequestOptions {
     pub thinking: Thinking,
     pub json_mode: bool,
     pub max_tokens: Option<usize>,
+    /// 不填就用对方的默认值。0 是每次都答得差不多。
+    pub temperature: Option<f64>,
     pub user_id: Option<String>,
 }
 
@@ -42,6 +44,7 @@ impl RequestOptions {
                 Thinking::Low | Thinking::High => engine.max_thinking_tokens,
             }),
             user_id: Some(format!("guild-{guild_id}")),
+            ..Default::default()
         }
     }
 }
@@ -64,6 +67,8 @@ pub struct Payload<'a> {
     response_format: Option<Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<&'a str>,
 }
@@ -97,6 +102,7 @@ pub fn build_payload<'a>(
             kind: "json_object",
         }),
         max_tokens: options.max_tokens.filter(|&n| n != 0),
+        temperature: options.temperature,
         user_id: options.user_id.as_deref().filter(|s| !s.is_empty()),
     }
 }

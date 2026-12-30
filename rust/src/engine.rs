@@ -225,6 +225,17 @@ impl<'a> Engine<'a> {
                 let thinking = round.thinking;
                 return self.request(round, input, thinking, at);
             }
+            Err(Failure::Rejected {
+                status: Some(400 | 422),
+                usage,
+            }) if round.tools.without_notes(&mut input) => {
+                hold.fail(usage, at)?;
+                if !self.current(&round, at)? {
+                    return Ok(self.stopped(round));
+                }
+                let thinking = round.thinking;
+                return self.request(round, input, thinking, at);
+            }
             // 这批消息已经答过：重说没成就不发照念的那些话，别的照办。
             Err(Failure::Ledger(err)) => return Err(err),
             Err(failure @ (Failure::Timeout | Failure::Rejected { .. }))
@@ -268,6 +279,13 @@ impl<'a> Engine<'a> {
         let receipt = receipt?;
         round.spent += receipt.cost;
         round.begun = true;
+        if std::mem::take(&mut round.tools.muted)
+            && let Some(st) = self.channels.get_mut(&round.lease.room.id)
+        {
+            st.palette.mute();
+            let name = self.log_name(round.lease.room);
+            crate::warning!("{name} DeepSeek 不收表情的说明，先只写名字");
+        }
         // 这份记录对方已经收下了。之后查到的内容被拒，不能怪到前面的话头上。
         self.vet(round.sync.key, true)?;
         if round.sync.past_vetted {

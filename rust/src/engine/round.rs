@@ -650,7 +650,8 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        let system = st.palette.write(system, listed);
+        let (system, bare) = st.palette.write(system, listed);
+        tools.bare = bare;
         let references = self.store.turn_sources(sync.key)?;
         let history = std::mem::take(&mut conv.turns)
             .into_iter()

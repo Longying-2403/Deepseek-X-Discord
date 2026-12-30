@@ -16,10 +16,6 @@ use std::{
 pub(super) const RED: Rgb<u8> = Rgb([200, 10, 10]);
 const WHITE: Rgb<u8> = Rgb([255; 3]);
 
-fn preview(raw: &[u8], side: u32) -> Option<String> {
-    images::preview(raw, side, images::WHITE)
-}
-
 // ── 编码 ──
 
 /// 用这种编码存，再读回来，应该一个字不差。
@@ -383,7 +379,7 @@ fn previews_are_small_opaque_jpegs() {
         // 细长的缩小以后，至少留一个像素
         (save(solid(2000, 2, RED), ImageFormat::Png), (300, 1), RED),
     ] {
-        let image = open(&preview(&raw, 300).unwrap());
+        let image = open(&images::preview(&raw, 300).unwrap());
         assert_eq!(image.dimensions(), size);
         let middle = *image.get_pixel(size.0 / 2, size.1 / 2);
         assert!(near(middle, color), "{size:?} {middle:?} {color:?}");
@@ -395,7 +391,7 @@ fn previews_are_small_opaque_jpegs() {
         b"\x89PNG\r\n\x1a\nbroken",
         &png[..30],
     ] {
-        assert!(preview(broken, 300).is_none());
+        assert!(images::preview(broken, 300).is_none());
     }
 }
 
@@ -410,10 +406,15 @@ fn drawings_on_a_clear_background_stay_visible_on_grey() {
             }
         }
         let raw = save(image, ImageFormat::Png);
-        let shown = open(&images::preview(&raw, 16, 128).unwrap());
-        assert!(near(*shown.get_pixel(8, 3), Rgb([line; 3])));
-        assert!(near(*shown.get_pixel(8, 12), Rgb([128; 3])));
+        // 表情本来很小，放大了给它看。
+        let shown = open(&images::emoji(&raw).unwrap());
+        assert_eq!(shown.dimensions(), (384, 384));
+        assert!(near(*shown.get_pixel(192, 72), Rgb([line; 3])));
+        assert!(near(*shown.get_pixel(192, 288), Rgb([128; 3])));
     }
+    let wide = save(RgbaImage::new(128, 32), ImageFormat::Png);
+    let shown = open(&images::emoji(&wide).unwrap());
+    assert_eq!(shown.dimensions(), (384, 96));
 }
 
 /// 手机竖着拍的照片，像素是横着存的，另外记着要转多少度。
@@ -431,7 +432,7 @@ fn phone_photos_are_turned_upright() {
     let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
     encoder.add_app_segment(1, exif.to_vec()).unwrap();
     encoder.encode(&photo, 160, 80, ColorType::Rgb).unwrap();
-    let image = open(&preview(&raw, 100).unwrap());
+    let image = open(&images::preview(&raw, 100).unwrap());
     assert_eq!(image.dimensions(), (50, 100));
     assert!(near(*image.get_pixel(25, 20), RED));
     assert!(near(*image.get_pixel(25, 80), Rgb([10, 10, 200])));
@@ -447,7 +448,7 @@ fn unusual_jpegs_and_deep_pngs() {
     Encoder::new(&mut cmyk, 95)
         .encode(&[0, 255, 255, 0].repeat(64), 8, 8, ColorType::Cmyk)
         .unwrap();
-    let color = *open(&preview(&cmyk, 64).unwrap()).get_pixel(4, 4);
+    let color = *open(&images::preview(&cmyk, 64).unwrap()).get_pixel(4, 4);
     let [r, g, b] = color.0;
     assert!(r > 180 && g < 90 && b < 90, "应是红色 {color:?}");
 
@@ -558,7 +559,7 @@ fn huge_pictures_are_skipped_by_their_header() {
         raw[at + 7..at + 9].copy_from_slice(&width.to_be_bytes());
         raw
     };
-    assert!(preview(&jpeg(600, 400), 64).is_some());
-    assert!(preview(&jpeg(8000, 5001), 64).is_none());
+    assert!(images::preview(&jpeg(600, 400), 64).is_some());
+    assert!(images::preview(&jpeg(8000, 5001), 64).is_none());
     assert!(images::picture(&jpeg(4001, 4000), 1_000_000, 64).is_none());
 }

@@ -170,6 +170,10 @@ pub(super) struct RoundTools {
     vision: bool,
     /// 表情名单里还不认得的，看图的名额有空就顺便看。
     pub listed: Vec<CustomEmoji>,
+    /// 名单上附了说明的，这是没附的那份系统提示。
+    pub bare: Option<String>,
+    /// 去掉了表情的说明再问的。
+    pub muted: bool,
     images: bool,
     /// 最近连着发不出图：先不找，找到了也发不了。
     blocked: bool,

@@ -1,6 +1,6 @@
 //! 服务器自己的表情：第一次见到时看一眼图，记下一句说明，以后只附说明，不再为它花看图的钱。
 //! 系统提示的名单里还没人用过的，趁有空名额也顺便认，它自己挑表情时才不用猜。
-use super::{Http, Round, media::Reader};
+use super::{Http, Round, RoundTools, media::Reader};
 use crate::{
     engine::Failure,
     llm::{DeepSeekClient, RequestOptions, Thinking, build_payload},
@@ -8,12 +8,13 @@ use crate::{
     prompts::{EMOJI_LOOK, SystemPrompt, build_system_prompt},
     render::{RoundOptions, neutralize, render_emojis},
     store::Store,
-    textutil::one_line,
+    textutil::{one_line, strip_emoji_notes},
 };
 use futures_util::future::join_all;
 use rusqlite::Result;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     time::Duration,
@@ -25,7 +26,6 @@ const MAX_LOOKS: usize = 10;
 /// 上次没看成的最多补看几个。每个单独问：说不定就是其中一张让一起问的都没看成。
 const MAX_RETRIES: usize = 2;
 const MAX_BYTES: usize = 1_000_000;
-const SIDE: usize = 128;
 const MAX_TOKENS: usize = 400;
 const MAX_NOTE: usize = 24;
 /// 回话在等它，太久就先不看了。
@@ -81,7 +81,7 @@ impl<H: Http> Reader<'_, '_, H> {
         let pictures = join_all(emojis.iter().map(|e| async move {
             let url = format!("https://cdn.discordapp.com/emojis/{}.png", e.id);
             let fetched = self.web.http().fetch(&url, MAX_BYTES, Some(CDN)).await;
-            self.parser.emoji_bytes(fetched.ok()?.0, SIDE).await
+            self.parser.emoji_bytes(fetched.ok()?.0).await
         }));
         let pictures = timeout_at(deadline, pictures).await.unwrap_or_default();
         if !self.guard.live() {
@@ -106,6 +106,8 @@ impl<H: Http> Reader<'_, '_, H> {
         ];
         let mut options = RequestOptions::for_chat(guild, Thinking::Off, self.cfg);
         options.max_tokens = Some(MAX_TOKENS);
+        // 说明只写一次，以后一直用，要的是看得准。
+        options.temperature = Some(0.);
         let now = || (self.clock)();
         let Some(hold) = self.meter.ask("emoji", &input, options.max_tokens, now())? else {
             return Ok(());
@@ -198,15 +200,54 @@ pub(in crate::engine) struct Palette {
 }
 
 impl Palette {
-    pub fn write(&mut self, mut system: SystemPrompt, listed: Listed) -> String {
+    /// 写好的系统提示。附了说明的，另给一份没附的，万一对方不收就换上。
+    pub fn write(&mut self, mut system: SystemPrompt, listed: Listed) -> (String, Option<String>) {
         let Listed { notes, done, .. } = listed;
+        let bare = build_system_prompt(&system);
         let mut rest = DefaultHasher::new();
-        build_system_prompt(&system).hash(&mut rest);
+        bare.hash(&mut rest);
         let rest = rest.finish();
         if self.rest != rest || (done && !self.done) {
             *self = Self { rest, done, notes };
         }
+        if self.notes.is_empty() {
+            return (bare, None);
+        }
         system.emoji_notes.clone_from(&self.notes);
-        build_system_prompt(&system)
+        (build_system_prompt(&system), Some(bare))
+    }
+
+    /// 去掉说明对方才肯收：先只写名字，等系统提示别的地方变了再试。
+    pub fn mute(&mut self) {
+        self.notes.clear();
+        self.done = true;
+    }
+}
+
+impl RoundTools {
+    /// 说明里的字也可能让对方整份不收。把它们去掉，返回有没有去掉什么。
+    pub fn without_notes(&mut self, input: &mut [ChatMessage]) -> bool {
+        if self.first == 0 {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(bare) = self.bare.take() {
+            input[0].content = bare.into();
+            changed = true;
+        }
+        for msg in input.iter_mut().skip(self.first) {
+            let parts = match &mut msg.content {
+                Value::Array(parts) => parts.iter_mut().filter_map(|p| p.get_mut("text")).collect(),
+                text => vec![text],
+            };
+            for part in parts {
+                if let Some(Cow::Owned(plain)) = part.as_str().map(strip_emoji_notes) {
+                    *part = plain.into();
+                    changed = true;
+                }
+            }
+        }
+        self.muted = changed;
+        changed
     }
 }

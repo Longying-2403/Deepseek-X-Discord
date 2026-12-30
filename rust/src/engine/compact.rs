@@ -581,6 +581,7 @@ impl<'a> Engine<'a> {
                 Job::Review(_) => 6000,
             }),
             user_id: Some(format!("guild-{}", room.guild)),
+            ..Default::default()
         };
         let limits = Limits::from_settings(&self.settings, room.context())?;
         let call = Call {

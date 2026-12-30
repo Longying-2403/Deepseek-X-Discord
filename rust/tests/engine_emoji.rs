@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dsbot::{
     config::AppConfig,
     engine::{
-        Engine, Outgoing, Request, Step,
+        Engine, Failure, Outgoing, Request, Step,
         tools::{Services, Task},
     },
     files::Parser,
@@ -247,6 +247,13 @@ fn answer<'a>(
 fn reply(text: &str) -> Value {
     json!([{"type":"reply","messages":[text]}])
 }
+/// 对方不收。
+fn refused() -> Result<Completion, Failure> {
+    Err(Failure::Rejected {
+        status: Some(400),
+        usage: None,
+    })
+}
 /// 频道里来一条、回一句，要先看图的就先看。返回这次的系统提示。
 async fn chat<'a>(
     e: &mut Engine<'a>,
@@ -283,6 +290,7 @@ async fn a_new_emoji_is_looked_at_once_and_known_from_then_on() -> Test {
     {
         let asked = app.http.asked.borrow();
         assert_eq!(asked[0]["max_tokens"], 400);
+        assert_eq!(asked[0]["temperature"], 0.);
         assert_eq!(asked[0]["thinking"]["type"], "disabled");
         assert_eq!(asked[0]["response_format"]["type"], "json_object");
         let picture = &asked[0]["messages"][1]["content"][1]["image_url"];
@@ -291,7 +299,7 @@ async fn a_new_emoji_is_looked_at_once_and_known_from_then_on() -> Test {
         let uri = picture["url"].as_str().unwrap();
         let jpeg = uri.strip_prefix("data:image/jpeg;base64,").unwrap();
         let seen = image::load_from_memory(&STANDARD.decode(jpeg)?)?.into_luma8();
-        assert!(seen.pixels().all(|p| p.0[0].abs_diff(128) < 4));
+        assert!(seen.width() == 384 && seen.pixels().all(|p| p.0[0].abs_diff(128) < 4));
     }
     assert_eq!(app.db.count_usage(DAY, 1, "emoji")?, 1);
     assert!(app.db.spend_by_guild(DAY)?[&1] > 0.);
@@ -676,6 +684,72 @@ async fn unused_emoji_never_cost_a_private_chat_or_the_reserve() -> Test {
         .set(Scope::Guild(1), "daily_budget_usd", &json!(5))?;
     chat(&mut e, &svc, &here, msg(4, "在吗", &[]), T + 180.).await?;
     assert_eq!(*app.http.fetched.borrow(), [CRY.0]);
+    Ok(())
+}
+
+/// 对方整份不收，去掉说明又收了：照样回话，以后先只写名字，等系统提示别的地方变了再试。
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_description_is_left_out_and_the_reply_still_comes() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    app.db.save_emoji_note(CRY.0, "不收的话", T)?;
+    let here = listing(&[CRY, DANCE]);
+    e.handle_message(msg(1, ":cry: 在吗", &[CRY]), T)?;
+    let ready = looking(e.start(100, &here, T)?).run(&svc, || T).await?;
+    let r = asking(e.finish_tools(ready, T)?);
+    for last in [true, false] {
+        assert!(part(&r, last).contains(":cry:〔不收的话〕"));
+    }
+    let r = asking(e.finish(r, refused(), T + 1.)?);
+    let all = json!(r.payload()).to_string();
+    assert!(all.contains(":cry: 在吗") && !all.contains("不收的话"));
+    assert_eq!(answer(&mut e, r, reply("在"), T + 2.)?, ["在"]);
+    assert!(app.stored(0)?.contains(":cry: 在吗") && !app.stored(0)?.contains("不收的话"));
+    // 这时名单刚好都认完了，也不会因此又写上去。
+    let next = chat(&mut e, &svc, &here, msg(2, "在吗", &[]), T + 60.).await?;
+    assert!(next.contains(":cry: :dance:") && !next.contains("不收的话"));
+    let renamed = ChannelInfo {
+        channel_name: "新大厅".into(),
+        ..listing(&[CRY, DANCE])
+    };
+    let next = chat(&mut e, &svc, &renamed, msg(3, "在吗", &[]), T + 120.).await?;
+    assert!(next.contains(":cry:〔不收的话〕"));
+    // 名单上没有，只在这条消息里的也一样，去掉了再问。
+    e.handle_message(msg(4, ":new: 在吗", &[NEW]), T + 180.)?;
+    app.db.save_emoji_note(NEW.0, "也不收", T)?;
+    let r = asking(e.start(100, &info(), T + 180.)?);
+    assert!(part(&r, true).contains(":new:〔也不收〕"));
+    let r = asking(e.finish(r, refused(), T + 181.)?);
+    assert!(part(&r, true).contains(":new: 在吗"));
+    Ok(())
+}
+
+/// 去掉说明还是不收，那就不是它的错，说明留着。本来就没有说明的，不用再问一次。
+#[tokio::test(flavor = "current_thread")]
+async fn descriptions_are_not_blamed_for_what_somebody_said() -> Test {
+    let app = App::new()?;
+    let svc = app.services();
+    let mut e = app.engine(&svc)?;
+    app.db.save_emoji_note(CRY.0, "流泪的青蛙", T)?;
+    let here = listing(&[CRY]);
+    e.handle_message(msg(1, "不收的话", &[]), T)?;
+    let r = asking(e.start(100, &here, T)?);
+    let r = asking(e.finish(r, refused(), T + 1.)?);
+    let warned = |e: &mut Engine<'_>, step| -> rusqlite::Result<bool> {
+        let Step::Send(mut out) = step else { panic!() };
+        let sent = e.next_send(&mut out)?;
+        e.acknowledge(&mut out, true)?;
+        Ok(matches!(sent, Some(Outgoing::React { emoji, .. }) if emoji == "⚠️"))
+    };
+    let step = e.finish(r, refused(), T + 2.)?;
+    assert!(warned(&mut e, step)?);
+    let next = chat(&mut e, &svc, &here, msg(2, "在吗", &[]), T + 60.).await?;
+    assert!(next.contains(":cry:〔流泪的青蛙〕"));
+    e.handle_message(msg(3, "不收的话", &[]), T + 120.)?;
+    let r = asking(e.start(100, &info(), T + 120.)?);
+    let step = e.finish(r, refused(), T + 121.)?;
+    assert!(warned(&mut e, step)?);
     Ok(())
 }
 

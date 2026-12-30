@@ -26,12 +26,22 @@ pub(super) struct Picture {
 }
 
 /// 透明的地方平时铺白底。
-pub(in crate::files) const WHITE: u8 = 255;
+const WHITE: u8 = 255;
+/// 服务器表情多半是透明底的，有的只有白线条，有的只有黑线条，铺中间的灰色都看得清。
+const GREY: u8 = 128;
+/// 服务器表情最大只有 128，图里的小字放大到这么大认得最准，不另外收钱。
+const EMOJI_SIDE: u32 = 384;
 
-/// 给模型看的缩小版。透明的地方铺成 backdrop 这样深浅的灰。
-pub(super) fn preview(raw: &[u8], side: u32, backdrop: u8) -> Option<String> {
-    let (image, _) = flatten(open(raw, MAX_PIXELS)?, backdrop);
+/// 给模型看的缩小版。
+pub(super) fn preview(raw: &[u8], side: u32) -> Option<String> {
+    let (image, _) = flatten(open(raw, MAX_PIXELS)?, WHITE);
     Some(data_uri(&jpeg(&image, side, 80)?))
+}
+
+/// 给模型看的服务器表情，放大过。
+pub(super) fn emoji(raw: &[u8]) -> Option<String> {
+    let (image, _) = flatten(open(raw, MAX_PIXELS)?, GREY);
+    Some(data_uri(&scaled(&image, EMOJI_SIDE, 85)?))
 }
 
 /// 缩小版，和真的要发的那一份。动图不要，模型只看得到第一帧。
@@ -75,8 +85,8 @@ fn open(raw: &[u8], max_pixels: u64) -> Option<DynamicImage> {
     Some(image)
 }
 
-/// 转成 RGB，返回图和“看起来是不是和原图不一样了”。透明的地方铺白底：深色主题里，透明底上的白字之类
-/// 就会是模型没看到的样子。带透明通道、其实全不透明的（截图常这样存）原样转。
+/// 转成 RGB，返回图和“看起来是不是和原图不一样了”。要发出去的图，透明的地方铺白底：深色主题里，
+/// 透明底上的白字之类就会是模型没看到的样子。带透明通道、其实全不透明的（截图常这样存）原样转。
 fn flatten(image: DynamicImage, backdrop: u8) -> (RgbImage, bool) {
     if !image.color().has_alpha() {
         return (image.into_rgb8(), false);
@@ -99,11 +109,16 @@ fn flatten(image: DynamicImage, backdrop: u8) -> (RgbImage, bool) {
 /// 存成 JPEG，最长边超过 side 的先缩小。边长超过 65535 的存不了，返回 None。
 pub(in crate::files) fn jpeg(image: &RgbImage, side: u32, quality: u8) -> Option<Vec<u8>> {
     let (width, height) = image.dimensions();
-    let longest = width.max(height);
-    if longest <= side {
+    if width.max(height) <= side {
         return encode(image.as_raw(), width, height, quality);
     }
-    let scale = f64::from(side) / f64::from(longest);
+    scaled(image, side, quality)
+}
+
+/// 最长边正好是 side，小的放大。
+fn scaled(image: &RgbImage, side: u32, quality: u8) -> Option<Vec<u8>> {
+    let (width, height) = image.dimensions();
+    let scale = f64::from(side) / f64::from(width.max(height));
     let fit = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
     let (w, h) = (fit(width), fit(height));
     let source = ImageRef::new(width, height, image.as_raw(), PixelType::U8x3).ok()?;
