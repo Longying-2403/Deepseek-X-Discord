@@ -29,6 +29,7 @@
 
 - **话多时不再少掉结尾**：一轮还是最多发 5 条。以前第 6 条起直接丢掉，念长菜单会少最后几样，现在接在第 5 条里。一个人的回复很长时，也会给后面的人和图片留位置。一段超过 2000 字要切开的，尽量断在换行或句子结尾，不再从句子中间断。
 - **同名的表情会发错**：服务器里有两个同名的表情时，写在消息里发出去的是排在后面的，加反应用的却是排在前面的。现在都用排在前面的，和它看到的说明是同一个。
+- **叫了它，却什么都没看到**：有人发了别的服务器的表情，它有时想照着点一个。这种它用不了，Discord 不收，叫它的人就什么都看不到。现在它知道只能用这个服务器的，真挑错了就改点 👍。话没发出去时会点个 ⚠️，日志也写清楚是什么没发成。
 - **英文版的版本写错了**：更新记录和 README 说英文版停在 v2.0.0，其实最后一版是 v2.6.0，在[发布页](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0)下载。
 
 ### English
@@ -56,6 +57,7 @@
 
 - **Long replies keep their ending**: a round still sends at most five messages. Everything from the sixth on used to be dropped, so a long menu lost its last items. It now goes into the fifth message, and a long answer to one person leaves room for the next person and for pictures. Text over 2,000 characters is now split at a line or sentence end where possible, not in the middle of a sentence.
 - **Wrong emoji when two share a name**: in a message the later of the two was sent, while a reaction used the earlier one. Both now use the earlier one, which is also the one its description belongs to.
+- **Calling it and seeing nothing**: when someone posted an emoji from another server, it sometimes tried to react with the same one. It cannot use those, so Discord refused and whoever called it saw nothing. It now knows to use only this server's emoji, and reacts with 👍 if it still picks a wrong one. When its words cannot be sent it reacts with ⚠️, and the log says what failed.
 - **Wrong version for the English edition**: the changelog and README said it stopped at v2.0.0. Its last version is v2.6.0, on the [release page](https://github.com/Longying-2403/Deepseek-X-Discord/releases/tag/v2.6.0).
 
 ## [4.0.0] - 2026-12-26

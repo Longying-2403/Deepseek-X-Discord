@@ -80,6 +80,18 @@ pub fn strip_emoji_notes(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// 能不能拿它加反应：普通表情都行，服务器表情要在名单里，别的服务器的 bot 用不了。
+pub fn can_react(raw: &str, names: &[String]) -> bool {
+    // 普通表情里没有冒号，也没有英文字母。
+    if !raw.contains(|c: char| c == ':' || c.is_ascii_alphabetic()) {
+        return true;
+    }
+    let tag = CUSTOM.captures(raw);
+    let name = tag.as_ref().map_or(raw, |c| c.get(1).unwrap().as_str());
+    let name = name.trim_matches(':');
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
 /// 按服务器给出的顺序建立索引，优先精确命中。同名的、只差大小写的都取最先出现的那个。
 pub fn render_custom_emoji(text: &str, lookup: &[(impl AsRef<str>, impl AsRef<str>)]) -> String {
     if lookup.is_empty() || !text.contains(':') {

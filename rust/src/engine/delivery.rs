@@ -101,8 +101,10 @@ pub struct Outbox {
     pub(crate) skip_links: bool,
     attempted: bool,
     spoke: bool,
-    reacted: bool,
-    failed_sticker: bool,
+    /// 发成了哪怕一样，叫它的人看得到。
+    seen: bool,
+    /// 没发成的里面有话。
+    lost: bool,
     upload_failure: Option<bool>,
     prepared_at: f64,
     fallback: Option<u64>,
@@ -130,8 +132,8 @@ impl Outbox {
             skip_links: false,
             attempted: false,
             spoke: false,
-            reacted: false,
-            failed_sticker: false,
+            seen: false,
+            lost: false,
             upload_failure: None,
             prepared_at: 0.,
             fallback: None,
@@ -140,6 +142,16 @@ impl Outbox {
     }
     pub fn channel(&self) -> u64 {
         self.lease.room.id
+    }
+
+    /// 正在发的是什么，写日志用。
+    pub(crate) fn what(&self) -> String {
+        match self.queue.front().map(|item| &item.message) {
+            Some(Outgoing::React { emoji, .. }) => format!("点表情 {} ", one_line(emoji, 40)),
+            Some(Outgoing::Sticker { name, .. }) => format!("发贴图 {} ", one_line(name, 40)),
+            Some(Outgoing::File { .. }) => "发图".into(),
+            _ => "发消息".into(),
+        }
     }
 
     /// 没说回谁的，本来跟着最后叫它的那条。那条删了就改跟前面还在的一条，全删了才不说。
@@ -458,9 +470,7 @@ impl Engine<'_> {
         let st = &self.channels[&out.channel()];
         if out.withheld
             && out.queue.is_empty()
-            && !out.attempted
-            && !out.spoke
-            && !out.reacted
+            && !out.seen
             && let Some(mid) = out.fallback.take()
             && !st.target_deleted(mid)
         {
@@ -495,20 +505,26 @@ impl Engine<'_> {
         if let Some(mid) = attempt.ping {
             out.pinged.insert(mid);
         }
-        match out.queue.pop_front().ok_or(Error::InvalidQuery)?.sent {
+        let sent = out.queue.pop_front().ok_or(Error::InvalidQuery)?.sent;
+        out.seen |= success;
+        match sent {
             Sent::Text(_) => {
                 out.attempted = true;
                 out.spoke |= success;
+                out.lost |= !success;
             }
-            Sent::React => out.reacted |= success,
             media @ (Sent::Sticker | Sent::File) => {
                 if matches!(media, Sent::File) {
                     *out.upload_failure.get_or_insert(false) |= !success;
                 }
-                out.failed_sticker |= !success;
                 out.spoke |= success;
             }
-            Sent::Card(Some(id)) if !success => self.reminders.card_failed(id)?,
+            Sent::Card(id) if !success => {
+                out.lost = true;
+                if let Some(id) = id {
+                    self.reminders.card_failed(id)?;
+                }
+            }
             Sent::Notice(mid) if !success => out.react(mid, "💤"),
             _ => {}
         }
@@ -523,12 +539,11 @@ impl Engine<'_> {
                     st.last_upload_failed = failed;
                 }
             }
-            if out.failed_sticker
-                && !out.spoke
-                && !out.reacted
+            // 一样都没发成，也要让叫它的人知道。话没发出去是出了问题，别的就当看到了。
+            if !out.seen
                 && let Some(mid) = out.fallback.take()
             {
-                out.react(mid, "👍");
+                out.react(mid, if out.lost { "⚠️" } else { "👍" });
             }
             if out.attempted || out.spoke {
                 let room = out.lease.room;
@@ -667,12 +682,81 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(out.what(), "发图");
         e.acknowledge(&mut out, false)?;
         assert!(
             matches!(e.next_send(&mut out)?, Some(Outgoing::React { message_id: 70, emoji }) if emoji == "👍")
         );
         e.acknowledge(&mut out, false)?;
         assert!(e.next_send(&mut out)?.is_none());
+        Ok(())
+    }
+
+    /// 说的、贴的、点的一样都没发成，叫它的人也得看到点什么，而且只补这一次。
+    #[test]
+    fn whoever_called_sees_something_even_when_nothing_could_be_sent() -> Result<()> {
+        let cfg = AppConfig::default();
+        let react = || Action::React {
+            to: Some(1),
+            emoji: "🫩".into(),
+        };
+        let sticker = || Action::Sticker {
+            target: Target::default(),
+            name: "晴天".into(),
+        };
+        let text = || Action::Reply {
+            target: Target::default(),
+            messages: vec!["在".into()],
+        };
+        let card = || {
+            let asker = IncomingMessage {
+                message_id: 70,
+                ..Default::default()
+            };
+            vec![Card::plain(&asker, "要提醒谁？".into())]
+        };
+        for (actions, cards, sent, mark) in [
+            (vec![react()], vec![], vec![("点表情 🫩 ", false)], "👍"),
+            (vec![sticker()], vec![], vec![("发贴图 晴天 ", false)], "👍"),
+            (vec![text()], vec![], vec![("发消息", false)], "⚠️"),
+            (vec![], card(), vec![("发消息", false)], "⚠️"),
+            (
+                vec![text(), react()],
+                vec![],
+                vec![("发消息", false), ("点表情 🫩 ", false)],
+                "⚠️",
+            ),
+            // 有一样发成了就不用补。
+            (
+                vec![text(), react()],
+                vec![],
+                vec![("发消息", false), ("点表情 🫩 ", true)],
+                "",
+            ),
+            (
+                vec![react()],
+                card(),
+                vec![("点表情 🫩 ", false), ("发消息", true)],
+                "",
+            ),
+        ] {
+            let db = Store::in_memory()?;
+            let mut e = Engine::new(&db, &cfg, None)?;
+            let round = round(&mut e, false)?;
+            let mut out = Outbox::responses(round, &cfg.engine, actions, cards, NOW + 6.);
+            for (what, success) in sent {
+                assert!(e.next_send(&mut out)?.is_some());
+                assert_eq!(out.what(), what);
+                e.acknowledge(&mut out, success)?;
+            }
+            if !mark.is_empty() {
+                assert!(
+                    matches!(e.next_send(&mut out)?, Some(Outgoing::React { message_id: 70, emoji }) if emoji == mark)
+                );
+                e.acknowledge(&mut out, false)?;
+            }
+            assert!(e.next_send(&mut out)?.is_none());
+        }
         Ok(())
     }
 

@@ -27,7 +27,7 @@ use crate::{
     render::neutralize,
     settings::Settings,
     store::{CardStore, MemoryStore, Store, chat::Assignment},
-    textutil::one_line,
+    textutil::{can_react, one_line},
 };
 use budget::{Budget, Reservation};
 pub(crate) use channel::{Callers, DispatchGuard};
@@ -594,7 +594,13 @@ impl<'a> Engine<'a> {
             .numbered
             .iter()
             .all(|(_, m)| !m.trigger || round.source_current(m.message_id));
+        let mut dropped = false;
         actions.retain(|a| match a {
+            // 别的服务器的表情它点不了。记录里也不留，不然它以为点成了，下次照着点。
+            Action::React { emoji, .. } if !can_react(emoji, &round.emojis) => {
+                dropped = true;
+                false
+            }
             Action::Remind { to, .. } => round.caller(*to).is_some(),
             Action::Card { to, .. } => round
                 .numbered
@@ -652,7 +658,6 @@ impl<'a> Engine<'a> {
             self.withdraw_dm_memory(Some(user), None)?;
         }
         *round.lease.access = self.access(room)?;
-        let mut dropped = false;
         actions.retain_mut(|a| match a {
             Action::Sticker { name, .. } => {
                 let wanted = name.trim().to_lowercase();

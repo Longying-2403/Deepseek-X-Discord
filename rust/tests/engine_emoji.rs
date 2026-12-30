@@ -281,7 +281,9 @@ async fn a_new_emoji_is_looked_at_once_and_known_from_then_on() -> Test {
     let svc = app.services();
     let mut e = app.engine(&svc)?;
     e.handle_message(msg(1, ":cry: 你看 :dance: :cry:", &[CRY, DANCE]), T)?;
-    let r = look(&mut e, &svc, T).await?;
+    let task = looking(e.start(100, &listing(&[CRY, DANCE]), T)?);
+    let ready = task.run(&svc, || T).await?;
+    let r = asking(e.finish_tools(ready, T)?);
     let shown = ":cry:〔画的是cry〕 你看 :dance:〔画的是dance〕 :cry:";
     assert!(part(&r, true).contains(shown), "{}", part(&r, true));
     assert_eq!(*app.http.fetched.borrow(), [11, 12]);
@@ -315,8 +317,9 @@ async fn a_new_emoji_is_looked_at_once_and_known_from_then_on() -> Test {
     assert!(!app.stored(1)?.contains("画的是"), "{}", app.stored(1)?);
 
     // 认的是 ID：改了名字也不用再看。
-    e.handle_message(msg(2, ":sad: 又来", &[(CRY.0, "sad")]), T + 60.)?;
-    let r = asking(e.start(100, &info(), T + 60.)?);
+    let renamed = (CRY.0, "sad");
+    e.handle_message(msg(2, ":sad: 又来", &[renamed]), T + 60.)?;
+    let r = asking(e.start(100, &listing(&[renamed, DANCE]), T + 60.)?);
     assert!(part(&r, true).contains(":sad:〔画的是cry〕 又来"));
     assert_eq!(app.http.asked.borrow().len(), 1);
     // 只加表情的那种回应，记下来的也不带说明。
@@ -750,6 +753,63 @@ async fn descriptions_are_not_blamed_for_what_somebody_said() -> Test {
     let r = asking(e.start(100, &info(), T + 120.)?);
     let step = e.finish(r, refused(), T + 121.)?;
     assert!(warned(&mut e, step)?);
+    Ok(())
+}
+
+/// 别人发的、这里没有的表情，它看得懂，但是点不了。
+#[test]
+fn an_emoji_from_another_server_is_not_used_as_a_reaction() -> Test {
+    let app = App::new()?;
+    let mut e = Engine::new(&app.db, &app.cfg, None)?;
+    let info = listing(&[CRY, DANCE]);
+    let word = json!({"type":"reply","messages":["在"]});
+    for (n, (emoji, more, sent)) in [
+        // 这里有的、普通的都照点。写法不太一样的也认。
+        (":cry:", false, vec![":cry:"]),
+        (":CRY:", false, vec![":CRY:"]),
+        ("dance", false, vec!["dance"]),
+        ("<:cry:11111>", false, vec!["<:cry:11111>"]),
+        ("😂", false, vec!["😂"]),
+        ("1️⃣", false, vec!["1️⃣"]),
+        // 别处的、编出来的都不点。什么都没剩的，点个 👍 表示看到了。
+        (":elsewhere:", false, vec!["👍"]),
+        ("thumbsup", false, vec!["👍"]),
+        ("<:elsewhere:11111>", false, vec!["👍"]),
+        (":elsewhere:", true, vec!["在"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = T + 100. * n as f64;
+        e.handle_message(
+            msg(n as u64 + 1, "看 :elsewhere:", &[(77, "elsewhere")]),
+            at,
+        )?;
+        let r = asking(e.start(100, &info, at)?);
+        let mut actions = vec![json!({"type":"react","to":n + 1,"emoji":emoji})];
+        actions.extend(more.then(|| word.clone()));
+        assert_eq!(answer(&mut e, r, json!(actions), at + 1.)?, sent, "{emoji}");
+        // 没点成的不留在记录里，不然它以为这个能用。
+        let kept = app.stored(2 * n + 1)?;
+        let kept_it = kept.contains("react");
+        assert_eq!(kept_it, sent == [emoji], "{emoji}：{kept}");
+        assert_eq!(kept.contains("在"), more, "{kept}");
+    }
+    Ok(())
+}
+
+/// 没人叫它的时候，点不成就算了。
+#[test]
+fn nothing_stands_in_for_a_reaction_nobody_waited_for() -> Test {
+    let app = App::new()?;
+    let mut e = Engine::new(&app.db, &app.cfg, None)?.with_roll(|| 0.);
+    e.settings.set(Scope::Guild(1), "proactive", &json!(true))?;
+    let mut m = msg(1, "闲聊 :elsewhere:", &[(77, "elsewhere")]);
+    m.mentions_bot = false;
+    e.handle_message(m, T)?;
+    let r = asking(e.start(100, &listing(&[CRY]), T + 60.)?);
+    let actions = json!([{"type":"react","to":1,"emoji":":elsewhere:"}]);
+    assert!(answer(&mut e, r, actions, T + 61.)?.is_empty());
     Ok(())
 }
 

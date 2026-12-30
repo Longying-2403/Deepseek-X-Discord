@@ -41,6 +41,8 @@ pub(super) struct Round {
     /// 更早的几条是谁说的。只查动作里写到的。
     pub older: BTreeMap<i32, u64>,
     pub stickers: Vec<String>,
+    /// 这里能用的服务器表情，没列给它看的也在。
+    pub emojis: Vec<String>,
     pub notes: Vec<i64>,
     pub reminder_notes: usize,
     pub edits: Vec<(u64, String)>,
@@ -732,6 +734,7 @@ impl<'a> Engine<'a> {
             older: BTreeMap::new(),
             owner,
             stickers: info.stickers.clone(),
+            emojis: info.emojis.clone(),
             started: at,
             retried: false,
             notes: notes.into_iter().map(|(id, _)| id).collect(),

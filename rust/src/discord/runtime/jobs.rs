@@ -509,7 +509,8 @@ impl<'a, A: Api + 'a, H: Http + 'a> Bot<'a, A, H> {
             }
             Done::Ack(mut out, res) => {
                 if let Err(err) = &res {
-                    crate::warning!("频道 {}：发消息失败，{err}", out.channel());
+                    let what = out.what();
+                    crate::warning!("频道 {}：{what}失败，{err}", out.channel());
                 }
                 if let Ok(Some(mid)) = res {
                     self.state.own.insert(mid);
